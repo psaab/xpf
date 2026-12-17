@@ -11,6 +11,7 @@ import (
 // runtime fields embedded in vrrpInstance (#20933).
 type vrrpParityState20933 struct {
 	trackDownByIface      map[string]bool // guarded by mu
+	irbAllMembersDown     bool            // #20934: true when all IRB bridge members are down; guarded by mu
 	autoNoPseudoHeader    bool            // guarded by mu
 	autoNoPseudoHeaderSet bool            // guarded by mu
 	versionMismatches     atomic.Uint64
@@ -209,10 +210,14 @@ func (vi *vrrpInstance) acceptPacketVersionAndChecksum(pkt *VRRPPacket) bool {
 }
 
 // isTrackWithdrawn reports whether any down tracked interface with
-// WithdrawOnDown (`decrement 0`) currently withdraws this instance (#20933).
+// WithdrawOnDown (`decrement 0`) currently withdraws this instance (#20933),
+// or whether an IRB gateway has zero operationally up bridge members (#20934).
 func (vi *vrrpInstance) isTrackWithdrawn() bool {
 	vi.mu.RLock()
 	defer vi.mu.RUnlock()
+	if vi.cfg.IsIRB && vi.irbAllMembersDown {
+		return true
+	}
 	if len(vi.cfg.TrackInterfaces) == 0 {
 		return false
 	}
@@ -272,5 +277,8 @@ func (m *Manager) seedInstanceTracks20933(vi *vrrpInstance, inst *Instance) {
 		m.seedTrackStateMulti(vi, inst.TrackInterfaces)
 	} else if inst.TrackInterface != "" {
 		m.seedTrackState(vi, inst.TrackInterface)
+	}
+	if inst.IsIRB && len(inst.BridgeMembers) > 0 {
+		vi.syncIRBMemberLinkState(m.linkState)
 	}
 }

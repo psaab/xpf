@@ -305,6 +305,34 @@ impl L2MemberRuntime {
     }
 }
 
+/// One VRRP virtual router attached to a bridge domain's IRB/BVI gateway (#20934).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct L2BviVrrpGroup {
+    pub(crate) is_v6: bool,
+    pub(crate) active: bool,
+    pub(crate) vmac: [u8; 6],
+    pub(crate) ipv4_addrs: Vec<Ipv4Addr>,
+    pub(crate) ipv6_addrs: Vec<Ipv6Addr>,
+}
+
+impl L2BviVrrpGroup {
+    /// RFC 3768 / RFC 5798 / RFC 9568 virtual router MAC:
+    /// `00:00:5e:00:01:<vrid>` (IPv4) or `00:00:5e:00:02:<vrid>` (IPv6).
+    #[inline]
+    pub(crate) fn rfc_vmac(is_v6: bool, vrid: u8) -> [u8; 6] {
+        [0x00, 0x00, 0x5e, 0x00, if is_v6 { 0x02 } else { 0x01 }, vrid]
+    }
+
+    /// RFC 9568 §5.2.9 link-local address derived from the IPv6 virtual router MAC.
+    #[inline]
+    pub(crate) fn rfc_v6_link_local(vrid: u8) -> Ipv6Addr {
+        Ipv6Addr::from([
+            0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x5e, 0xff, 0xfe, 0x00,
+            0x02, vrid,
+        ])
+    }
+}
+
 /// Bridge Virtual Interface (IRB) binding attached to a bridge domain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct L2BviRuntime {
@@ -315,6 +343,61 @@ pub(crate) struct L2BviRuntime {
     pub(crate) ipv4_addrs: Vec<Ipv4Addr>,
     pub(crate) ipv6_addrs: Vec<Ipv6Addr>,
     pub(crate) redundancy_group: i32,
+    pub(crate) vrrp_groups: Vec<L2BviVrrpGroup>,
+}
+
+impl L2BviRuntime {
+    /// Reports whether `dst_mac` matches `self.mac` or any Active VRRP virtual MAC (#20934).
+    #[inline]
+    pub(crate) fn matches_gateway_mac(&self, dst_mac: [u8; 6]) -> bool {
+        if dst_mac == self.mac {
+            return true;
+        }
+        if self.vrrp_groups.is_empty() {
+            return false;
+        }
+        self.vrrp_groups
+            .iter()
+            .any(|vg| vg.active && vg.vmac == dst_mac)
+    }
+
+    /// Returns the source/sender MAC to use when answering an ARP Request for
+    /// `target_ip` on this BVI (#20934): an Active IPv4 VRRP group's virtual
+    /// MAC wins for its VIPs, an inactive (BACKUP) VRRP group's non-own VIP is
+    /// not answered, and the BVI's own IPv4 addresses answer with `self.mac`.
+    #[inline]
+    pub(crate) fn arp_reply_mac_for_v4(&self, target_ip: Ipv4Addr) -> Option<[u8; 6]> {
+        for vg in &self.vrrp_groups {
+            if !vg.is_v6 && vg.ipv4_addrs.contains(&target_ip) {
+                if vg.active {
+                    return Some(vg.vmac);
+                }
+                return None;
+            }
+        }
+        if self.ipv4_addrs.contains(&target_ip) {
+            return Some(self.mac);
+        }
+        None
+    }
+
+    /// Returns the source/TLLADDR MAC to use when answering an IPv6 Neighbor
+    /// Solicitation for `target_ip` on this BVI (#20934).
+    #[inline]
+    pub(crate) fn ndp_reply_mac_for_v6(&self, target_ip: Ipv6Addr) -> Option<[u8; 6]> {
+        for vg in &self.vrrp_groups {
+            if vg.is_v6 && vg.ipv6_addrs.contains(&target_ip) {
+                if vg.active {
+                    return Some(vg.vmac);
+                }
+                return None;
+            }
+        }
+        if self.ipv6_addrs.contains(&target_ip) {
+            return Some(self.mac);
+        }
+        None
+    }
 }
 
 /// Static MAC entry configured on a bridge domain.
@@ -457,22 +540,38 @@ impl L2State {
         self.domains.get(idx as usize).map(|d| d.bd_id)
     }
 
-    /// Derive a deterministic locally-administered unicast MAC for a bridge domain's BVI
-    /// when the operator did not supply an explicit MAC (`02:bf:bd:<id_hi>:<id_lo>:<hash>`).
-    /// Matches Go `deriveBVIMAC19575` byte-for-byte.
-    pub(crate) fn derive_bvi_mac(bd_name: &str, ordinal: u16) -> [u8; 6] {
+    /// Derive a non-colliding BVI MAC folding `(bd_name, first_member_mac)` via
+    /// 24-bit folded FNV-1a so two redundant routers with identical bridge-domain
+    /// config and different physical port MACs never collide (#20934).
+    /// Matches Go `DeriveBridgeDomainBVIMAC` / `DeriveBridgeDomainBVIMACWithSeed` byte-for-byte.
+    pub(crate) fn derive_bvi_mac_with_seed(
+        bd_name: &str,
+        first_member_mac: Option<[u8; 6]>,
+    ) -> [u8; 6] {
         let mut h: u32 = 0x811c_9dc5;
         for b in bd_name.as_bytes() {
             h ^= u32::from(*b);
             h = h.wrapping_mul(0x0100_0193);
         }
+        if let Some(seed_mac) = first_member_mac {
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0100_0193);
+            for b in seed_mac {
+                h ^= u32::from(b);
+                h = h.wrapping_mul(0x0100_0193);
+            }
+        }
+        let mut m = (h ^ (h >> 24)) & 0x00ff_ffff;
+        if m == 0 {
+            m = 1;
+        }
         [
             0x02,
             0xbf,
             0xbd,
-            (ordinal >> 8) as u8,
-            (ordinal & 0xff) as u8,
-            (h & 0xff) as u8,
+            ((m >> 16) & 0xff) as u8,
+            ((m >> 8) & 0xff) as u8,
+            (m & 0xff) as u8,
         ]
     }
 }
@@ -811,19 +910,28 @@ impl SharedL2Runtime {
                 let ep = L2Endpoint::Bvi {
                     irb_ifindex: bvi.irb_ifindex,
                 };
-                if !self
-                    .fib
-                    .insert_static_with_epoch(bd.bd_id, bvi.mac, ep, now_ns, epoch)
-                {
-                    deferred_bvi.push((bd.bd_id, 0, bvi.mac, ep));
+                let mut bvi_macs: smallvec::SmallVec<[[u8; 6]; 4]> = smallvec::SmallVec::new();
+                bvi_macs.push(bvi.mac);
+                for vg in &bvi.vrrp_groups {
+                    if vg.active && !bvi_macs.contains(&vg.vmac) {
+                        bvi_macs.push(vg.vmac);
+                    }
                 }
-                if multi_vlan {
-                    for &vid in &bd.vlan_ids {
-                        if !self
-                            .fib
-                            .insert_static_with_epoch_vlan(bd.bd_id, vid, bvi.mac, ep, now_ns, epoch)
-                        {
-                            deferred_bvi.push((bd.bd_id, vid, bvi.mac, ep));
+                for &mac in &bvi_macs {
+                    if !self
+                        .fib
+                        .insert_static_with_epoch(bd.bd_id, mac, ep, now_ns, epoch)
+                    {
+                        deferred_bvi.push((bd.bd_id, 0, mac, ep));
+                    }
+                    if multi_vlan {
+                        for &vid in &bd.vlan_ids {
+                            if !self
+                                .fib
+                                .insert_static_with_epoch_vlan(bd.bd_id, vid, mac, ep, now_ns, epoch)
+                            {
+                                deferred_bvi.push((bd.bd_id, vid, mac, ep));
+                            }
                         }
                     }
                 }
@@ -838,10 +946,19 @@ impl SharedL2Runtime {
         for bd in &state.domains {
             let multi_vlan = bd.is_multi_vlan();
             if let Some(bvi) = &bd.bvi {
-                bvi_keys.insert((bd.bd_id, 0, bvi.mac));
-                if multi_vlan {
-                    for &vid in &bd.vlan_ids {
-                        bvi_keys.insert((bd.bd_id, vid, bvi.mac));
+                let mut bvi_macs: smallvec::SmallVec<[[u8; 6]; 4]> = smallvec::SmallVec::new();
+                bvi_macs.push(bvi.mac);
+                for vg in &bvi.vrrp_groups {
+                    if vg.active && !bvi_macs.contains(&vg.vmac) {
+                        bvi_macs.push(vg.vmac);
+                    }
+                }
+                for &mac in &bvi_macs {
+                    bvi_keys.insert((bd.bd_id, 0, mac));
+                    if multi_vlan {
+                        for &vid in &bd.vlan_ids {
+                            bvi_keys.insert((bd.bd_id, vid, mac));
+                        }
                     }
                 }
             }
@@ -1073,3 +1190,51 @@ pub(crate) fn parse_mac(s: &str) -> Option<[u8; 6]> {
     }
     if count == 6 { Some(out) } else { None }
 }
+
+/// Reports whether an untagged L2 frame is a valid BVI local control frame
+/// (ARP/GARP, RFC 3768/5798/9568 VRRP with TTL/HopLimit == 255 and multicast
+/// dst `224.0.0.18` / `ff02::12`, or IPv6 ND RS/RA/NS/NA with HopLimit == 255).
+/// MUST only be combined with a trusted `locally_originated == true` flag so
+/// transit L3-forwarded packets can never spoof an output-ACL bypass (#20934).
+#[inline]
+pub(crate) fn is_bvi_local_control_frame(frame: &[u8]) -> bool {
+    const VRRP_V4_MCAST: [u8; 4] = [224, 0, 0, 18];
+    const VRRP_V6_MCAST: [u8; 16] = [
+        0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12,
+    ];
+    if frame.len() < 14 {
+        return false;
+    }
+    let mut off = 12usize;
+    let mut et = u16::from_be_bytes([frame[12], frame[13]]);
+    if (et == 0x8100 || et == 0x88A8) && frame.len() >= 18 {
+        et = u16::from_be_bytes([frame[16], frame[17]]);
+        off = 16;
+    }
+    let l3 = &frame[off + 2..];
+    match et {
+        0x0806 => l3.len() >= 28,
+        0x0800 => {
+            l3.len() >= 20
+                && (l3[0] >> 4) == 4
+                && l3[8] == 255
+                && l3[9] == 112
+                && l3[16..20] == VRRP_V4_MCAST
+        }
+        0x86DD => {
+            if l3.len() < 40 || (l3[0] >> 4) != 6 || l3[7] != 255 {
+                return false;
+            }
+            match l3[6] {
+                112 => l3[24..40] == VRRP_V6_MCAST,
+                58 => l3.len() >= 44 && (133..=136).contains(&l3[40]),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[path = "vrrp_irb_20934_tests.rs"]
+mod vrrp_irb_20934_tests;

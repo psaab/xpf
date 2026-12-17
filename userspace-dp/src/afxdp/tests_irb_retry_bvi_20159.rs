@@ -85,6 +85,7 @@ fn retry_pending_neigh_bridges_resolved_irb_packet_to_member_port_20159() {
             ipv4_addrs: vec![Ipv4Addr::new(10, 88, 0, 1)],
             ipv6_addrs: vec![],
             redundancy_group: 0,
+            vrrp_groups: Vec::new(),
         }),
         static_macs: vec![],
         filter_input: None,

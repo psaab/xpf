@@ -606,6 +606,18 @@
     "vlan_ids": [
       100
     ],
+    "vrrp_groups": [
+      {
+        "accept_data": true,
+        "active": true,
+        "is_ipv6": true,
+        "vips": [
+          "2001:db8:100::1"
+        ],
+        "virtual_mac": "00:00:5e:00:02:0a",
+        "vrid": 10
+      }
+    ],
     "vxlan": {
       "dst_port": 4789,
       "evpn_enabled": true,
@@ -651,6 +663,16 @@
     "interface": "ge-0/0/1.0",
     "mac": "02:aa:bb:cc:dd:01",
     "vlan_id": 100
+  },
+  "bridge_vrrp_group_snapshot": {
+    "accept_data": true,
+    "active": true,
+    "is_ipv6": true,
+    "vips": [
+      "2001:db8:100::1"
+    ],
+    "virtual_mac": "00:00:5e:00:02:0a",
+    "vrid": 10
   },
   "bridge_vxlan_snapshot": {
     "dst_port": 4789,
@@ -888,6 +910,18 @@
         ],
         "vlan_ids": [
           100
+        ],
+        "vrrp_groups": [
+          {
+            "accept_data": true,
+            "active": true,
+            "is_ipv6": true,
+            "vips": [
+              "2001:db8:100::1"
+            ],
+            "virtual_mac": "00:00:5e:00:02:0a",
+            "vrid": 10
+          }
         ],
         "vxlan": {
           "dst_port": 4789,

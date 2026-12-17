@@ -371,31 +371,34 @@ func (vi *vrrpInstance) sendGARPReservedMode(vips []string, epoch, ownerGen uint
 			vi.vipMu.Unlock()
 			continue
 		}
-		target := l2announce.AnnounceTarget{
-			Iface:  vi.cfg.Interface,
-			IP:     ip,
-			SrcMAC: vi.virtualMACForFamily(ip.To4() == nil),
-			Kind:   l2announce.AnnounceVIP,
-			Burst:  count,
-		}
-		if ip.To4() != nil {
-			if gwIP, ok := GatewayProbeTarget(ipNet); ok && !gwIP.Equal(ip.To4()) {
-				target.ProbeIP = gwIP
+		var targets []l2announce.AnnounceTarget
+		if vi.cfg.IsIRB && len(vi.cfg.BridgeMembers) > 0 {
+			targets = BuildIRBFloodAnnounceTargets(vi.cfg.BridgeMembers, uint8(vi.cfg.GroupID), []string{vip}, count)
+		} else {
+			target := l2announce.AnnounceTarget{
+				Iface:  vi.cfg.Interface,
+				IP:     ip,
+				SrcMAC: vi.virtualMACForFamily(ip.To4() == nil),
+				Kind:   l2announce.AnnounceVIP,
+				Burst:  count,
 			}
+			if ip.To4() != nil {
+				if gwIP, ok := GatewayProbeTarget(ipNet); ok && !gwIP.Equal(ip.To4()) {
+					target.ProbeIP = gwIP
+				}
+			}
+			targets = []l2announce.AnnounceTarget{target}
 		}
-		// #17052/#17325: frame sequence via the shared leaf announce engine; the
+		// #17052/#17325/#20934: frame sequence via the shared leaf announce engine; the
 		// sender still runs under vipMu so markGARPAnnouncedLocked and
 		// the per-VIP ownership fence keep their exact semantics.
-		res := l2announce.SendAnnounceTargets([]l2announce.AnnounceTarget{target}, stillMaster, l2announce.AnnounceSender{
+		res := l2announce.SendAnnounceTargets(targets, stillMaster, l2announce.AnnounceSender{
 			GARP: garpBurstFn, NA: naBurstFn, Probe: arpProbeFn,
 		})
 		announced := res.Sent > 0 // GARP/NA first-frame success only (probe never counts)
-		// Probe-success Info fires on probe success alone (#17052 M3):
-		// the probe exists for routers that ignore broadcast GARP, so
-		// requiring announced would silence exactly the rebind that worked.
-		if ip.To4() != nil && target.ProbeIP != nil && res.ProbeSucceeded {
+		if ip.To4() != nil && len(targets) > 0 && targets[0].ProbeIP != nil && res.ProbeSucceeded {
 			slog.Info("vrrp: probed subnet gateway",
-				"key", vi.key(), "gw", target.ProbeIP, "interface", vi.cfg.Interface)
+				"key", vi.key(), "gw", targets[0].ProbeIP, "interface", targets[0].Iface)
 		}
 		if announced && stillMaster() {
 			vi.markGARPAnnouncedLocked(vip)

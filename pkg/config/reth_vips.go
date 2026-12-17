@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"sort"
+	"strings"
 )
 
 // RethVIPsByRG returns, for every redundancy group, the VIPs (CIDR strings)
@@ -203,6 +205,36 @@ func DeriveBridgeDomainBVIMAC(bdName string, _ int) string {
 	var h uint32 = 0x811c9dc5
 	for i := 0; i < len(bdName); i++ {
 		h ^= uint32(bdName[i])
+		h *= 0x01000193
+	}
+	m := (h ^ (h >> 24)) & 0x00ffffff
+	if m == 0 {
+		m = 1
+	}
+	return fmt.Sprintf("02:bf:bd:%02x:%02x:%02x", byte((m>>16)&0xff), byte((m>>8)&0xff), byte(m&0xff))
+}
+
+// DeriveBridgeDomainBVIMACWithSeed returns a deterministic locally-administered
+// BVI MAC (`02:bf:bd:XX:YY:ZZ`) incorporating both bdName and firstMemberMAC
+// (#20934). Incorporating the first bridge member's hardware MAC guarantees
+// that two redundant routers with identical bridge-domain configuration derive
+// non-colliding BVI MACs while remaining stable across unrelated bridge-domain
+// edits (#20132). When firstMemberMAC is empty or unparseable, it falls back to
+// DeriveBridgeDomainBVIMAC(bdName, 0) for full compatibility with memberless BDs.
+func DeriveBridgeDomainBVIMACWithSeed(bdName, firstMemberMAC string) string {
+	hw, err := net.ParseMAC(strings.TrimSpace(firstMemberMAC))
+	if err != nil || len(hw) != 6 {
+		return DeriveBridgeDomainBVIMAC(bdName, 0)
+	}
+	var h uint32 = 0x811c9dc5
+	for i := 0; i < len(bdName); i++ {
+		h ^= uint32(bdName[i])
+		h *= 0x01000193
+	}
+	h ^= 0xff
+	h *= 0x01000193
+	for i := 0; i < 6; i++ {
+		h ^= uint32(hw[i])
 		h *= 0x01000193
 	}
 	m := (h ^ (h >> 24)) & 0x00ffffff

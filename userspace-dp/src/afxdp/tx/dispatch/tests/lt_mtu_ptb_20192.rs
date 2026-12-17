@@ -460,6 +460,7 @@ fn lt_ptb_from_tagged_irb_with_empty_fdb_uses_physical_member_20641() {
             redundancy_group: 0,
             ipv4_addrs: vec![irb_v4],
             ipv6_addrs: vec![irb_v6],
+            vrrp_groups: Vec::new(),
         }),
         members: vec![crate::l2::L2MemberRuntime {
             name: format!("ge-0/0/0.{member_vlan}"),

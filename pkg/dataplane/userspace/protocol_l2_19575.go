@@ -18,6 +18,18 @@ type BridgeDomainSnapshot struct {
 	Members          []BridgeMemberSnapshot    `json:"members,omitempty"`
 	StaticMACs       []BridgeStaticMacSnapshot `json:"static_macs,omitempty"`
 	VXLAN            *BridgeVXLANSnapshot      `json:"vxlan,omitempty"`
+	VRRPGroups       []BridgeVrrpGroupSnapshot `json:"vrrp_groups,omitempty"`
+}
+
+// BridgeVrrpGroupSnapshot describes one VRRP virtual router attached to a
+// bridge domain's IRB/BVI gateway (#20934).
+type BridgeVrrpGroupSnapshot struct {
+	VRID       uint8    `json:"vrid"`
+	IsIPv6     bool     `json:"is_ipv6,omitempty"`
+	Active     bool     `json:"active"`
+	AcceptData bool     `json:"accept_data"`
+	VirtualMAC string   `json:"virtual_mac,omitempty"`
+	VIPs       []string `json:"vips,omitempty"`
 }
 
 type BridgeMemberSnapshot struct {

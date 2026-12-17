@@ -70,6 +70,45 @@ fn populate_vrrp_parity(snapshot: &ConfigSnapshot, state: &mut ForwardingState) 
             }
         }
     }
+    // #20934: enforce BridgeVrrpGroupSnapshot.accept_data == false scoped to
+    // the BVI's routing domain (including RFC 9568 auto-derived IPv6 vLL).
+    for bd in &snapshot.bridge_domains {
+        if bd.irb_ifindex <= 0 || bd.vrrp_groups.is_empty() {
+            continue;
+        }
+        let rd = crate::afxdp::forwarding::ingress_routing_domain_with_logical(
+            state,
+            bd.irb_ifindex,
+            None,
+        );
+        for vg in &bd.vrrp_groups {
+            if vg.accept_data {
+                continue;
+            }
+            for raw_ip in &vg.vips {
+                let ip_opt = raw_ip
+                    .parse::<IpAddr>()
+                    .ok()
+                    .or_else(|| raw_ip.parse::<ipnet::IpNet>().ok().map(|n| n.addr()));
+                match ip_opt {
+                    Some(IpAddr::V4(v4)) => {
+                        state.parity.vrrp_no_accept_v4.insert((rd, v4));
+                    }
+                    Some(IpAddr::V6(v6)) => {
+                        state.parity.vrrp_no_accept_v6.insert((rd, v6));
+                    }
+                    None => {}
+                }
+            }
+            if vg.is_ipv6 && vg.vrid != 0 {
+                let vll = Ipv6Addr::from([
+                    0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0x00, 0x5e, 0xff, 0xfe, 0x00, 0x02,
+                    vg.vrid,
+                ]);
+                state.parity.vrrp_no_accept_v6.insert((rd, vll));
+            }
+        }
+    }
 }
 
 /// Carry over `Arc<GreSequenceState>` across reloads, tunnel link flaps, and

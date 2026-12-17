@@ -62,6 +62,7 @@ func wireSpecimenTypes() map[string]any {
 		"bridge_domain_snapshot":                        &BridgeDomainSnapshot{},
 		"bridge_member_snapshot":                        &BridgeMemberSnapshot{},
 		"bridge_static_mac_snapshot":                    &BridgeStaticMacSnapshot{},
+		"bridge_vrrp_group_snapshot":                    &BridgeVrrpGroupSnapshot{},
 		"bridge_vxlan_snapshot":                         &BridgeVXLANSnapshot{},
 		"capture_control_request":                       &CaptureControlRequest{},
 		"capture_control_response":                      &CaptureControlResponse{},

@@ -183,6 +183,8 @@ never deletes an address this package installs, because those carry no stamp.
 - `vmac_20933.go` — RFC 3768/5798/9568 virtual MAC helpers, VRRPv2 timing,
   RFC 9568 IPv4 v3 checksum TX mode selection, and multi-interface tracking
   priority/withdrawal evaluation (#20933).
+- `irb_20934.go` — userspace-dp IRB bridge-domain member resolution,
+  member-driven operational link state, and per-member GARP/NA flooding (#20934).
 - `instance.go` — per-instance state machine core: the `vrrpInstance`
   struct, `newInstance`, `updateConfigHeld`, the timer arms
   (`armAdvertTimer`/`armMasterDownTimer`), the `run` loop, `stepBackup`/

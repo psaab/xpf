@@ -646,7 +646,7 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 		domains.add(inst.Family)
 		desiredMap[key] = inst
 		desiredIfaces[inst.Interface] = struct{}{}
-		if inst.TrackInterface != "" || len(inst.TrackInterfaces) > 0 {
+		if inst.TrackInterface != "" || len(inst.TrackInterfaces) > 0 || (inst.IsIRB && len(inst.BridgeMembers) > 0) {
 			needsLinkWatcher = true
 		}
 	}

@@ -3714,6 +3714,14 @@ fn wire_invariant_default_specimens() {
         redundancy_group: 1,
         age_seconds: 7,
     };
+    let populated_bridge_vrrp = BridgeVrrpGroupSnapshot {
+        vrid: 10,
+        is_ipv6: true,
+        active: true,
+        accept_data: true,
+        virtual_mac: "00:00:5e:00:02:0a".into(),
+        vips: vec!["2001:db8:100::1".into()],
+    };
     let populated_bridge_domain = BridgeDomainSnapshot {
         name: "bd-19575".into(),
         vlan_ids: vec![100],
@@ -3727,6 +3735,7 @@ fn wire_invariant_default_specimens() {
         members: vec![populated_bridge_member.clone()],
         static_macs: vec![populated_bridge_static_mac.clone()],
         vxlan: Some(populated_bridge_vxlan.clone()),
+        vrrp_groups: vec![populated_bridge_vrrp.clone()],
     };
     let populated_l2_filter_term = L2FilterTermSnapshot {
         name: "allow-arp".into(),
@@ -3829,6 +3838,10 @@ fn wire_invariant_default_specimens() {
     s.insert(
         "bridge_static_mac_snapshot".into(),
         dump(&populated_bridge_static_mac),
+    );
+    s.insert(
+        "bridge_vrrp_group_snapshot".into(),
+        dump(&populated_bridge_vrrp),
     );
     s.insert("l2_filter_snapshot".into(), dump(&populated_l2_filter));
     s.insert(

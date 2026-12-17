@@ -18,6 +18,133 @@ func deriveBVIMAC19575(bdName string, bdOrdinal int) string {
 	return config.DeriveBridgeDomainBVIMAC(bdName, bdOrdinal)
 }
 
+func firstBridgeMemberMAC20934(
+	cfg *config.Config,
+	bd *config.BridgeDomainConfig,
+	ifaceByName map[string]InterfaceSnapshot,
+) string {
+	if cfg == nil || bd == nil || len(ifaceByName) == 0 {
+		return ""
+	}
+	for _, ref := range cfg.BridgeDomainEnabledMemberUnits(bd) {
+		if isBridgeMemberAdminDisabled20131(cfg, ref, ifaceByName) {
+			continue
+		}
+		if row, ok := ifaceByName[ref]; ok && row.HardwareAddr != "" {
+			return row.HardwareAddr
+		}
+		base, _ := splitUnitRef19575(ref)
+		if row, ok := ifaceByName[base]; ok && row.HardwareAddr != "" {
+			return row.HardwareAddr
+		}
+	}
+	return ""
+}
+
+// irbLinkUpFromMembers20934 computes member-driven operational LinkUp for an
+// IRB bridge-domain gateway (#20934): an IRB is operationally up iff at least
+// one enabled bridge member port is up. A member with nil LinkUp (synthetic
+// unit test without kernel netlink state) counts as up, while explicit
+// LinkUp=false across all enabled members (or zero enabled members when
+// members exist in config) marks the IRB down.
+func irbLinkUpFromMembers20934(
+	cfg *config.Config,
+	bd *config.BridgeDomainConfig,
+	ifaceByName map[string]InterfaceSnapshot,
+) bool {
+	if cfg == nil || bd == nil {
+		return false
+	}
+	refs := cfg.BridgeDomainEnabledMemberUnits(bd)
+	if len(refs) == 0 {
+		// If the BD explicitly declared members or interfaces are configured
+		// with none enabled, the IRB has no active member port -> down.
+		if len(bd.Members) > 0 || (cfg.Interfaces.Interfaces != nil && len(cfg.Interfaces.Interfaces) > 0) {
+			return false
+		}
+		return true
+	}
+	for _, ref := range refs {
+		if isBridgeMemberAdminDisabled20131(cfg, ref, ifaceByName) {
+			continue
+		}
+		if row, ok := ifaceByName[ref]; ok {
+			if row.LinkUp == nil || *row.LinkUp {
+				return true
+			}
+			continue
+		}
+		base, _ := splitUnitRef19575(ref)
+		if row, ok := ifaceByName[base]; ok {
+			if row.LinkUp == nil || *row.LinkUp {
+				return true
+			}
+			continue
+		}
+		// Member not yet materialized in rows (synthetic fixture): treat as up.
+		return true
+	}
+	return false
+}
+
+// collectBridgeVRRPGroups20934 lowers VRRP groups configured on bd.RoutingInterface
+// (e.g. `irb.100`) into deterministic BridgeVrrpGroupSnapshot rows (#20934).
+func collectBridgeVRRPGroups20934(cfg *config.Config, bd *config.BridgeDomainConfig) []BridgeVrrpGroupSnapshot {
+	if cfg == nil || bd == nil || bd.RoutingInterface == "" || bd.VXLAN != nil || cfg.Interfaces.Interfaces == nil {
+		return nil
+	}
+	base, unitNum := splitUnitRef19575(bd.RoutingInterface)
+	ifc := cfg.Interfaces.Interfaces[base]
+	if ifc == nil || ifc.Disable {
+		return nil
+	}
+	u := ifc.Units[unitNum]
+	if u == nil || u.Disable || len(u.VRRPGroups) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(u.VRRPGroups))
+	for k, vg := range u.VRRPGroups {
+		if vg != nil && vg.ID >= config.MinVRRPGroupID && vg.ID <= config.MaxVRRPGroupID {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	active := snapshotLiveActiveVRRP20933()
+	tunMap := cfg.TunnelNameMap()
+	irbLinuxIf := cfg.ResolveKernelIfNameWith(bd.RoutingInterface, tunMap)
+	brName := "br-" + bd.Name
+
+	out := make([]BridgeVrrpGroupSnapshot, 0, len(keys))
+	for _, k := range keys {
+		vg := u.VRRPGroups[k]
+		isV6 := vrrpSnapshotGroupIsIPv6(k, vg)
+		vips := make([]string, 0, len(vg.VirtualAddresses))
+		for _, raw := range config.DedupeVRRPVIPs(vg.VirtualAddresses) {
+			if ip := canonicalVRRPSnapshotIP(raw); ip != "" {
+				vips = append(vips, ip)
+			}
+		}
+		isMaster := isVRRPGroupMasterInMap20933(active, irbLinuxIf, vg.ID, isV6) ||
+			isVRRPGroupMasterInMap20933(active, bd.RoutingInterface, vg.ID, isV6) ||
+			isVRRPGroupMasterInMap20933(active, brName, vg.ID, isV6)
+		out = append(out, BridgeVrrpGroupSnapshot{
+			VRID:       uint8(vg.ID),
+			IsIPv6:     isV6,
+			Active:     isMaster,
+			AcceptData: !config.VRRPGroupAcceptDataOff(vg),
+			VirtualMAC: config.VRRPGroupVirtualMAC(isV6, vg.ID),
+			VIPs:       vips,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsIPv6 != out[j].IsIPv6 {
+			return !out[i].IsIPv6
+		}
+		return out[i].VRID < out[j].VRID
+	})
+	return out
+}
+
 func virtualIRBIfindex19575(irbName string, bdOrdinal int) int {
 	if _, unitStr, ok := strings.Cut(irbName, "."); ok {
 		if n, err := strconv.Atoi(unitStr); err == nil && n >= 0 && n < 5000 {
@@ -50,6 +177,10 @@ func ensureIRBInterfaceSnapshots19575(cfg *config.Config, rows []InterfaceSnapsh
 	if len(irbToBD) == 0 {
 		return rows
 	}
+	rowByName := make(map[string]InterfaceSnapshot, len(rows))
+	for _, row := range rows {
+		rowByName[row.Name] = row
+	}
 	for i := range rows {
 		bdOrd, ok := irbToBD[rows[i].Name]
 		if !ok {
@@ -63,14 +194,15 @@ func ensureIRBInterfaceSnapshots19575(cfg *config.Config, rows []InterfaceSnapsh
 			if bd.BviMAC != "" {
 				rows[i].HardwareAddr = bd.BviMAC
 			} else {
-				rows[i].HardwareAddr = deriveBVIMAC19575(bd.Name, bdOrd)
+				firstMAC := firstBridgeMemberMAC20934(cfg, bd, rowByName)
+				rows[i].HardwareAddr = config.DeriveBridgeDomainBVIMACWithSeed(bd.Name, firstMAC)
 			}
 		}
 		if rows[i].MTU <= 0 {
 			rows[i].MTU = 1500
 		}
 		if !rows[i].AdminDisabled {
-			up := true
+			up := irbLinkUpFromMembers20934(cfg, bd, rowByName)
 			rows[i].LinkUp = &up
 		}
 	}
@@ -114,7 +246,7 @@ func buildOneBridgeDomainSnapshot19575(
 	if len(bd.VlanIDs) > 0 {
 		snap.VlanIDs = append([]int(nil), bd.VlanIDs...)
 	}
-	populateBridgeDomainBVI19575(&snap, bd, bdIdx, ifaceByName)
+	populateBridgeDomainBVI19575(cfg, &snap, bd, bdIdx, ifaceByName)
 	snap.Members = collectBridgeDomainMembers19575(cfg, bd, ifaceByName)
 	for _, sm := range bd.StaticMACs {
 		snap.StaticMACs = append(snap.StaticMACs, BridgeStaticMacSnapshot{
@@ -124,10 +256,12 @@ func buildOneBridgeDomainSnapshot19575(
 		})
 	}
 	snap.VXLAN = buildBridgeVXLANSnapshot19576(cfg, bd, ifaceByName)
+	snap.VRRPGroups = collectBridgeVRRPGroups20934(cfg, bd)
 	return snap
 }
 
 func populateBridgeDomainBVI19575(
+	cfg *config.Config,
 	snap *BridgeDomainSnapshot,
 	bd *config.BridgeDomainConfig,
 	bdIdx int,
@@ -148,7 +282,8 @@ func populateBridgeDomainBVI19575(
 	case ok && row.HardwareAddr != "":
 		snap.BviMAC = row.HardwareAddr
 	default:
-		snap.BviMAC = deriveBVIMAC19575(bd.Name, bdIdx)
+		firstMAC := firstBridgeMemberMAC20934(cfg, bd, ifaceByName)
+		snap.BviMAC = config.DeriveBridgeDomainBVIMACWithSeed(bd.Name, firstMAC)
 	}
 }
 

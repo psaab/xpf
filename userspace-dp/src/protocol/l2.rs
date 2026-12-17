@@ -85,6 +85,39 @@ pub(crate) struct BridgeDomainSnapshot {
     /// #19576: optional VXLAN overlay binding for this bridge domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vxlan: Option<super::vxlan::BridgeVxlanSnapshot>,
+    /// #20934: VRRP virtual routers attached to this bridge domain's IRB/BVI gateway.
+    #[serde(
+        rename = "vrrp_groups",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protocol::null_tolerant_vec"
+    )]
+    pub vrrp_groups: Vec<BridgeVrrpGroupSnapshot>,
+}
+
+/// One VRRP virtual router attached to a bridge domain's IRB/BVI gateway (#20934).
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct BridgeVrrpGroupSnapshot {
+    #[serde(default)]
+    pub vrid: u8,
+    #[serde(
+        rename = "is_ipv6",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub is_ipv6: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(rename = "accept_data", default)]
+    pub accept_data: bool,
+    #[serde(rename = "virtual_mac", default, skip_serializing_if = "String::is_empty")]
+    pub virtual_mac: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protocol::null_tolerant_vec"
+    )]
+    pub vips: Vec<String>,
 }
 
 /// One member interface belonging to a bridge domain.

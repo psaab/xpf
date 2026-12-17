@@ -55,6 +55,7 @@ fn build_irb_forwarding_20158(
             ipv4_addrs: vec![irb_v4],
             ipv6_addrs: vec![irb_v6],
             redundancy_group: 0,
+            vrrp_groups: Vec::new(),
         }),
         static_macs: Vec::new(),
         filter_input: None,
@@ -887,6 +888,7 @@ fn irb_multi_vid_trunk_generated_ptb_preserves_learned_vid_and_native_20635() {
                 redundancy_group: 0,
                 ipv4_addrs: vec![irb_v4],
                 ipv6_addrs: Vec::new(),
+                vrrp_groups: Vec::new(),
             }),
             members: vec![
                 L2MemberRuntime {
@@ -1172,6 +1174,7 @@ fn irb_multi_vid_trunk_generated_ptb_preserves_learned_vid_and_native_20635() {
             redundancy_group: 0,
             ipv4_addrs: vec![irb_v4],
             ipv6_addrs: Vec::new(),
+            vrrp_groups: Vec::new(),
         }),
         members: vec![
             // Tagged member 100 intentionally listed BEFORE native member 110.

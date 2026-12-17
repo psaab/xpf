@@ -62,10 +62,13 @@ type Instance struct {
 	VirtualAddresses  []string // CIDR notation
 	AuthType          string   // "" or "md5"
 	AuthKey           string
-	TrackInterface    string       // first tracked interface mirror
-	TrackPriorityCost int          // first tracked interface cost mirror
-	TrackInterfaces   []TrackEntry // #20933: multi-interface tracking (up to 16)
-	GARPCount         int          // gratuitous ARP count per VIP on failover; 0 = default (3)
+	TrackInterface    string            // first tracked interface mirror
+	TrackPriorityCost int               // first tracked interface cost mirror
+	TrackInterfaces   []TrackEntry      // #20933: multi-interface tracking (up to 16)
+	IsIRB             bool              // #20934: true when running on a bridge-domain irb.<unit> gateway
+	BridgeDomain      string            // #20934: owning bridge domain name when IsIRB is true
+	BridgeMembers     []IRBBridgeMember // #20934: enabled bridge-domain member ports for IRB flooding & link state
+	GARPCount         int               // gratuitous ARP count per VIP on failover; 0 = default (3)
 }
 
 // vrrpTunnelNameMapFn is the vrrp-side twin of pkg/config's tunnelNameMapFn
@@ -160,7 +163,9 @@ func CollectInstances(cfg *config.Config) []*Instance {
 			// (ge-0/0/0.100 → ge-0-0-0.100) and a non-zero unit map to the
 			// exact netdev InterfaceByName expects.
 			tm := getTunMap()
-			kernelIf := cfg.ResolveKernelIfNameWith(fmt.Sprintf("%s.%d", ifName, unitNum), tm)
+			unitRef := fmt.Sprintf("%s.%d", ifName, unitNum)
+			kernelIf := cfg.ResolveKernelIfNameWith(unitRef, tm)
+			bdName, bridgeMembers, isIRB := ResolveIRBBridgeMembers(cfg, unitRef, tm)
 			for _, vgKey := range groupKeys {
 				vg := unit.VRRPGroups[vgKey]
 				vips := config.DedupeVRRPVIPs(vg.VirtualAddresses)
@@ -199,6 +204,9 @@ func CollectInstances(cfg *config.Config) []*Instance {
 					TrackInterface:    resolveTrackInterface(cfg, vg.TrackInterface, tm),
 					TrackPriorityCost: vg.TrackPriorityDelta,
 					TrackInterfaces:   resolvedTracks,
+					IsIRB:             isIRB,
+					BridgeDomain:      bdName,
+					BridgeMembers:     bridgeMembers,
 				}
 				// #16558 / #20933: Junos inet6-advertise-interval (IPv6) and
 				// fast-interval (IPv4 VRRPv3) are already milliseconds and take

@@ -610,6 +610,12 @@ func validateOneBridgeDomainOptions19575(cfg *Config, bd *BridgeDomainConfig) er
 	if bd.BviMAC != "" && !isValidUnicastMAC19575(bd.BviMAC) {
 		return fmt.Errorf("bridge-domain %s: invalid bvi-mac %q (must be a non-zero unicast MAC address)", bd.Name, bd.BviMAC)
 	}
+	if bd.BviMAC != "" && IsVRRPVirtualMAC(bd.BviMAC) {
+		return fmt.Errorf("bridge-domain %s: bvi-mac %q is inside the reserved RFC VRRP virtual MAC range (00:00:5e:00:01:xx / 00:00:5e:00:02:xx) (#20934)", bd.Name, bd.BviMAC)
+	}
+	if bd.VXLAN != nil && bd.RoutingInterface != "" && cfg.irbHasVRRP20934(bd.RoutingInterface) {
+		return fmt.Errorf("bridge-domain %s: VRRP on VXLAN bridge-domain routing-interface %s is not supported (#20934)", bd.Name, bd.RoutingInterface)
+	}
 	if bd.macAgingExplicit && (bd.MacAgingSeconds < minBridgeMacAgingSec19575 || bd.MacAgingSeconds > maxBridgeMacAgingSec19575) {
 		return fmt.Errorf("bridge-domain %s: mac-table-aging-time %d out of range (%d-%d seconds)",
 			bd.Name, bd.MacAgingSeconds, minBridgeMacAgingSec19575, maxBridgeMacAgingSec19575)
@@ -766,4 +772,117 @@ func validateInterfaceL2Unit19575(ifName string, unitNum int, u *InterfaceUnit) 
 			ifName, unitNum, u.L2VlanRewriteAction)
 	}
 	return nil
+}
+
+// irbHasVRRP20934 reports whether routingRef (e.g. "irb.100") has any
+// configured VRRP group (#20934).
+func (c *Config) irbHasVRRP20934(routingRef string) bool {
+	if c == nil || c.Interfaces.Interfaces == nil {
+		return false
+	}
+	base, unitStr, ok := strings.Cut(routingRef, ".")
+	if !ok {
+		return false
+	}
+	unitNum, err := strconv.Atoi(unitStr)
+	if err != nil {
+		return false
+	}
+	ifc := c.Interfaces.Interfaces[base]
+	if ifc == nil || ifc.Disable {
+		return false
+	}
+	u := ifc.Units[unitNum]
+	if u == nil || u.Disable {
+		return false
+	}
+	return len(u.VRRPGroups) > 0
+}
+
+// BridgeDomainForIRB returns the bridge domain whose routing-interface matches
+// irbRef (e.g. "irb.100"), or nil if none (#20934).
+func (c *Config) BridgeDomainForIRB(irbRef string) *BridgeDomainConfig {
+	if c == nil || irbRef == "" {
+		return nil
+	}
+	for _, bd := range c.BridgeDomains {
+		if bd != nil && bd.RoutingInterface == irbRef {
+			return bd
+		}
+	}
+	return nil
+}
+
+// BridgeDomainEnabledMemberUnits returns sorted enabled member unit refs
+// belonging to bd (explicit `bridge-domains <bd> interface` plus `family bridge`
+// units intersecting `bd.VlanIDs`) (#20934).
+func (c *Config) BridgeDomainEnabledMemberUnits(bd *BridgeDomainConfig) []string {
+	if c == nil || bd == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(ref string) {
+		if ref == "" {
+			return
+		}
+		if _, ok := seen[ref]; ok {
+			return
+		}
+		base, unitStr, hasDot := strings.Cut(ref, ".")
+		unitNum := 0
+		if hasDot {
+			if n, err := strconv.Atoi(unitStr); err == nil {
+				unitNum = n
+			}
+		}
+		if ifc := c.Interfaces.Interfaces[base]; ifc != nil {
+			if ifc.Disable {
+				return
+			}
+			if u := ifc.Units[unitNum]; u != nil && u.Disable {
+				return
+			}
+		}
+		seen[ref] = struct{}{}
+		out = append(out, ref)
+	}
+	for _, m := range bd.Members {
+		add(m)
+	}
+	if len(bd.VlanIDs) > 0 && c.Interfaces.Interfaces != nil {
+		bdVlans := make(map[int]bool, len(bd.VlanIDs))
+		for _, v := range bd.VlanIDs {
+			bdVlans[v] = true
+		}
+		ifNames := make([]string, 0, len(c.Interfaces.Interfaces))
+		for name := range c.Interfaces.Interfaces {
+			ifNames = append(ifNames, name)
+		}
+		sort.Strings(ifNames)
+		for _, ifName := range ifNames {
+			ifc := c.Interfaces.Interfaces[ifName]
+			if ifc == nil || ifc.Disable {
+				continue
+			}
+			unitNums := make([]int, 0, len(ifc.Units))
+			for n := range ifc.Units {
+				unitNums = append(unitNums, n)
+			}
+			sort.Ints(unitNums)
+			for _, n := range unitNums {
+				u := ifc.Units[n]
+				if u == nil || u.Disable || !u.FamilyBridge {
+					continue
+				}
+				for _, vid := range u.BridgeVLANMembers {
+					if bdVlans[vid] {
+						add(fmt.Sprintf("%s.%d", ifName, n))
+						break
+					}
+				}
+			}
+		}
+	}
+	return out
 }

@@ -7,8 +7,8 @@ use super::acl::{
 use super::fib::{DEFAULT_MAC_AGING_SECS, DEFAULT_MAC_TABLE_SIZE};
 use super::vlan::L2VlanRewriteAction;
 use super::{
-    BridgeDomainRuntime, L2BviRuntime, L2IngressBinding, L2IngressKey, L2MemberRuntime, L2State,
-    L2StaticMacRuntime, SharedL2Runtime, parse_mac,
+    BridgeDomainRuntime, L2BviRuntime, L2BviVrrpGroup, L2IngressBinding, L2IngressKey,
+    L2MemberRuntime, L2State, L2StaticMacRuntime, SharedL2Runtime, parse_mac,
 };
 use crate::protocol::{
     BridgeDomainSnapshot, BridgeMemberSnapshot, BridgeStaticMacSnapshot, ConfigSnapshot,
@@ -308,9 +308,20 @@ fn compile_bd_bvi(
     if irb_ifindex <= 0 {
         return None;
     }
+    let first_member_mac = bd_snap.members.iter().find_map(|m| {
+        snapshot
+            .interfaces
+            .iter()
+            .find(|i| {
+                (!m.name.is_empty() && i.name == m.name)
+                    || (!m.linux_name.is_empty() && i.linux_name == m.linux_name)
+                    || (!m.parent_linux_name.is_empty() && i.linux_name == m.parent_linux_name)
+            })
+            .and_then(|i| parse_mac(&i.hardware_addr))
+    });
     let mac = parse_mac(&bd_snap.bvi_mac)
         .or_else(|| iface_row.and_then(|i| parse_mac(&i.hardware_addr)))
-        .unwrap_or_else(|| L2State::derive_bvi_mac(&bd_snap.name, ordinal));
+        .unwrap_or_else(|| L2State::derive_bvi_mac_with_seed(&bd_snap.name, first_member_mac));
     let mut ipv4_addrs: Vec<Ipv4Addr> = Vec::new();
     let mut ipv6_addrs: Vec<Ipv6Addr> = Vec::new();
     let mut rg = 0i32;
@@ -330,6 +341,50 @@ fn compile_bd_bvi(
             }
         }
     }
+    let mut vrrp_groups: Vec<L2BviVrrpGroup> = Vec::with_capacity(bd_snap.vrrp_groups.len());
+    for vg in &bd_snap.vrrp_groups {
+        if vg.vrid == 0 {
+            continue;
+        }
+        let vmac = parse_mac(&vg.virtual_mac)
+            .unwrap_or_else(|| L2BviVrrpGroup::rfc_vmac(vg.is_ipv6, vg.vrid));
+        let mut vg_v4: Vec<Ipv4Addr> = Vec::new();
+        let mut vg_v6: Vec<Ipv6Addr> = Vec::new();
+        for raw in &vg.vips {
+            let ip_opt = raw
+                .parse::<IpNet>()
+                .ok()
+                .map(|n| n.addr())
+                .or_else(|| raw.parse::<IpAddr>().ok());
+            match ip_opt {
+                Some(IpAddr::V4(v4)) if !vg.is_ipv6 => {
+                    if !vg_v4.contains(&v4) {
+                        vg_v4.push(v4);
+                    }
+                }
+                Some(IpAddr::V6(v6)) if vg.is_ipv6 => {
+                    if !vg_v6.contains(&v6) {
+                        vg_v6.push(v6);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if vg.is_ipv6 {
+            let ll = L2BviVrrpGroup::rfc_v6_link_local(vg.vrid);
+            if !vg_v6.contains(&ll) {
+                vg_v6.push(ll);
+            }
+        }
+        vrrp_groups.push(L2BviVrrpGroup {
+            is_v6: vg.is_ipv6,
+            active: vg.active,
+            vmac,
+            ipv4_addrs: vg_v4,
+            ipv6_addrs: vg_v6,
+        });
+    }
+    let _ = ordinal;
     state.bvi_by_ifindex.insert(irb_ifindex, bd_idx);
     Some(L2BviRuntime {
         irb_name: bd_snap.routing_interface.clone(),
@@ -339,6 +394,7 @@ fn compile_bd_bvi(
         ipv4_addrs,
         ipv6_addrs,
         redundancy_group: rg,
+        vrrp_groups,
     })
 }
 

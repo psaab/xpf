@@ -421,6 +421,7 @@ type trackedPollTarget struct {
 func (m *Manager) pollTrackedLinks() {
 	m.mu.RLock()
 	tracked := make(map[string][]trackedPollTarget)
+	var irbInsts []*vrrpInstance
 	for key, vi := range m.instances {
 		names, gen := vi.trackedInterfacesSnapshot()
 		for _, name := range names {
@@ -429,6 +430,9 @@ func (m *Manager) pollTrackedLinks() {
 				vi:       vi,
 				trackGen: gen,
 			})
+		}
+		if len(vi.irbMemberNames()) > 0 {
+			irbInsts = append(irbInsts, vi)
 		}
 	}
 	m.mu.RUnlock()
@@ -443,6 +447,9 @@ func (m *Manager) pollTrackedLinks() {
 			target.vi.setTrackDownIfMatch(name, target.trackGen, down)
 		}
 		m.mu.RUnlock()
+	}
+	for _, vi := range irbInsts {
+		vi.syncIRBMemberLinkState(m.linkState)
 	}
 }
 
@@ -504,6 +511,11 @@ func (m *Manager) isInterfaceTracked(ifName string) bool {
 				return true
 			}
 		}
+		for _, name := range vi.irbMemberNames() {
+			if name == ifName {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -527,6 +539,12 @@ func (m *Manager) applyTrackedLinkState(ifName string, up bool) {
 	defer m.mu.RUnlock()
 	for _, vi := range m.instances {
 		vi.setTrackDownFor(ifName, !up)
+		for _, member := range vi.irbMemberNames() {
+			if member == ifName {
+				vi.syncIRBMemberLinkState(m.linkState)
+				break
+			}
+		}
 	}
 }
 

@@ -153,6 +153,8 @@ fn evaluate_filter_chain(
     L2AclVerdict::Accept
 }
 
+use super::is_bvi_local_control_frame;
+
 /// Prepare one egress frame for `member`: check link/HA, rewrite VLAN + MTU into a pooled
 /// buffer (transmitting trunk native-VLAN frames untagged), and evaluate egress L2 ACL.
 pub(super) fn prepare_egress_member(
@@ -162,6 +164,18 @@ pub(super) fn prepare_egress_member(
     raw_frame: &[u8],
     now_ns: u64,
     ha_active: &impl Fn(i32) -> bool,
+) -> Result<L2TxTarget, (L2DropReason, usize)> {
+    prepare_egress_member_inner(l2_state, bd, member, raw_frame, now_ns, ha_active, true)
+}
+
+fn prepare_egress_member_inner(
+    l2_state: &L2State,
+    bd: &BridgeDomainRuntime,
+    member: &L2MemberRuntime,
+    raw_frame: &[u8],
+    now_ns: u64,
+    ha_active: &impl Fn(i32) -> bool,
+    apply_output_acl: bool,
 ) -> Result<L2TxTarget, (L2DropReason, usize)> {
     if !member.link_up {
         return Err((L2DropReason::NoMembers, 0));
@@ -190,7 +204,7 @@ pub(super) fn prepare_egress_member(
         }
     }
 
-    if member.filter_output.is_some() || bd.filter_output.is_some() {
+    if apply_output_acl && (member.filter_output.is_some() || bd.filter_output.is_some()) {
         let Some(egress_fields) = L2FrameFields::parse(out_buf.as_slice()) else {
             recycle(out_buf);
             return Err((L2DropReason::Malformed, 0));
@@ -268,13 +282,21 @@ fn try_build_bvi_control_reply(
     ha_active: &impl Fn(i32) -> bool,
 ) -> Option<(L2TxTarget, Option<L2BviNeighborHint>)> {
     if let Some(req) = parse_arp_request_for_ip(raw_frame)
-        && bvi.ipv4_addrs.contains(&req.target_ip)
+        && let Some(reply_mac) = bvi.arp_reply_mac_for_v4(req.target_ip)
     {
         if !mac_is_learnable(req.sender_mac) {
             return None;
         }
-        let untagged = build_untagged_arp_reply_for_bvi(req, bvi.mac, req.target_ip);
-        match prepare_egress_member(l2_state, bd, ingress_member, &untagged, now_ns, ha_active) {
+        let untagged = build_untagged_arp_reply_for_bvi(req, reply_mac, req.target_ip);
+        match prepare_egress_member_inner(
+            l2_state,
+            bd,
+            ingress_member,
+            &untagged,
+            now_ns,
+            ha_active,
+            false,
+        ) {
             Ok(target) => {
                 runtime.stats.local().bvi_arp_replied.fetch_add(1, Ordering::Relaxed);
                 runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
@@ -293,10 +315,18 @@ fn try_build_bvi_control_reply(
     }
 
     if let Some(ns) = parse_ndp_solicitation(raw_frame)
-        && bvi.ipv6_addrs.contains(&ns.target_ip)
+        && let Some(reply_mac) = bvi.ndp_reply_mac_for_v6(ns.target_ip)
     {
-        let untagged = build_untagged_ndp_advert_for_bvi(ns, bvi.mac);
-        match prepare_egress_member(l2_state, bd, ingress_member, &untagged, now_ns, ha_active) {
+        let untagged = build_untagged_ndp_advert_for_bvi(ns, reply_mac);
+        match prepare_egress_member_inner(
+            l2_state,
+            bd,
+            ingress_member,
+            &untagged,
+            now_ns,
+            ha_active,
+            false,
+        ) {
             Ok(target) => {
                 runtime.stats.local().bvi_arp_replied.fetch_add(1, Ordering::Relaxed);
                 runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
@@ -446,7 +476,7 @@ fn evaluate_l2_unicast(
     ha_active: &impl Fn(i32) -> bool,
 ) -> Option<L2IngressAction> {
     if let Some(bvi) = &bd.bvi
-        && dst_mac == bvi.mac
+        && bvi.matches_gateway_mac(dst_mac)
     {
         return Some(handle_bvi_unicast(
             l2_state,
@@ -722,7 +752,8 @@ fn build_bvi_punt_for_bum(
     })
 }
 
-/// Bridge an L3-routed frame targeting `irb_ifindex` back into its bridge domain (`L3 -> L2`).
+/// Bridge a transit L3-routed frame targeting `irb_ifindex` back into its
+/// bridge domain (`L3 -> L2`). Transit frames ALWAYS enforce output ACLs.
 pub(crate) fn evaluate_l3_to_bvi_egress(
     l2_state: &L2State,
     runtime: &SharedL2Runtime,
@@ -730,6 +761,30 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
     routed_frame: &[u8],
     now_ns: u64,
     ha_active: impl Fn(i32) -> bool,
+) -> L3ToBviAction {
+    evaluate_l3_to_bvi_egress_with_origin(
+        l2_state,
+        runtime,
+        irb_ifindex,
+        routed_frame,
+        now_ns,
+        ha_active,
+        false,
+    )
+}
+
+/// Bridge an L3 frame targeting `irb_ifindex` back into its bridge domain.
+/// Only frames with trusted `locally_originated == true` that also pass strict
+/// [`is_bvi_local_control_frame`] validation bypass member/BD output ACLs
+/// (consistently across both known-unicast ARP/NUD probes and BUM floods, #20934).
+pub(crate) fn evaluate_l3_to_bvi_egress_with_origin(
+    l2_state: &L2State,
+    runtime: &SharedL2Runtime,
+    irb_ifindex: i32,
+    routed_frame: &[u8],
+    now_ns: u64,
+    ha_active: impl Fn(i32) -> bool,
+    locally_originated: bool,
 ) -> L3ToBviAction {
     if !l2_state.has_bridge_domains {
         return L3ToBviAction::NotBvi;
@@ -745,6 +800,8 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
         runtime.stats.inc_drop(L2DropReason::Malformed);
         return L3ToBviAction::Drop(L2DropReason::Malformed);
     }
+
+    let apply_output_acl = !(locally_originated && is_bvi_local_control_frame(routed_frame));
 
     let mut dst_mac = [0u8; 6];
     dst_mac.copy_from_slice(&routed_frame[0..6]);
@@ -766,8 +823,9 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
             && vx.vni == vni
             && (is_static || vx.has_effective_remote_vtep(bd.bd_id, runtime, vtep_ip))
         {
-            if let Err(reason) =
-                check_bd_output_acl_for_vxlan(l2_state, bd, runtime, routed_frame, now_ns)
+            if apply_output_acl
+                && let Err(reason) =
+                    check_bd_output_acl_for_vxlan(l2_state, bd, runtime, routed_frame, now_ns)
             {
                 return L3ToBviAction::Drop(reason);
             }
@@ -779,13 +837,14 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
             };
         }
         if let Some(dst_member) = bd.find_member_by_endpoint(dst_ep) {
-            return match prepare_egress_member(
+            return match prepare_egress_member_inner(
                 l2_state,
                 bd,
                 dst_member,
                 routed_frame,
                 now_ns,
                 &ha_active,
+                apply_output_acl,
             ) {
                 Ok(target) => {
                     runtime.stats.local().known_unicast.fetch_add(1, Ordering::Relaxed);
@@ -812,7 +871,15 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
             runtime.stats.local().flood_capped.fetch_add(1, Ordering::Relaxed);
             break;
         }
-        match prepare_egress_member(l2_state, bd, member, routed_frame, now_ns, &ha_active) {
+        match prepare_egress_member_inner(
+            l2_state,
+            bd,
+            member,
+            routed_frame,
+            now_ns,
+            &ha_active,
+            apply_output_acl,
+        ) {
             Ok(target) => targets.push(target),
             Err((L2DropReason::MtuExceeded, mtu)) => {
                 runtime.stats.inc_drop(L2DropReason::MtuExceeded);
