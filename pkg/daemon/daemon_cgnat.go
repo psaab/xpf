@@ -687,30 +687,66 @@ func (d *Daemon) syncPBABlockLeasesToPeer(forceEmpty bool) {
 	if d.cgnatShuttingDown.Load() {
 		return
 	}
-	ss := d.getSessionSync()
-	if ss == nil || !ss.PeerSupportsPBABlockLease() || !d.persistentNatLeaseGateOpen() {
+	queueFn := d.pbaQueueSyncLeasesFn
+	var ss *cluster.SessionSync
+	if queueFn == nil {
+		ss = d.getSessionSync()
+		if ss == nil || !ss.PeerSupportsPBABlockLease() || !d.persistentNatLeaseGateOpen() {
+			if forceEmpty {
+				d.pbaLastSyncNonEmpty.Store(true)
+			}
+			return
+		}
+		queueFn = ss.QueuePBABlockLeases
+	} else if !d.persistentNatLeaseGateOpen() {
+		if forceEmpty {
+			d.pbaLastSyncNonEmpty.Store(true)
+		}
 		return
 	}
-	mgr := d.userspaceManagerForCGNAT()
-	if mgr == nil {
-		return
+
+	var (
+		leases []dpuserspace.PBABlockSyncWire
+		err    error
+	)
+	if d.pbaExportSyncLeasesFn != nil {
+		leases, err = d.pbaExportSyncLeasesFn()
+	} else {
+		mgr := d.userspaceManagerForCGNAT()
+		if mgr == nil {
+			if forceEmpty {
+				d.pbaLastSyncNonEmpty.Store(true)
+			}
+			return
+		}
+		leases, err = mgr.PBAExportSyncLeases()
 	}
-	leases, err := mgr.PBAExportSyncLeases()
 	if err != nil {
+		if forceEmpty {
+			d.pbaLastSyncNonEmpty.Store(true)
+		}
 		slog.Debug("cgnat: export HA PBA block leases failed", "err", err)
 		return
 	}
 	if len(leases) == 0 {
-		// Send an empty full-set flush if the previous sync carried leases (or
-		// on explicit reconnect nudge) so the standby clears stale blocks.
-		if !forceEmpty && !d.pbaLastSyncNonEmpty.Swap(false) {
+		// #20765: retain empty-publication debt until a frame is actually
+		// written over an active sync connection. A failed write disconnects
+		// only the active fabric; an already-primed surviving fabric does not
+		// re-fire OnPeerConnected, so the next periodic sync tick must retry
+		// the clear instead of silently dropping it.
+		if !forceEmpty && !d.pbaLastSyncNonEmpty.Load() {
+			return
+		}
+		if err := queueFn(leases); err != nil {
+			d.pbaLastSyncNonEmpty.Store(true)
+			slog.Debug("cgnat: queue HA PBA block leases failed", "count", 0, "err", err)
 			return
 		}
 		d.pbaLastSyncNonEmpty.Store(false)
-	} else {
-		d.pbaLastSyncNonEmpty.Store(true)
+		return
 	}
-	if err := ss.QueuePBABlockLeases(leases); err != nil {
+	d.pbaLastSyncNonEmpty.Store(true)
+	if err := queueFn(leases); err != nil {
 		slog.Debug("cgnat: queue HA PBA block leases failed", "count", len(leases), "err", err)
 	}
 }

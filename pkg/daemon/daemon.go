@@ -20,6 +20,7 @@ import (
 	"github.com/psaab/xpf/pkg/bmp"
 	"github.com/psaab/xpf/pkg/clockskew"
 	"github.com/psaab/xpf/pkg/cluster"
+	"github.com/psaab/xpf/pkg/clusterfailover"
 	"github.com/psaab/xpf/pkg/coalesce"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
@@ -517,16 +518,18 @@ type Daemon struct {
 	pcpIfIndexFn          func(dev string) (uint16, bool)
 	pcpHASync             pcpHASyncState
 	// #19581: CGNAT RFC 8158 attribution logging & HA PBA lease sync lifecycle.
-	cgnatMu             sync.Mutex
-	cgnatShuttingDown   atomic.Bool
-	cgnatActivePools    atomic.Bool
-	pbaLastSyncNonEmpty atomic.Bool
-	natAttrExporter     *flowexport.NATAttributionExporter
-	cgnatLoopCancel     context.CancelFunc
-	cgnatLoopDone       chan struct{}
-	pbaImportCh         chan pbaImportBatch
-	pbaSyncNudgeCh      chan struct{}
-	cgnatNowFn          func() time.Time
+	cgnatMu               sync.Mutex
+	cgnatShuttingDown     atomic.Bool
+	cgnatActivePools      atomic.Bool
+	pbaLastSyncNonEmpty   atomic.Bool
+	natAttrExporter       *flowexport.NATAttributionExporter
+	cgnatLoopCancel       context.CancelFunc
+	cgnatLoopDone         chan struct{}
+	pbaImportCh           chan pbaImportBatch
+	pbaSyncNudgeCh        chan struct{}
+	cgnatNowFn            func() time.Time
+	pbaExportSyncLeasesFn func() ([]dpuserspace.PBABlockSyncWire, error)
+	pbaQueueSyncLeasesFn  func([]dpuserspace.PBABlockSyncWire) error
 	// ddnsReconcileNowCh nudges the DDNS reconcile loop for an immediate
 	// pass (config commit / VRRP MASTER takeover). Buffered depth 1 +
 	// non-blocking send: coalesces a burst into one pending wakeup.
@@ -2923,7 +2926,7 @@ func New(opts Options) (*Daemon, error) {
 		directVIPOwned:             make(map[int]bool),
 		rethServices:               make(map[int]rethServicesEdgeStatus),
 		localFailoverCommitReady:   make(map[int]bool),
-		localFailoverCommitTimeout: 3 * time.Second,
+		localFailoverCommitTimeout: clusterfailover.DefaultCommitSettle,
 		nonVIPAnnounced:            make(map[int]uint64),
 		localFailoverCommitDelay:   200 * time.Millisecond,
 		failoverActuations:         *newFailoverActuationRegistry(),

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -9,6 +10,10 @@ import (
 
 	"github.com/psaab/xpf/pkg/dataplane/userspace"
 )
+
+// ErrPBABlockLeaseNotConnected reports that QueuePBABlockLeases had no active
+// peer sync connection to write the PBA snapshot to (#20765).
+var ErrPBABlockLeaseNotConnected = errors.New("pba block lease sync: peer not connected")
 
 const (
 	// syncMsgPBABlockLease carries a chunked snapshot of active and hold-down
@@ -256,13 +261,16 @@ func (s *SessionSync) PeerSupportsPBABlockLease() bool {
 // unsupported message type 55.
 func (s *SessionSync) QueuePBABlockLeases(leases []userspace.PBABlockSyncWire) error {
 	if s == nil {
-		return nil
-	}
-	if !s.PeerSupportsPBABlockLease() {
-		return nil
+		return ErrPBABlockLeaseNotConnected
 	}
 	conn := s.getActiveConn()
 	if conn == nil {
+		return ErrPBABlockLeaseNotConnected
+	}
+	if !s.peerCapabilitiesLearned() {
+		return ErrPBABlockLeaseNotConnected
+	}
+	if s.PeerSnapshotProtocolVersion() < userspace.MinProtocolPBABlockLease {
 		return nil
 	}
 	epoch := s.pbaSyncEpoch.Add(1)

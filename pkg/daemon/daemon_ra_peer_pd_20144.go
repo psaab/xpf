@@ -229,6 +229,10 @@ func (d *Daemon) mergePeerDeprecatedPDPIOs(
 		}
 		if !entry.ExpiresAt.IsZero() {
 			pfx.ValidExpiresAt = entry.ExpiresAt.UnixNano()
+			if mono, ok := config.MonotonicExpiryNanos(entry.ExpiresAt); ok {
+				pfx.ValidExpiresAtMono = mono
+				pfx.ValidExpiresAtMonoSet = true
+			}
 		}
 		if existing, ok := raByIface[key]; ok {
 			// Skip if an equivalent deprecated PIO is already present.

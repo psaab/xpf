@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/psaab/xpf/pkg/cluster"
 	"github.com/psaab/xpf/pkg/clusterfailover"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -78,6 +79,9 @@ type Ownership interface {
 	// DataGroupIDs returns the configured non-control redundancy
 	// groups in ascending order.
 	DataGroupIDs() []int
+	// ReconcileGroupState returns a coherent local-membership and
+	// local/peer role snapshot for rg (#20672).
+	ReconcileGroupState(rg int) cluster.ReconcileGroupSnapshot
 }
 
 // Outcome is the machine-readable verdict of a post-deadline
@@ -135,8 +139,9 @@ func Reconcile(view Ownership, op clusterfailover.Op, err error) (string, Outcom
 	}
 	switch op.Kind {
 	case clusterfailover.KindRGFailoverNode:
-		if view.IsPeerPrimary(op.RG) {
-			if view.IsLocalPrimary(op.RG) {
+		snap := view.ReconcileGroupState(op.RG)
+		if snap.PeerPrimary {
+			if snap.LocalPrimary {
 				// #19033: a transfer that committed demoted this node
 				// through its #5640 fence before the peer promoted. A
 				// cached "peer is primary" bit while this node is still
@@ -144,9 +149,17 @@ func Reconcile(view Ownership, op clusterfailover.Op, err error) (string, Outcom
 				// return OK / "transfer committed".
 				return fmt.Sprintf("Cluster failover outcome unknown for redundancy group %d: forwarded request to node %d timed out; this node is still primary for redundancy group %d (cached peer view also reports primary on node %d) — verify ownership before retrying", op.RG, op.Node, op.RG, op.Node), OutcomeUnknown
 			}
+			if !snap.LocalKnown {
+				// #20672: local configuration no longer contains op.RG
+				// (e.g. removed during configuration turnover while a live
+				// peer-primary row persists). Without known local group
+				// membership, a timed-out request must reconcile to
+				// OutcomeUnknown rather than falsely reporting Committed.
+				return fmt.Sprintf("Cluster failover outcome unknown for redundancy group %d: forwarded request to node %d timed out; redundancy group %d is no longer locally configured (peer view reports primary on node %d) — verify ownership before retrying", op.RG, op.Node, op.RG, op.Node), OutcomeUnknown
+			}
 			return fmt.Sprintf("Manual failover completed for redundancy group %d (transfer committed on node %d; proxy response timed out after the peer committed)", op.RG, op.Node), OutcomeCommitted
 		}
-		if !view.PeerAlive() {
+		if !snap.PeerAlive {
 			return fmt.Sprintf("Cluster failover outcome unknown for redundancy group %d: forwarded request to node %d timed out and the peer is unreachable; verify redundancy group %d ownership before retrying", op.RG, op.Node, op.RG), OutcomeUnknown
 		}
 		return fmt.Sprintf("Cluster failover outcome unknown for redundancy group %d: forwarded request to node %d timed out; redundancy group %d is not primary on node %d — verify ownership before retrying", op.RG, op.Node, op.RG, op.Node), OutcomeUnknown

@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/psaab/xpf/pkg/cluster"
+	"github.com/psaab/xpf/pkg/clusterfailover"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/configstore"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
@@ -840,7 +841,7 @@ func (d *Daemon) wireClusterPeerFailoverHooks(ss *cluster.SessionSync) {
 	// the actuation-barrier contribution: if the owner takes longer than
 	// 20s to ack, the requester times out and sends NO commit, so a large
 	// registry timeout cannot delay a real commit past this lease.
-	d.cluster.SetRemoteTransferOutLeaseDuration(2*d.localFailoverCommitTimeout + 20*time.Second)
+	d.cluster.SetRemoteTransferOutLeaseDuration(clusterfailover.RemoteTransferOutLease(d.localFailoverCommitTimeout))
 	d.cluster.SetTransferReadinessFunc(d.userspaceTransferReadiness)
 	// #9569: the untargeted failover and ForceSecondary refuse a peer that did
 	// not apply the newest config this node sent.

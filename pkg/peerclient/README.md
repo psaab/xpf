@@ -22,10 +22,12 @@ takes an `Ownership` interface satisfied directly by
 frontends can map unknown to a distinct non-OK status without parsing
 the message; its message templates are byte-pinned by
 `peerclient_16154_test.go` against the pre-refactor twin wording.
-`OutcomeCommitted` requires the peer to be primary AND this node to no
-longer be primary (`!IsLocalPrimary`, #19033): a stale cached "peer is
-primary" heartbeat bit while this node is still primary reconciles to
-`OutcomeUnknown` (verify ownership before retrying), never OK.
+`OutcomeCommitted` requires the peer to be primary, the requested RG to be
+locally configured (`LocalKnown`, #20672), AND this node to no longer be
+primary (`!LocalPrimary`, #19033): a stale cached "peer is primary" heartbeat
+bit while this node is still primary, or while local config has removed the
+group during turnover, reconciles to `OutcomeUnknown` (verify ownership before
+retrying), never OK.
 
 ## One "reached the peer" test (#18559)
 

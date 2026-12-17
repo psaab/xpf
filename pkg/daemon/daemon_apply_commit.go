@@ -114,6 +114,14 @@ func withCommitReceiptSlot(ctx context.Context, etag *string) context.Context {
 	return context.WithValue(ctx, commitReceiptSlotKey{}, etag)
 }
 
+func hasCommitReceiptSlot(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	slot, ok := ctx.Value(commitReceiptSlotKey{}).(*string)
+	return ok && slot != nil
+}
+
 func recordCommitReceiptETag(ctx context.Context, etag string) {
 	if ctx == nil || etag == "" {
 		return
@@ -121,6 +129,38 @@ func recordCommitReceiptETag(ctx context.Context, etag string) {
 	if slot, ok := ctx.Value(commitReceiptSlotKey{}).(*string); ok && slot != nil {
 		*slot = etag
 	}
+}
+
+func (d *Daemon) promoteCommitWithOptionalReceipt(
+	ctx context.Context,
+	authority configstore.CommitAuthority,
+	comment string,
+	gen uint64,
+) (configstore.CommitReceipt, error) {
+	if hasCommitReceiptSlot(ctx) {
+		return d.store.CommitWithDescriptionGenReceiptAs(authority, comment, gen)
+	}
+	compiled, err := d.store.CommitWithDescriptionGenAs(authority, comment, gen)
+	if err != nil {
+		return configstore.CommitReceipt{}, err
+	}
+	return configstore.CommitReceipt{Compiled: compiled}, nil
+}
+
+func (d *Daemon) promoteCommitConfirmedWithOptionalReceipt(
+	ctx context.Context,
+	authority configstore.CommitAuthority,
+	minutes int,
+	gen, rollbackConfirmGen uint64,
+) (configstore.CommitReceipt, error) {
+	if hasCommitReceiptSlot(ctx) {
+		return d.store.CommitConfirmedGenAndConfirmReceiptAs(authority, minutes, gen, rollbackConfirmGen)
+	}
+	compiled, err := d.store.CommitConfirmedGenAndConfirmAs(authority, minutes, gen, rollbackConfirmGen)
+	if err != nil {
+		return configstore.CommitReceipt{}, err
+	}
+	return configstore.CommitReceipt{Compiled: compiled}, nil
 }
 
 // commitWithGenBinding runs the #5848 generation-bound commit transaction so
@@ -452,7 +492,7 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 			return d.deviceMapCommitPreflight(cand, nil)
 		},
 		func(gen uint64) (configstore.CommitReceipt, error) {
-			return d.store.CommitWithDescriptionGenReceiptAs(authority, comment, gen)
+			return d.promoteCommitWithOptionalReceipt(ctx, authority, comment, gen)
 		},
 	)
 	if err != nil {
@@ -1321,7 +1361,7 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 			if d.beforeCommitConfirmedPromotionForTest != nil {
 				d.beforeCommitConfirmedPromotionForTest()
 			}
-			return d.store.CommitConfirmedGenAndConfirmReceiptAs(authority, minutes, gen, rollbackConfirmGen)
+			return d.promoteCommitConfirmedWithOptionalReceipt(ctx, authority, minutes, gen, rollbackConfirmGen)
 		},
 	)
 	if err != nil {
