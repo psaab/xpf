@@ -2,10 +2,13 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/psaab/xpf/pkg/cliterm"
 	"github.com/psaab/xpf/pkg/cmdtree"
@@ -521,63 +524,7 @@ func (c *CLI) showBGP(args []string) error {
 		return nil
 
 	case "routes":
-		includeDefault, bgpVRFs := c.configuredProtocolVRFs(true)
-		var routes []frr.BGPRoute
-		var queryErrs []string
-		if includeDefault {
-			r, err := c.frr.GetBGPRoutes(context.Background())
-			if err != nil {
-				queryErrs = append(queryErrs, fmt.Sprintf("default: %v", err))
-			} else {
-				routes = append(routes, r...)
-			}
-		}
-		for _, vrf := range bgpVRFs {
-			r, err := c.frr.GetBGPRoutesVRF(context.Background(), vrf)
-			if err != nil {
-				queryErrs = append(queryErrs, fmt.Sprintf("%s: %v", vrf, err))
-				continue
-			}
-			routes = append(routes, r...)
-		}
-		if len(routes) == 0 {
-			if len(queryErrs) > 0 {
-				return fmt.Errorf("BGP routes: %s", strings.Join(queryErrs, "; "))
-			}
-			fmt.Println("No BGP routes")
-			return nil
-		}
-		showInstance := len(bgpVRFs) > 0
-		if !showInstance {
-			for _, r := range routes {
-				if r.Instance != "" {
-					showInstance = true
-					break
-				}
-			}
-		}
-		if showInstance {
-			fmt.Printf("  %-14s %-24s %-20s %s\n", "Instance", "Network", "Next-hop", "Path")
-			for _, r := range routes {
-				inst := r.Instance
-				if inst == "" {
-					inst = "default"
-				}
-				fmt.Printf("  %-14s %-24s %-20s %s\n",
-					termsafe.SanitizeRowForDisplay(inst, r.Network, r.NextHop, r.Path)...)
-			}
-		} else {
-			fmt.Printf("  %-24s %-20s %s\n", "Network", "Next-hop", "Path")
-			for _, r := range routes {
-				fmt.Printf("  %-24s %-20s %s\n",
-					termsafe.SanitizeRowForDisplay(r.Network, r.NextHop, r.Path)...)
-			}
-		}
-		if len(queryErrs) > 0 {
-			fmt.Printf("warning: partial BGP route display (%s)\n",
-				termsafe.SanitizeForDisplay(strings.Join(queryErrs, "; ")))
-		}
-		return nil
+		return c.showBGPRoutesStream(os.Stdout, cliMaxBGPRoutes)
 
 	case "neighbor":
 		ip := ""
@@ -1373,6 +1320,129 @@ func (c *CLI) showForwardingOptions() error {
 // port-mirroring and sampling families, whose instance types differ. The
 // issue named only the two port-mirroring renderers and said its census was a
 // FLOOR; measuring the tree found six sites across three files.
+var (
+	cliMaxBGPRoutes      = frr.MaxBGPRoutes
+	cliBGPStreamBudget   = 2 * time.Minute
+	errCLIBGPRouteLimit  = errors.New("cli BGP route output limit reached")
+	errCLIBGPWriteFailed = errors.New("cli BGP route output write failed")
+)
+
+// showBGPRoutesStream streams BGP routes incrementally across configured VRFs
+// with a single aggregate route ceiling, immediate header/row output, early
+// writer-termination propagation, and partial-error warnings (#20794).
+func (c *CLI) showBGPRoutesStream(w io.Writer, maxRoutes int) error {
+	if maxRoutes <= 0 {
+		maxRoutes = frr.MaxBGPRoutes
+	}
+	includeDefault, bgpVRFs := c.configuredProtocolVRFs(true)
+	vrfTargets := make([]string, 0, len(bgpVRFs)+1)
+	if includeDefault {
+		vrfTargets = append(vrfTargets, "")
+	}
+	vrfTargets = append(vrfTargets, bgpVRFs...)
+
+	showInstance := len(bgpVRFs) > 0
+	headerWritten := false
+	emitted := 0
+	truncated := false
+	var writeErr error
+	var queryErrs []string
+
+	streamCtx, cancel := context.WithTimeout(context.Background(), cliBGPStreamBudget)
+	defer cancel()
+
+	emitRoute := func(r frr.BGPRoute) error {
+		if emitted >= maxRoutes {
+			truncated = true
+			return errCLIBGPRouteLimit
+		}
+		if !headerWritten {
+			if r.Instance != "" {
+				showInstance = true
+			}
+			var err error
+			if showInstance {
+				_, err = fmt.Fprintf(w, "  %-14s %-24s %-20s %s\n", "Instance", "Network", "Next-hop", "Path")
+			} else {
+				_, err = fmt.Fprintf(w, "  %-24s %-20s %s\n", "Network", "Next-hop", "Path")
+			}
+			if err != nil {
+				writeErr = err
+				return errCLIBGPWriteFailed
+			}
+			headerWritten = true
+		}
+		var err error
+		if showInstance {
+			inst := r.Instance
+			if inst == "" {
+				inst = "default"
+			}
+			_, err = fmt.Fprintf(w, "  %-14s %-24s %-20s %s\n",
+				termsafe.SanitizeRowForDisplay(inst, r.Network, r.NextHop, r.Path)...)
+		} else {
+			_, err = fmt.Fprintf(w, "  %-24s %-20s %s\n",
+				termsafe.SanitizeRowForDisplay(r.Network, r.NextHop, r.Path)...)
+		}
+		if err != nil {
+			writeErr = err
+			return errCLIBGPWriteFailed
+		}
+		emitted++
+		return nil
+	}
+
+	for _, vrf := range vrfTargets {
+		if truncated || writeErr != nil {
+			break
+		}
+		remaining := maxRoutes - emitted
+		if remaining <= 0 {
+			// Pass 1 (never 0, which StreamBGPRoutesVRF treats as unbounded):
+			// if this VRF has any route, emitRoute returns errCLIBGPRouteLimit
+			// and stops vtysh; if empty, it finishes cleanly without truncating.
+			remaining = 1
+		}
+		vrfTrunc, err := c.frr.StreamBGPRoutesVRF(streamCtx, vrf, remaining, emitRoute)
+		if errors.Is(err, errCLIBGPWriteFailed) {
+			return writeErr
+		}
+		if errors.Is(err, errCLIBGPRouteLimit) {
+			err = nil
+			truncated = true
+		} else if vrfTrunc {
+			truncated = true
+		}
+		if err != nil {
+			label := vrf
+			if label == "" {
+				label = "default"
+			}
+			queryErrs = append(queryErrs, fmt.Sprintf("%s: %v", label, err))
+		}
+	}
+
+	if emitted == 0 {
+		if len(queryErrs) > 0 {
+			return fmt.Errorf("BGP routes: %s", strings.Join(queryErrs, "; "))
+		}
+		_, err := fmt.Fprintln(w, "No BGP routes")
+		return err
+	}
+	if truncated {
+		if _, err := fmt.Fprintf(w, "... truncated: showing %d BGP routes (limit %d)\n", emitted, maxRoutes); err != nil {
+			return err
+		}
+	}
+	if len(queryErrs) > 0 {
+		if _, err := fmt.Fprintf(w, "warning: partial BGP route display (%s)\n",
+			termsafe.SanitizeForDisplay(strings.Join(queryErrs, "; "))); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func sortedInstanceNames[T any](m map[string]T) []string {
 	names := make([]string, 0, len(m))
 	for name := range m {

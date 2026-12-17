@@ -158,10 +158,12 @@ func (d *Daemon) BootstrapImportSnapshot() BootstrapImport {
 func (d *Daemon) bootstrapShowSnapshot() bootstrapshow.Snapshot {
 	b := d.BootstrapImportSnapshot()
 	return bootstrapshow.Snapshot{
-		Status:  b.Status,
-		Error:   b.Error,
-		UnixSec: b.UnixSec,
-		Failed:  b.Failed,
+		Status:                b.Status,
+		Error:                 b.Error,
+		UnixSec:               b.UnixSec,
+		Failed:                b.Failed,
+		CurrentBootstrapKnown: true,
+		InBootstrap:           d.inBootstrap(),
 	}
 }
 

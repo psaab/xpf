@@ -75,8 +75,12 @@ func (rowEscapeExecutor6579) FrrReloadPyTest(context.Context, string) error {
 
 func (rowEscapeExecutor6579) VtyshLoad(context.Context, string) ([]byte, error) { return nil, nil }
 
-func (rowEscapeExecutor6579) VtyshStream(context.Context, string) (io.ReadCloser, func() error, error) {
-	return io.NopCloser(strings.NewReader("")), func() error { return nil }, nil
+func (e rowEscapeExecutor6579) VtyshStream(ctx context.Context, cmd string) (io.ReadCloser, func() error, error) {
+	out, err := e.Vtysh(ctx, cmd)
+	if err != nil {
+		return nil, nil, err
+	}
+	return io.NopCloser(strings.NewReader(out)), func() error { return nil }, nil
 }
 
 func (rowEscapeExecutor6579) VtyshDaemon(context.Context, string, string) ([]byte, error) {

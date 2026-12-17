@@ -64,6 +64,10 @@ func (s *Server) GetNATSource(_ context.Context, _ *pb.GetNATSourceRequest) (*pb
 	}
 
 	resp := &pb.GetNATSourceResponse{}
+	var runtimeVerdicts dpuserspace.AppliedNATSnapshotVerdicts
+	if len(cfg.Security.NAT.Source) > 0 {
+		runtimeVerdicts = s.natRuntimeVerdicts()
+	}
 	for _, rs := range cfg.Security.NAT.Source {
 		for _, rule := range rs.Rules {
 			action := natshow.SourceRuleAction(rule)
@@ -81,10 +85,9 @@ func (s *Server) GetNATSource(_ context.Context, _ *pb.GetNATSourceRequest) (*pb
 				info.Type = "pool"
 				info.Pool = rule.Then.PoolName
 			}
-			// #7473: carry the builder's verdict, from the same pkg/config
-			// composition the CLI and REST surfaces use, so the three cannot
-			// disagree about which rules are armed.
-			if reason := config.SourceNATRuleNotInstalledReasonWithRuntime(cfg, rule, natRuleRuntimeReason(s.natRuntimeVerdicts(), rs.Name, rule.Name)); reason != "" {
+			// #7473, #20774: acquire one applied verdict snapshot per RPC and
+			// carry the builder's verdict from the shared pkg/config predicate.
+			if reason := config.SourceNATRuleNotInstalledReasonWithRuntime(cfg, rule, natRuleRuntimeReason(runtimeVerdicts, rs.Name, rule.Name)); reason != "" {
 				info.NotInstalled = true
 				info.NotInstalledReason = config.SourceNATDisarmReasonText(reason)
 			}
@@ -245,6 +248,10 @@ func (s *Server) GetNATPoolStats(ctx context.Context, _ *pb.GetNATPoolStatsReque
 
 	// Named pools
 	grpcOverBudget := config.SourceNATAggregateOverBudgetPools(cfg)
+	var poolRuntimeVerdicts dpuserspace.AppliedNATSnapshotVerdicts
+	if len(cfg.Security.NAT.SourcePools) > 0 {
+		poolRuntimeVerdicts = s.natRuntimeVerdicts()
+	}
 	for _, name := range sortedMapKeys(cfg.Security.NAT.SourcePools) {
 		pool := cfg.Security.NAT.SourcePools[name]
 		portLow, portHigh := pool.PortLow, pool.PortHigh
@@ -267,11 +274,11 @@ func (s *Server) GetNATPoolStats(ctx context.Context, _ *pb.GetNATPoolStatsReque
 		// missed the singular `address` field. The compiler's verdict answers
 		// all three; the shared multiplication above is unchanged.
 		totalPorts64, cfgPoolDisarm := config.SourceNATPoolReportablePorts(pool, name, portLow, portHigh, grpcOverBudget)
-		// #16547: runtime quarantine fills the config gap; a quarantined
+		// #16547, #20774: runtime quarantine fills the config gap; a quarantined
 		// pool installs nothing, so capacity reads 0 like a refused pool.
 		poolDisarm := cfgPoolDisarm
 		if poolDisarm == "" {
-			poolDisarm = natPoolRuntimeReason(s.natRuntimeVerdicts(), name)
+			poolDisarm = natPoolRuntimeReason(poolRuntimeVerdicts, name)
 			if poolDisarm != "" {
 				totalPorts64 = 0
 			}
@@ -460,6 +467,10 @@ func (s *Server) GetNATRuleStats(_ context.Context, req *pb.GetNATRuleStatsReque
 
 	// Source NAT rules (default when nat_type is empty or "source")
 	if req.NatType == "" || req.NatType == "source" {
+		var ruleRuntimeVerdicts dpuserspace.AppliedNATSnapshotVerdicts
+		if len(cfg.Security.NAT.Source) > 0 {
+			ruleRuntimeVerdicts = s.natRuntimeVerdicts()
+		}
 		for _, rs := range cfg.Security.NAT.Source {
 			if req.RuleSet != "" && rs.Name != req.RuleSet {
 				continue
@@ -503,7 +514,7 @@ func (s *Server) GetNATRuleStats(_ context.Context, req *pb.GetNATRuleStatsReque
 				if pool, ok := cfg.Security.NAT.SourcePools[rule.Then.PoolName]; ok && pool != nil && pool.PortNoTranslation {
 					srcInfo.PortNoTranslation = true
 				}
-				if reason := config.SourceNATRuleNotInstalledReasonWithRuntime(cfg, rule, natRuleRuntimeReason(s.natRuntimeVerdicts(), rs.Name, rule.Name)); reason != "" {
+				if reason := config.SourceNATRuleNotInstalledReasonWithRuntime(cfg, rule, natRuleRuntimeReason(ruleRuntimeVerdicts, rs.Name, rule.Name)); reason != "" {
 					srcInfo.NotInstalled = true
 					srcInfo.NotInstalledReason = config.SourceNATDisarmReasonText(reason)
 				}

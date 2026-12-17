@@ -29,8 +29,12 @@ func (e *vrfRoutingExec20553) FrrReloadPyTest(context.Context, string) error {
 	return errors.New("not used")
 }
 func (e *vrfRoutingExec20553) VtyshLoad(context.Context, string) ([]byte, error) { return nil, nil }
-func (e *vrfRoutingExec20553) VtyshStream(context.Context, string) (io.ReadCloser, func() error, error) {
-	return io.NopCloser(strings.NewReader("")), func() error { return nil }, nil
+func (e *vrfRoutingExec20553) VtyshStream(ctx context.Context, cmd string) (io.ReadCloser, func() error, error) {
+	out, err := e.Vtysh(ctx, cmd)
+	if err != nil {
+		return nil, nil, err
+	}
+	return io.NopCloser(strings.NewReader(out)), func() error { return nil }, nil
 }
 func (e *vrfRoutingExec20553) VtyshDaemon(context.Context, string, string) ([]byte, error) {
 	return nil, nil

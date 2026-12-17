@@ -1047,18 +1047,11 @@ func (s *Server) MonitorInterface(req *pb.MonitorInterfaceRequest, stream grpc.S
 			}
 		} else {
 			names, kernelNames := summaryInterfaces()
-			snaps := make(map[string]*monitoriface.Snapshot, len(names))
-			newPrev := make(map[string]*monitoriface.Snapshot, len(names))
-			for _, name := range names {
-				snap := readSnap(kernelNames[name])
-				if snap == nil {
-					continue
-				}
-				newPrev[name] = snap
-				snaps[name] = snap
-			}
+			// #20875: index ProcessStatus.Bindings once per summary tick in O(B)
+			// instead of rescanning all bindings per interface row in O(I*B).
+			snaps := monitoriface.ReadSummarySnapshots(s.monitorInterfaceDataplane(), statusReader, names, kernelNames)
 			monitoriface.RenderTrafficSummary(&buf, hostname, names, kernelNames, snaps, prevAll, summaryMode, startTime)
-			prevAll = newPrev
+			prevAll = snaps
 		}
 
 		if sendErr, xfer := sendMonitorInterfaceFrame(stream, &pb.MonitorInterfaceResponse{Frame: buf.String()}, release); sendErr != nil {
