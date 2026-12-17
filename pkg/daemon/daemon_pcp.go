@@ -1411,7 +1411,11 @@ func (d *Daemon) stopPCP() {
 }
 
 // PCPStats returns a live counter and listener-health snapshot for Prometheus,
-// gRPC, and CLI (`show security nat pcp`) (#20193).
+// gRPC, and CLI (`show security nat pcp`) (#20193). All listener counters and
+// retry state are captured together under d.pcpMu (matching the reconcile lock
+// order: d.pcpMu -> listener/retry locks) so concurrent reconciliation cannot
+// produce a torn tuple while keeping expiry and server stats outside d.pcpMu
+// (#20818).
 func (d *Daemon) PCPStats() *pcp.Stats {
 	d.pcpMu.Lock()
 	srv := d.pcpSrv
@@ -1420,6 +1424,11 @@ func (d *Daemon) PCPStats() *pcp.Stats {
 	desired := d.pcpDesiredBindings
 	failed := d.pcpFailedBindings
 	unresolved := d.pcpUnresolvedBindings
+	active := 0
+	if ln != nil {
+		active = len(ln.ActiveBindings())
+	}
+	retrying := backend.listenerRetryRunning()
 	d.pcpMu.Unlock()
 	if srv == nil {
 		return nil
@@ -1427,16 +1436,12 @@ func (d *Daemon) PCPStats() *pcp.Stats {
 	now := time.Now()
 	srv.Expire(now)
 	st := srv.Stats(now)
-	active := 0
-	if ln != nil {
-		active = len(ln.ActiveBindings())
-	}
 	st.ListenerStateKnown = true
 	st.BindingsDesired = desired
 	st.BindingsActive = active
 	st.BindingsFailed = failed
 	st.BindingsUnresolved = unresolved
-	st.ListenerRetrying = backend.listenerRetryRunning()
+	st.ListenerRetrying = retrying
 	return &st
 }
 

@@ -3,10 +3,71 @@ package daemon
 import (
 	"log/slog"
 	"net/netip"
+	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/pcp"
 )
+
+// pcpPoolEntryContainsAddr evaluates one source-NAT pool member or exclusion
+// specification (CIDR prefix, bare IP, or "<lo> to <hi>" range) against an
+// already-unmapped address. valid is false when raw fails to parse so
+// exclusion evaluation can fail closed like userspace-dp's CGNAT loader.
+func pcpPoolEntryContainsAddr(raw string, addr netip.Addr) (matched bool, valid bool) {
+	s := strings.TrimSpace(raw)
+	if loStr, hiStr, ok := strings.Cut(s, " to "); ok {
+		lo, e1 := netip.ParseAddr(strings.TrimSpace(loStr))
+		hi, e2 := netip.ParseAddr(strings.TrimSpace(hiStr))
+		if e1 != nil || e2 != nil {
+			return false, false
+		}
+		lo, hi = lo.Unmap(), hi.Unmap()
+		if lo.Is4() != hi.Is4() || lo.Compare(hi) > 0 {
+			return false, false
+		}
+		if addr.Is4() != lo.Is4() {
+			return false, true
+		}
+		return lo.Compare(addr) <= 0 && addr.Compare(hi) <= 0, true
+	}
+	if pfx, err := netip.ParsePrefix(s); err == nil {
+		return pfx.Contains(addr), true
+	}
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.Unmap() == addr, true
+	}
+	return false, false
+}
+
+// pcpPoolContainsAddr reports whether extIP is a member of pool's effective
+// address set (contained in pool.Addresses and not excluded by
+// pool.ExcludeAddresses) (#20669). Malformed exclusions fail closed.
+func pcpPoolContainsAddr(pool *config.NATPool, extIP netip.Addr) bool {
+	if pool == nil {
+		return false
+	}
+	extIP = extIP.Unmap()
+	if !extIP.IsValid() {
+		return false
+	}
+	included := false
+	for _, raw := range pool.Addresses {
+		if matched, ok := pcpPoolEntryContainsAddr(raw, extIP); ok && matched {
+			included = true
+			break
+		}
+	}
+	if !included {
+		return false
+	}
+	for _, raw := range pool.ExcludeAddresses {
+		matched, ok := pcpPoolEntryContainsAddr(raw, extIP)
+		if !ok || matched {
+			return false
+		}
+	}
+	return true
+}
 
 func pcpPoolContainsTuple(pool *config.NATPool, extIP netip.Addr, extPort uint16) bool {
 	if pool == nil || pool.PortNoTranslation || pool.Deterministic != nil || pool.PortRangeInvalidSpec != "" {
@@ -27,20 +88,7 @@ func pcpPoolContainsTuple(pool *config.NATPool, extIP netip.Addr, extPort uint16
 	if int(extPort) < portLow || int(extPort) > portHigh {
 		return false
 	}
-	for _, raw := range pool.Addresses {
-		if pfx, err := netip.ParsePrefix(raw); err == nil {
-			if pfx.Contains(extIP) {
-				return true
-			}
-			continue
-		}
-		if addr, err := netip.ParseAddr(raw); err == nil {
-			if addr.Unmap() == extIP {
-				return true
-			}
-		}
-	}
-	return false
+	return pcpPoolContainsAddr(pool, extIP)
 }
 
 func pcpEvaluateSubscriber(cfg *config.Config, meta pcpInsideMeta, addr netip.Addr) (pcp.Subscriber, bool) {
