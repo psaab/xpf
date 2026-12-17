@@ -162,11 +162,16 @@ func PlanConfigImpactAtPathForNode(oldTree, newTree *ConfigTree, path []string, 
 	if path[0] == "groups" {
 		return planGroupsScopedImpactForNode(oldTree, newTree, path, nodeID)
 	}
+	if isAuthoredExpansionScopePath(path) {
+		return planAuthoredExpansionScopedImpactForNode(oldTree, newTree, path, nodeID)
+	}
 	oldEff, oldDiag := effectiveTreeForImpactForNode(oldTree, nodeID)
 	newEff, newDiag := effectiveTreeForImpactForNode(newTree, nodeID)
 	oldScoped := selectScopedTreeForImpact(oldEff, path)
 	newScoped := selectScopedTreeForImpact(newEff, path)
-	plan := planConfigImpactEffective(oldScoped, newScoped)
+	preserveEmptyAncestorsForScopedImpact(oldEff, oldScoped, newScoped)
+	preserveEmptyAncestorsForScopedImpact(newEff, newScoped, oldScoped)
+	plan := planConfigImpactEffectiveWithContext(oldScoped, newScoped, oldEff, newEff)
 	plan.Warnings = appendExpansionWarningsForImpact(oldTree == newTree, oldDiag, newDiag)
 	return plan
 }
@@ -254,11 +259,16 @@ func selectScopedTreeForImpact(tree *ConfigTree, path []string) *ConfigTree {
 }
 
 func planConfigImpactEffective(oldEff, newEff *ConfigTree) *ImpactPlan {
+	return planConfigImpactEffectiveWithContext(oldEff, newEff, oldEff, newEff)
+}
+
+func planConfigImpactEffectiveWithContext(oldEff, newEff, oldFull, newFull *ConfigTree) *ImpactPlan {
 	var changes []ImpactChange
 
 	oldSections := groupChildrenByName(oldEff)
 	newSections := groupChildrenByName(newEff)
 	sectionNames := sortedUnionKeys(oldSections, newSections)
+	topSNMPChanged := canonicalNodesText(oldSections["snmp"]) != canonicalNodesText(newSections["snmp"])
 
 	for _, sec := range sectionNames {
 		oNodes := oldSections[sec]
@@ -270,7 +280,7 @@ func planConfigImpactEffective(oldEff, newEff *ConfigTree) *ImpactPlan {
 		case "interfaces":
 			changes = append(changes, diffInterfacesImpact(oNodes, nNodes)...)
 		case "system":
-			changes = append(changes, diffSystemImpact(oNodes, nNodes)...)
+			changes = append(changes, diffSystemImpact(oNodes, nNodes, oldFull, newFull, topSNMPChanged)...)
 		case "security":
 			changes = append(changes, diffSecurityImpact(oNodes, nNodes)...)
 		case "protocols":
@@ -683,10 +693,11 @@ func changedPortAttributes(oIfaceNodes, nIfaceNodes []*Node) []string {
 	return attrs
 }
 
-func diffSystemImpact(oRoots, nRoots []*Node) []ImpactChange {
+func diffSystemImpact(oRoots, nRoots []*Node, oldFull, newFull *ConfigTree, topSNMPChanged bool) []ImpactChange {
 	oProps := groupChildrenOfNodes(oRoots)
 	nProps := groupChildrenOfNodes(nRoots)
 	names := sortedUnionKeys(oProps, nProps)
+	directSNMPChanged := topSNMPChanged || canonicalNodesText(oProps["snmp"]) != canonicalNodesText(nProps["snmp"])
 
 	var out []ImpactChange
 	for _, prop := range names {
@@ -718,6 +729,30 @@ func diffSystemImpact(oRoots, nRoots []*Node) []ImpactChange {
 				RestartWhy:  "SNMP agent configuration changed",
 				RestartCost: "SNMP daemon reloaded",
 			})
+		case prop == "processes":
+			// #20701: `system processes snmpd disable` transitions start or
+			// stop a configured SNMP agent; classify effective snmpd enablement
+			// transitions as ImpactServiceRestart deduplicated against direct
+			// SNMP stanza changes.
+			oldConf, oldDis := treeSNMPEffectiveState(oldFull)
+			newConf, newDis := treeSNMPEffectiveState(newFull)
+			oldEnabled := oldConf && !oldDis
+			newEnabled := newConf && !newDis
+			if oldDis != newDis && oldEnabled != newEnabled {
+				if !directSNMPChanged {
+					out = append(out, ImpactChange{
+						Kind:        "services-snmp",
+						Verb:        diffVerb(oNodes, nNodes),
+						Path:        "system processes snmpd",
+						Impact:      ImpactServiceRestart,
+						Services:    []string{"snmpd"},
+						RestartWhy:  "SNMP process enablement changed",
+						RestartCost: "SNMP daemon stopped or started",
+					})
+				}
+			} else {
+				out = append(out, makeHotChange("system", "system "+prop, oNodes, nNodes))
+			}
 		default:
 			out = append(out, makeHotChange("system", "system "+prop, oNodes, nNodes))
 		}
@@ -1061,10 +1096,11 @@ func collectUnitNodes(nodes []*Node) map[string][]*Node {
 
 // collectUnitRestartAttrs extracts canonical representations for every
 // port-restarting attribute on logical unit nodes, handling both braced
-// children (`unit 0 { vlan-id 100; }`) and packed statements
-// (`unit 0 vlan-id 100;`).
+// children (`unit 0 { vlan-id 100; }`, `unit 0 { vlan-tags ...; }`) and packed
+// statements (`unit 0 vlan-id 100;`, `unit 0 vlan-tags ...;`) (#20696).
 func collectUnitRestartAttrs(units []*Node) map[string]string {
 	parts := make(map[string][]string)
+	collectUnitVlanTagAttrs(units, parts)
 	for _, u := range units {
 		if u == nil {
 			continue
@@ -1074,7 +1110,7 @@ func collectUnitRestartAttrs(units []*Node) map[string]string {
 				continue
 			}
 			attr := ch.Keys[0]
-			if !portRestartUnitAttrs[attr] {
+			if attr == "vlan-id" || attr == "inner-vlan-id" || !portRestartUnitAttrs[attr] {
 				continue
 			}
 			parts[attr] = append(parts[attr], strings.TrimSpace(canonicalNodesText([]*Node{ch})))
@@ -1083,7 +1119,7 @@ func collectUnitRestartAttrs(units []*Node) map[string]string {
 			tail := u.Keys[2:]
 			for i := 0; i < len(tail); i++ {
 				attr := tail[i]
-				if !portRestartUnitAttrs[attr] {
+				if attr == "vlan-id" || attr == "inner-vlan-id" || !portRestartUnitAttrs[attr] {
 					continue
 				}
 				if i+1 < len(tail) && !portRestartUnitAttrs[tail[i+1]] {

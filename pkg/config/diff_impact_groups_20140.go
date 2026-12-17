@@ -3,7 +3,12 @@ package config
 import (
 	"slices"
 	"sort"
+	"sync/atomic"
 )
+
+// groupImpactChildVisits instruments per-child inspections during all-groups
+// impact preparation so tests can verify O(G) linear scaling (#20903).
+var groupImpactChildVisits atomic.Int64
 
 // planGroupsScopedImpactForNode computes the effective commit impact of a
 // scoped edit under `groups`, `groups <name>`, or `groups <name> <subpath>`
@@ -77,13 +82,13 @@ func planAllGroupsScopedImpactForNode(oldPre, newPre *ConfigTree, sameTree bool,
 
 	// Evaluate all groups present in newPre together against their oldPre bodies
 	// (using empty placeholder groups for newly added groups so apply-groups
-	// references in base resolve cleanly).
+	// references in base resolve cleanly). Index oldPre once and rebuild baseTree
+	// in a single pass rather than scanning per group (#20903).
 	if len(newGroups) > 0 {
+		oldDefsByName := indexGroupDefsForImpact(oldPre)
 		candTree := newPre.Clone()
 		baseTree := newPre.Clone()
-		for _, g := range newGroups {
-			replaceGroupDefForImpact(baseTree, g, collectGroupDefNodesForImpact(oldPre, g))
-		}
+		replaceAllGroupDefsForImpact(baseTree, newGroups, oldDefsByName)
 		baseEff, baseDiag := expandEffectiveNormalizedTreeForImpact(baseTree, nodeID)
 		candEff, candDiag := expandEffectiveNormalizedTreeForImpact(candTree, nodeID)
 		subPlan := planConfigImpactEffective(baseEff, candEff)
@@ -106,9 +111,7 @@ func planAllGroupsScopedImpactForNode(oldPre, newPre *ConfigTree, sameTree bool,
 	if len(deletedGroups) > 0 {
 		baseTree := oldPre.Clone()
 		candTree := oldPre.Clone()
-		for _, g := range deletedGroups {
-			replaceGroupDefForImpact(candTree, g, nil)
-		}
+		replaceAllGroupDefsForImpact(candTree, deletedGroups, nil)
 		baseEff, baseDiag := expandEffectiveNormalizedTreeForImpact(baseTree, nodeID)
 		candEff, candDiag := expandEffectiveNormalizedTreeForImpact(candTree, nodeID)
 		subPlan := planConfigImpactEffective(baseEff, candEff)
@@ -160,6 +163,66 @@ func collectGroupNamesForImpact(t *ConfigTree) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+func indexGroupDefsForImpact(t *ConfigTree) map[string][]*Node {
+	defs := make(map[string][]*Node)
+	if t == nil {
+		return defs
+	}
+	for _, root := range t.FindChildren("groups") {
+		for _, ch := range root.Children {
+			groupImpactChildVisits.Add(1)
+			if ch == nil || len(ch.Keys) == 0 {
+				continue
+			}
+			name := ch.Keys[0]
+			defs[name] = append(defs[name], ch)
+		}
+	}
+	return defs
+}
+
+// replaceAllGroupDefsForImpact replaces all definitions for groupNames across
+// all top-level `groups` containers in dst in a single O(G) pass (#20903),
+// preserving repeated definitions, author order, and empty-placeholder removal.
+func replaceAllGroupDefsForImpact(dst *ConfigTree, groupNames []string, defsByName map[string][]*Node) {
+	if dst == nil || len(groupNames) == 0 {
+		return
+	}
+	replaceSet := make(map[string]struct{}, len(groupNames))
+	for _, g := range groupNames {
+		replaceSet[g] = struct{}{}
+	}
+	roots := dst.FindChildren("groups")
+	for _, root := range roots {
+		kept := root.Children[:0]
+		for _, ch := range root.Children {
+			groupImpactChildVisits.Add(1)
+			if ch != nil && len(ch.Keys) > 0 {
+				if _, drop := replaceSet[ch.Keys[0]]; drop {
+					continue
+				}
+			}
+			kept = append(kept, ch)
+		}
+		root.Children = kept
+	}
+	var targetRoot *Node
+	if len(roots) > 0 {
+		targetRoot = roots[0]
+	} else {
+		targetRoot = &Node{Keys: []string{"groups"}}
+		dst.Children = append(dst.Children, targetRoot)
+	}
+	for _, g := range groupNames {
+		srcNodes := defsByName[g]
+		if len(srcNodes) == 0 {
+			targetRoot.Children = append(targetRoot.Children, &Node{Keys: []string{g}})
+			continue
+		}
+		targetRoot.Children = append(targetRoot.Children, cloneNodes(srcNodes)...)
+	}
 }
 
 func collectGroupDefNodesForImpact(t *ConfigTree, groupName string) []*Node {
