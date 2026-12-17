@@ -180,19 +180,58 @@ func writeProtocolVersions(w io.Writer, command, buildVersion string, args ...st
 	if err := parseNoOperandArgs(command, args); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(w, "xpf-version=%s\n", buildVersion)
-	_, _ = fmt.Fprintf(w, "ha-protocol-version=%d\n", cluster.CurrentHAProtocolVersion)
-	_, _ = fmt.Fprintf(w, "ha-protocol-min-compat=%d\n", cluster.MinCompatHAProtocolVersion)
-	_, _ = fmt.Fprintf(w, "session-sync-protocol-version=%d\n", cluster.SessionSyncWireVersion)
-	_, _ = fmt.Fprintf(w, "configdb-envelope-version=%d\n", configstore.EnvelopeFormatVersion)
-	_, _ = fmt.Fprintf(w, "configdb-min-reader-version=%d\n", configstore.EnvelopeMinReaderVersion)
+	lines := []string{
+		fmt.Sprintf("xpf-version=%s\n", buildVersion),
+		fmt.Sprintf("ha-protocol-version=%d\n", cluster.CurrentHAProtocolVersion),
+		fmt.Sprintf("ha-protocol-min-compat=%d\n", cluster.MinCompatHAProtocolVersion),
+		fmt.Sprintf("session-sync-protocol-version=%d\n", cluster.SessionSyncWireVersion),
+		fmt.Sprintf("configdb-envelope-version=%d\n", configstore.EnvelopeFormatVersion),
+		fmt.Sprintf("configdb-min-reader-version=%d\n", configstore.EnvelopeMinReaderVersion),
+	}
+	for _, line := range lines {
+		if _, err := io.WriteString(w, line); err != nil {
+			return fmt.Errorf("%s: write output: %w", command, err)
+		}
+	}
 	return nil
 }
 
-func writeCapabilityCheck(w io.Writer) {
-	_, _ = fmt.Fprintf(w, "configdb-envelope-version=%d\n", configstore.EnvelopeFormatVersion)
-	_, _ = fmt.Fprintf(w, "configdb-min-reader-version=%d\n", configstore.EnvelopeMinReaderVersion)
-	_, _ = fmt.Fprintf(w, "verify-dataplane-boot=1\n")
+func writeCapabilityCheck(w io.Writer) error {
+	lines := []string{
+		fmt.Sprintf("configdb-envelope-version=%d\n", configstore.EnvelopeFormatVersion),
+		fmt.Sprintf("configdb-min-reader-version=%d\n", configstore.EnvelopeMinReaderVersion),
+		"verify-dataplane-boot=1\n",
+	}
+	for _, line := range lines {
+		if _, err := io.WriteString(w, line); err != nil {
+			return fmt.Errorf("--capability-check: write output: %w", err)
+		}
+	}
+	return nil
+}
+
+func runCapabilityCheckCommand(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 0 {
+		fmt.Fprintf(stderr, "--capability-check: unexpected argument(s) %v\n", args)
+		return 2
+	}
+	if err := writeCapabilityCheck(stdout); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func runProtocolVersionsCommand(buildVersion string, args []string, stdout, stderr io.Writer) int {
+	if err := parseNoOperandArgs("protocol-versions", args); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	if err := writeProtocolVersions(stdout, "protocol-versions", buildVersion); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
 }
 
 func parseVerifyDataplaneArgs(args []string) error {
@@ -216,17 +255,14 @@ func main() {
 		// --boot support, #19418) and performs no filesystem, daemon, or
 		// dataplane work. Reject extra operands so a future caller cannot
 		// accidentally turn the probe into a side-effecting mode.
-		if len(os.Args) != 2 {
-			fmt.Fprintf(os.Stderr, "--capability-check: unexpected argument(s) %v\n", os.Args[2:])
-			os.Exit(1)
+		if code := runCapabilityCheckCommand(os.Args[2:], os.Stdout, os.Stderr); code != 0 {
+			os.Exit(code)
 		}
-		writeCapabilityCheck(os.Stdout)
 		return
 
 	case cmdProtocolVersions:
-		if err := writeProtocolVersions(os.Stdout, "protocol-versions", version, os.Args[2:]...); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(2)
+		if code := runProtocolVersionsCommand(version, os.Args[2:], os.Stdout, os.Stderr); code != 0 {
+			os.Exit(code)
 		}
 		return
 

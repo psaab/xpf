@@ -1,16 +1,45 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/psaab/xpf/pkg/upgrade"
 	"github.com/psaab/xpf/pkg/upgrade/lock"
 	"github.com/psaab/xpf/pkg/upgrade/stagedgen"
 )
+
+const (
+	// defaultPackageQueryTimeout bounds `dpkg-query` while publish-generation
+	// holds the host-wide upgrade lock (#20922) so a stalled child cannot pin
+	// the lock or postinst indefinitely.
+	defaultPackageQueryTimeout = 15 * time.Second
+	packageQueryWaitDelay      = time.Second
+)
+
+type publishGenerationDeps struct {
+	acquireLock  func(subcommand, target string) (*lock.Handle, error)
+	queryVersion func(ctx context.Context) (string, error)
+	queryTimeout time.Duration
+	floorPath    string
+}
+
+func defaultPublishGenerationDeps() publishGenerationDeps {
+	return publishGenerationDeps{
+		acquireLock:  lock.Acquire,
+		queryVersion: queryInstalledPackageVersionCtx,
+		queryTimeout: defaultPackageQueryTimeout,
+		floorPath:    upgrade.DefaultBinaryFloorPath,
+	}
+}
 
 // runPublishGenerationSubcommand implements `xpfd publish-generation` — the
 // #1981 Option B publish step: copy the dpkg-staged binary set into a fresh,
@@ -35,48 +64,74 @@ import (
 //
 // Exit codes: 0 success, 1 error, 2 lock busy (publish deferred).
 func runPublishGenerationSubcommand(args []string) {
+	if code := runPublishGeneration(args, os.Stdout, os.Stderr, defaultPublishGenerationDeps()); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func runPublishGeneration(args []string, stdout, stderr io.Writer, deps publishGenerationDeps) int {
 	flags, err := parsePublishGenerationArgs(args)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "publish-generation: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "publish-generation: %v\n", err)
+		return 1
+	}
+
+	acquireLock := deps.acquireLock
+	if acquireLock == nil {
+		acquireLock = lock.Acquire
+	}
+	queryVersion := deps.queryVersion
+	if queryVersion == nil {
+		queryVersion = queryInstalledPackageVersionCtx
+	}
+	queryTimeout := deps.queryTimeout
+	if queryTimeout <= 0 {
+		queryTimeout = defaultPackageQueryTimeout
+	}
+	floorPath := deps.floorPath
+	if floorPath == "" {
+		floorPath = upgrade.DefaultBinaryFloorPath
 	}
 
 	// Take the host-wide upgrade lock so the publish (and its GC) is mutually
 	// exclusive with an operator cut. A busy lock means another upgrade
 	// operation owns it: defer (exit 2), do NOT publish — the prior generation
 	// remains a valid cut source.
-	h, lerr := lock.Acquire("publish-generation", "")
+	h, lerr := acquireLock("publish-generation", "")
 	if lerr != nil {
 		if lock.IsBusy(lerr) {
-			fmt.Fprintf(os.Stderr,
+			fmt.Fprintf(stderr,
 				"publish-generation: another upgrade holds the lock; deferred. "+
 					"Re-run after it completes: %v\n", lerr)
-			os.Exit(2)
+			return 2
 		}
-		fmt.Fprintf(os.Stderr, "publish-generation: acquire upgrade lock: %v\n", lerr)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "publish-generation: acquire upgrade lock: %v\n", lerr)
+		return 1
 	}
 	defer func() { _ = h.Release() }()
-	packageVersion, err := queryInstalledPackageVersion()
+
+	queryCtx, cancelQuery := context.WithTimeout(context.Background(), queryTimeout)
+	defer cancelQuery()
+	packageVersion, err := queryVersion(queryCtx)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "publish-generation: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "publish-generation: %v\n", err)
+		return 1
 	}
-	if err := gatePublishOnBinaryFloor(upgrade.DefaultBinaryFloorPath, packageVersion); err != nil {
-		fmt.Fprintf(os.Stderr, "publish-generation: %v\n", err)
-		os.Exit(1)
+	if err := gatePublishOnBinaryFloor(floorPath, packageVersion); err != nil {
+		fmt.Fprintf(stderr, "publish-generation: %v\n", err)
+		return 1
 	}
 
 	cfg := stagedgen.Config{
 		StagedDir:      flags.stagedDir,
 		Dir:            flags.stagedGenDir,
 		PackageVersion: packageVersion,
-		Logf:           func(format string, a ...any) { fmt.Printf(format+"\n", a...) },
+		Logf:           func(format string, a ...any) { fmt.Fprintf(stdout, format+"\n", a...) },
 	}
 	genid, err := cfg.Publish()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "publish-generation: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "publish-generation: %v\n", err)
+		return 1
 	}
 	// GC the staged-generation root (current + 1 prior), PROTECTING any
 	// generation a crashed/resumable cut's journal still pins. The host-wide
@@ -94,14 +149,15 @@ func runPublishGenerationSubcommand(args []string) {
 	// next publish with a readable journal reclaims them.
 	protected, runGC, warn := gcProtectionForPublish(flags.journalPath)
 	if warn != "" {
-		fmt.Fprintf(os.Stderr, "publish-generation: WARN %s\n", warn)
+		fmt.Fprintf(stderr, "publish-generation: WARN %s\n", warn)
 	}
 	if runGC {
 		if gcErr := cfg.GC(protected); gcErr != nil {
-			fmt.Fprintf(os.Stderr, "publish-generation: WARN gc: %v\n", gcErr)
+			fmt.Fprintf(stderr, "publish-generation: WARN gc: %v\n", gcErr)
 		}
 	}
-	fmt.Printf("publish-generation complete (generation %s)\n", genid)
+	fmt.Fprintf(stdout, "publish-generation complete (generation %s)\n", genid)
+	return 0
 }
 
 // publishGenerationFlags holds the parsed `xpfd publish-generation` flags. Kept
@@ -142,12 +198,35 @@ func parsePublishGenerationArgs(args []string) (publishGenerationFlags, error) {
 }
 
 // queryInstalledPackageVersion reads the just-unpacked package's own
-// Debian version from dpkg status. It is the only candidate ordinal
-// the publish path trusts: postinst runs after unpack, so the value
-// describes THIS binary's package, never a caller-supplied identity.
+// Debian version from dpkg status using the default bounded timeout (#20922).
+// It is the only candidate ordinal the publish path trusts: postinst runs
+// after unpack, so the value describes THIS binary's package, never a
+// caller-supplied identity.
 func queryInstalledPackageVersion() (string, error) {
-	versionOutput, err := exec.Command("dpkg-query", "-W", "-f=${Version}", "xpf").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), defaultPackageQueryTimeout)
+	defer cancel()
+	return queryInstalledPackageVersionCtx(ctx)
+}
+
+func queryInstalledPackageVersionCtx(ctx context.Context) (string, error) {
+	return queryInstalledPackageVersionCmd(ctx, "dpkg-query", "-W", "-f=${Version}", "xpf")
+}
+
+func queryInstalledPackageVersionCmd(ctx context.Context, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = packageQueryWaitDelay
+	versionOutput, err := cmd.Output()
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return "", fmt.Errorf("read installed Debian package version: package query deadline exceeded: %w", context.DeadlineExceeded)
+		}
 		return "", fmt.Errorf("read installed Debian package version: %w", err)
 	}
 	packageVersion := strings.TrimSpace(string(versionOutput))

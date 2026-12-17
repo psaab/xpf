@@ -35,53 +35,9 @@ func runUpgradeKernelSubcommand(args []string) {
 		os.Exit(1)
 	}
 	verb := args[0]
-	fs := flag.NewFlagSet("upgrade kernel "+verb, flag.ContinueOnError)
-	// REFUSED for `arm` since #6631; diagnostic-only for the other kernel verbs.
-	// The boot-time promotion gate is a systemd oneshot with a hardcoded
-	// ExecStart and no way to be told a journal path, so it always reads the
-	// compiled-in default — as does the arm-record sidecar beside it. A
-	// candidate armed against a non-default journal is therefore structurally
-	// unpromotable: it boots, runs unverified, and the next reboot reverts it,
-	// with the gate logging an ordinary boot.
-	//
-	// upgrade.KernelRunner.Arm now REFUSES that rather than accepting it
-	// (ErrKernelJournalUnpromotable), so the failure lands in the operator's
-	// terminal at the moment they ask instead of as a silent non-promotion one
-	// reboot later. The flag stays defined here because the read-only verbs
-	// (status) and the crash-recovery verbs legitimately take one, and because
-	// removing it would break the diagnostic use the tests rely on.
-	journalPath := fs.String("journal", upgrade.DefaultKernelJournalPath,
-		"crash-safe kernel-channel journal path (`arm` REFUSES a non-default "+
-			"value: the boot-time promotion gate always reads "+
-			upgrade.DefaultKernelJournalPath+", so a candidate armed against a "+
-			"different journal could never be verified or promoted)")
-	strictWatchdog := fs.Bool("strict-watchdog", false,
-		"Path-D1: refuse to arm unless a verified-persistent watchdog is present "+
-			"(default Path-D2: BootNext still closes the boot-loop; an early hang "+
-			"needs one external reset)")
-	beaconDeadline := fs.Duration("beacon-deadline", 20*time.Second,
-		"forward-health-beacon deadline on the candidate boot (promote)")
-	drainDeadline := fs.Duration("drain-deadline", 30*time.Second,
-		"deadline for the STRONG drain predicate (drain) / rejoin confirm (rejoin)")
-	allowMixedHA := fs.Bool("allow-mixed-ha", false,
-		"relax the drain HA-protocol-compatible precheck (the LANE-2 image-roll "+
-			"mixed-base gate already validated window-compat; the exact-equality "+
-			"check would otherwise abort a legitimate in-window mixed-base roll)")
-	unit := fs.String("unit", "xpfd", "systemd unit (cluster gRPC target)")
-	if err := fs.Parse(args[1:]); err != nil {
-		os.Exit(1)
-	}
-
-	// #5322: reject leftover positional operands per verb BEFORE taking the
-	// upgrade lock or building the runner. Like #4869's `xpfd upgrade`,
-	// flag.FlagSet.Parse stops at the first non-flag token, so before this
-	// guard a stray operand on a no-arg verb (e.g. `xpfd upgrade kernel promote
-	// g0-typo`, or `drain`/`rejoin` with a fat-fingered extra) was silently
-	// dropped and the privileged BootOrder-reorder / drain still ran. `arm`
-	// legitimately takes exactly one operand (the target kernel version);
-	// promote/status/drain/rejoin take none.
-	if err := validateKernelVerbArgs(verb, fs.Args()); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	flags, err := parseKernelVerbArgs(verb, args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "upgrade kernel %s: %v\n", verb, err)
 		os.Exit(1)
 	}
 
@@ -94,8 +50,8 @@ func runUpgradeKernelSubcommand(args []string) {
 	switch verb {
 	case "arm", "promote", "drain", "rejoin":
 		target := ""
-		if verb == "arm" && len(fs.Args()) == 1 {
-			target = fs.Args()[0]
+		if verb == "arm" && len(flags.positionals) == 1 {
+			target = flags.positionals[0]
 		}
 		h, lerr := lock.Acquire("upgrade kernel "+verb, target)
 		if lerr != nil {
@@ -105,7 +61,7 @@ func runUpgradeKernelSubcommand(args []string) {
 		defer func() { _ = h.Release() }()
 	}
 
-	cfg := newKernelConfig(*journalPath, *strictWatchdog, *beaconDeadline, *unit)
+	cfg := newKernelConfig(flags.journalPath, flags.strictWatchdog, flags.beaconDeadline, flags.unit)
 	r, err := upgrade.NewKernelRunner(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "upgrade kernel: %v\n", err)
@@ -116,7 +72,7 @@ func runUpgradeKernelSubcommand(args []string) {
 	case "arm":
 		// Arity validated up-front by validateKernelVerbArgs (exactly one
 		// operand: the target kernel version).
-		if err := r.Arm(fs.Args()[0]); err != nil {
+		if err := r.Arm(flags.positionals[0]); err != nil {
 			if errors.Is(err, upgrade.ErrKernelChannelUnavailable) {
 				fmt.Fprintf(os.Stderr, "upgrade kernel arm: %v\n", err)
 				os.Exit(2)
@@ -179,12 +135,12 @@ func runUpgradeKernelSubcommand(args []string) {
 		// gRPC SystemAction) and CONFIRMS the STRONG drain predicate (peer holds
 		// the RGs + sync clean) before reporting success — so the orchestrator
 		// never arms+reboots an undrained primary.
-		cl, err := upgrade.NewCLICluster(*unit)
+		cl, err := upgrade.NewCLICluster(flags.unit)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "upgrade kernel drain: %v\n", err)
 			os.Exit(1)
 		}
-		if err := upgrade.DrainAndConfirm(cl, *drainDeadline, *allowMixedHA); err != nil {
+		if err := upgrade.DrainAndConfirm(cl, flags.drainDeadline, flags.allowMixedHA); err != nil {
 			fmt.Fprintf(os.Stderr, "upgrade kernel drain: %v\n", err)
 			os.Exit(1)
 		}
@@ -195,12 +151,12 @@ func runUpgradeKernelSubcommand(args []string) {
 		// the node is back as an eligible cluster member with sync re-established
 		// (so the orchestrator never advances to the peer until this node is
 		// fully rejoined — r1 Codex Critical "never both down").
-		cl, err := upgrade.NewCLICluster(*unit)
+		cl, err := upgrade.NewCLICluster(flags.unit)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "upgrade kernel rejoin: %v\n", err)
 			os.Exit(1)
 		}
-		if err := upgrade.RejoinAndConfirm(cl, *drainDeadline); err != nil {
+		if err := upgrade.RejoinAndConfirm(cl, flags.drainDeadline); err != nil {
 			fmt.Fprintf(os.Stderr, "upgrade kernel rejoin: %v\n", err)
 			os.Exit(1)
 		}
@@ -250,6 +206,61 @@ func validateKernelVerbArgs(verb string, positionals []string) error {
 		}
 	}
 	return nil
+}
+
+// validateKernelBeaconDeadline refuses negative --beacon-deadline values
+// before acquiring the upgrade lock or constructing a KernelRunner (#20734).
+// Zero remains accepted and selects upgrade.KernelConfig's default (20s); a
+// negative duration would otherwise produce an already-expired context inside
+// Gate 4's ForwardBeacon unit probe and spuriously revert a healthy candidate.
+func validateKernelBeaconDeadline(d time.Duration) error {
+	if d < 0 {
+		return fmt.Errorf("--beacon-deadline %s is negative; must be >= 0 (0 uses default)", d)
+	}
+	return nil
+}
+
+type kernelVerbFlags struct {
+	journalPath    string
+	strictWatchdog bool
+	beaconDeadline time.Duration
+	drainDeadline  time.Duration
+	allowMixedHA   bool
+	unit           string
+	positionals    []string
+}
+
+func parseKernelVerbArgs(verb string, args []string) (kernelVerbFlags, error) {
+	fs := flag.NewFlagSet("upgrade kernel "+verb, flag.ContinueOnError)
+	journalPath := fs.String("journal", upgrade.DefaultKernelJournalPath,
+		"crash-safe kernel-channel journal path")
+	strictWatchdog := fs.Bool("strict-watchdog", false,
+		"Path-D1: refuse to arm unless a verified-persistent watchdog is present")
+	beaconDeadline := fs.Duration("beacon-deadline", 20*time.Second,
+		"forward-health-beacon deadline on the candidate boot (promote)")
+	drainDeadline := fs.Duration("drain-deadline", 30*time.Second,
+		"deadline for the STRONG drain predicate (drain) / rejoin confirm (rejoin)")
+	allowMixedHA := fs.Bool("allow-mixed-ha", false,
+		"relax the drain HA-protocol-compatible precheck")
+	unit := fs.String("unit", "xpfd", "systemd unit (cluster gRPC target)")
+	if err := fs.Parse(args); err != nil {
+		return kernelVerbFlags{}, err
+	}
+	if err := validateKernelVerbArgs(verb, fs.Args()); err != nil {
+		return kernelVerbFlags{}, err
+	}
+	if err := validateKernelBeaconDeadline(*beaconDeadline); err != nil {
+		return kernelVerbFlags{}, err
+	}
+	return kernelVerbFlags{
+		journalPath:    *journalPath,
+		strictWatchdog: *strictWatchdog,
+		beaconDeadline: *beaconDeadline,
+		drainDeadline:  *drainDeadline,
+		allowMixedHA:   *allowMixedHA,
+		unit:           *unit,
+		positionals:    fs.Args(),
+	}, nil
 }
 
 // newKernelConfig assembles the production KernelConfig for the kernel
