@@ -18,12 +18,15 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/psaab/xpf/pkg/cmdtree"
 	"github.com/psaab/xpf/pkg/config"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/firewallshow"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	xnft "github.com/psaab/xpf/pkg/nftables"
 	"github.com/psaab/xpf/pkg/policymatch"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // readLo0CountersGRPC is the kernel lo0 counter source for the RAW show
@@ -600,12 +603,9 @@ func (s *Server) showTestPolicy(req *pb.ShowTextRequest, cfg *config.Config, buf
 }
 
 func (s *Server) showFirewallFilter(req *pb.ShowTextRequest, cfg *config.Config, buf *strings.Builder) (*pb.ShowTextResponse, error) {
-	filterTopic := strings.TrimPrefix(req.Topic, "firewall-filter:")
-	filterName := filterTopic
-	requestedFamily := ""
-	if idx := strings.LastIndex(filterTopic, ":"); idx > 0 {
-		filterName = filterTopic[:idx]
-		requestedFamily = filterTopic[idx+1:]
+	filterName, requestedFamily, ok := cmdtree.ParseFirewallFilterTopic(req.Topic, "firewall-filter:")
+	if !ok {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid firewall filter topic %q", req.Topic)
 	}
 	if cfg == nil {
 		buf.WriteString("No active configuration\n")
@@ -836,12 +836,9 @@ func (s *Server) showEffectiveFirewallFilters(req *pb.ShowTextRequest, cfg *conf
 //	firewall-effective-filter:<name>            -> auto family (inet then inet6)
 //	firewall-effective-filter:<name>:<family>
 func (s *Server) showEffectiveFirewallFilter(req *pb.ShowTextRequest, cfg *config.Config, buf *strings.Builder) (*pb.ShowTextResponse, error) {
-	rest := strings.TrimPrefix(req.Topic, "firewall-effective-filter:")
-	name := rest
-	family := ""
-	if idx := strings.LastIndex(rest, ":"); idx > 0 {
-		name = rest[:idx]
-		family = rest[idx+1:]
+	name, family, ok := cmdtree.ParseFirewallFilterTopic(req.Topic, "firewall-effective-filter:")
+	if !ok {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid effective firewall filter topic %q", req.Topic)
 	}
 	s.writeFirewallNotEnforcingWarning(buf)
 	if cfg == nil {

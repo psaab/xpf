@@ -591,19 +591,19 @@ func PoliciesFilterForms(base, view, filter string) ([]string, bool) {
 }
 
 // FirewallFilterForms decodes `firewall-filter:<name>[:<family>]` (and the
-// effective twin) the way showFirewallFilter does: the LAST colon splits
-// the family, and inet/inet6 (plus bridge for non-effective raw views, #20284)
-// are the families the handler honours.
+// effective twin) through the shared reversible cmdtree codec (#20670),
+// honouring inet/inet6 (plus bridge for non-effective raw views, #20284) and
+// failing closed on malformed topics, whitespace/pipe/control smuggling, and
+// unknown families so authz and handlers never disagree.
 func FirewallFilterForms(topic, prefix, base string, effective bool) ([]string, bool) {
-	rest := strings.TrimPrefix(topic, prefix)
-	name, family := rest, ""
-	if idx := strings.LastIndex(rest, ":"); idx > 0 {
-		if fam := rest[idx+1:]; fam == "inet" || fam == "inet6" || (!effective && fam == "bridge") {
-			name, family = rest[:idx], fam
-		}
-	}
-	if name == "" {
+	name, family, ok := cmdtree.ParseFirewallFilterTopic(topic, prefix)
+	if !ok || !isSingleBridgeDomainToken19575(name) {
 		return nil, false
+	}
+	if family != "" {
+		if family != "inet" && family != "inet6" && (effective || family != "bridge") {
+			return nil, false
+		}
 	}
 	full := base + " " + name
 	if effective {

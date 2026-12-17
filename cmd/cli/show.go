@@ -338,11 +338,7 @@ func (c *ctl) handleShow(args []string) error {
 		if firewallArgsContain(args, "effective") {
 			family := firewallFamilyValue(args)
 			if name := firewallFilterName(args); name != "" {
-				topic := "firewall-effective-filter:" + name
-				if family != "" {
-					topic += ":" + family
-				}
-				return c.showText(topic)
+				return c.showText(cmdtree.FirewallFilterTopic("firewall-effective-filter:", name, family))
 			}
 			topic := "firewall-effective"
 			if family != "" {
@@ -351,14 +347,14 @@ func (c *ctl) handleShow(args []string) error {
 			return c.showText(topic)
 		}
 		if len(args) >= 3 && args[1] == "filter" {
-			topic := "firewall-filter:" + args[2]
+			family := ""
 			if len(args) >= 4 && args[3] == "family" {
 				if len(args) < 5 {
 					return fmt.Errorf("usage: show firewall filter <name> family inet|inet6|bridge")
 				}
-				topic += ":" + args[4]
+				family = args[4]
 			}
-			return c.showText(topic)
+			return c.showText(cmdtree.FirewallFilterTopic("firewall-filter:", args[2], family))
 		}
 		return c.showCommand("show firewall")
 
