@@ -2,6 +2,7 @@ package trafficgen
 
 import (
 	"context"
+	"fmt"
 	"math/bits"
 	"runtime"
 	"sync"
@@ -238,12 +239,26 @@ func (s *Sink) LossIndeterminate() bool { return atomic.LoadUint32(&s.lossIndete
 // SampleRxDrops drains any newly reported receive-queue overflow drops from
 // s.rx (when it implements RxDropReporter) and returns the cumulative total.
 func (s *Sink) SampleRxDrops() uint64 {
+	drops, _ := s.SampleRxDropsErr()
+	return drops
+}
+
+// SampleRxDropsErr drains newly reported receive-queue overflow drops from
+// s.rx and returns both the cumulative total and any non-recoverable
+// statistics read error (when DrainRxDrops failed without positive drops,
+// #20614).
+func (s *Sink) SampleRxDropsErr() (uint64, error) {
+	var sampleErr error
 	if rep, ok := s.rx.(RxDropReporter); ok {
-		if d, err := rep.DrainRxDrops(); (err == nil || d > 0) && d > 0 {
+		d, err := rep.DrainRxDrops()
+		if d > 0 {
 			atomic.AddUint64(&s.rxDrops, d)
 		}
+		if err != nil && d == 0 {
+			sampleErr = err
+		}
 	}
-	return atomic.LoadUint64(&s.rxDrops)
+	return atomic.LoadUint64(&s.rxDrops), sampleErr
 }
 
 func (s *Sink) Latency() LatencyStats {
@@ -413,13 +428,21 @@ func decLoss(ptr *uint64) {
 
 // Run receives frames until dur elapses, ctx is cancelled, or the receive
 // backend returns a permanent error.
-func (s *Sink) Run(ctx context.Context, dur time.Duration) error {
+func (s *Sink) Run(ctx context.Context, dur time.Duration) (runErr error) {
 	// Clear any pre-trial kernel socket drops accumulated before Run begins,
-	// and always collect final trial drops on return (#20149).
+	// and always collect final trial drops on return (#20149, #20614). Fail
+	// closed if receive-drop accounting is unavailable at either boundary so
+	// missing frames are never misattributed to the DUT as measured zero drops.
 	if rep, ok := s.rx.(RxDropReporter); ok {
-		_, _ = rep.DrainRxDrops()
+		if _, err := rep.DrainRxDrops(); err != nil {
+			return fmt.Errorf("clear pre-trial rx drops: %w", err)
+		}
 	}
-	defer s.SampleRxDrops()
+	defer func() {
+		if _, err := s.SampleRxDropsErr(); err != nil && runErr == nil {
+			runErr = fmt.Errorf("sample final rx drops: %w", err)
+		}
+	}()
 
 	if dur > 0 {
 		var cancel context.CancelFunc

@@ -126,10 +126,11 @@ type ErrorResult struct {
 
 // PodWireResult captures interface metadata returned by Backend.WirePod.
 type PodWireResult struct {
-	HostIfName string
-	HostMAC    string
-	PodMAC     string
-	MemifSock  string
+	HostIfName         string
+	HostMAC            string
+	PodMAC             string
+	MemifSock          string
+	ReusedExistingLink bool
 }
 
 // Backend abstracts Linux netns/netlink/memif/IPAM/xpfd operations.
@@ -449,6 +450,7 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: fmt.Sprintf("ipam allocate: %v", err)}
 	}
 	wired := false
+	createdLinks := false
 	attached := false
 	retainIPOnRollback := preExisting
 	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
@@ -460,7 +462,12 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 		if attached {
 			_ = backend.DetachDataplane(conf, hostIf)
 		}
-		if wired && !preExisting {
+		// #20630: Gate pod-link teardown on whether THIS invocation created
+		// the links rather than on IPAM lease pre-existence. A surviving IPAM
+		// lease from an earlier interrupted ADD must still be retained via
+		// retainIPOnRollback, while any newly created veth pair must be torn
+		// down if dataplane attach subsequently fails.
+		if wired && createdLinks {
 			if err := backend.TeardownPod(conf, args); err != nil {
 				// Retain IPAM ownership while teardown fails so another pod
 				// cannot reuse an address whose link may still be present.
@@ -493,6 +500,7 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: fmt.Sprintf("wire pod (%s): %v", conf.Mode, err)}
 	}
 	wired = true
+	createdLinks = !wire.ReusedExistingLink
 	if wire.HostIfName != "" {
 		hostIf = wire.HostIfName
 	}

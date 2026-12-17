@@ -111,6 +111,17 @@ func parseIPv4HostOrder(s string) (uint32, error) {
 	return binary.BigEndian.Uint32(ip), nil
 }
 
+func parseNonZeroIPv4Flag(flagName, s string) (uint32, error) {
+	v, err := parseIPv4HostOrder(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", flagName, s, err)
+	}
+	if v == 0 {
+		return 0, fmt.Errorf("invalid %s %q: unspecified 0.0.0.0 is not supported", flagName, s)
+	}
+	return v, nil
+}
+
 func parseMAC(s string) ([6]byte, error) {
 	var out [6]byte
 	if s == "" {
@@ -189,11 +200,11 @@ func runGen(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	srcIP, err := parseIPv4HostOrder(*srcIPStr)
+	srcIP, err := parseNonZeroIPv4Flag("-src-ip", *srcIPStr)
 	if err != nil {
 		return err
 	}
-	dstIP, err := parseIPv4HostOrder(*dstIPStr)
+	dstIP, err := parseNonZeroIPv4Flag("-dst-ip", *dstIPStr)
 	if err != nil {
 		return err
 	}

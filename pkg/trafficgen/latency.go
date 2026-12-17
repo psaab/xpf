@@ -97,11 +97,22 @@ type LatencyStats struct {
 
 func (h *latHist) stats() LatencyStats {
 	minV := int64(h.min)
-	p50 := int64(h.quantile(0.50))
-	p95 := int64(h.quantile(0.95))
-	p99 := int64(h.quantile(0.99))
-	p999 := int64(h.quantile(0.999))
 	maxV := int64(h.max)
+	clamp := func(v uint64) int64 {
+		if h.count > 0 {
+			if v < h.min {
+				v = h.min
+			}
+			if v > h.max {
+				v = h.max
+			}
+		}
+		return int64(v)
+	}
+	p50 := clamp(h.quantile(0.50))
+	p95 := clamp(h.quantile(0.95))
+	p99 := clamp(h.quantile(0.99))
+	p999 := clamp(h.quantile(0.999))
 	return LatencyStats{
 		Count:    h.count,
 		Negative: h.negative,

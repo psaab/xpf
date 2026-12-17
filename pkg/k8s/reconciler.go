@@ -112,14 +112,17 @@ type Reconciler struct {
 	listClient  *http.Client
 	watchClient *http.Client
 
-	mu           sync.RWMutex
-	namespaces   map[string]Namespace
-	pods         map[string]Pod
-	services     map[string]Service
-	slices       map[string]EndpointSlice
-	netpols      map[string]NetworkPolicy
-	resourceVers map[string]string
-	lastSnapshot ReconcileSnapshot
+	mu                sync.RWMutex
+	namespaces        map[string]Namespace
+	pods              map[string]Pod
+	services          map[string]Service
+	slices            map[string]EndpointSlice
+	netpols           map[string]NetworkPolicy
+	resourceVers      map[string]string
+	lastSnapshot      ReconcileSnapshot
+	policyDirty       bool
+	serviceDirty      bool
+	initialReconciled bool
 
 	reconcileMu sync.Mutex
 	reconcileCh chan struct{}
@@ -333,7 +336,7 @@ func (r *Reconciler) SyncOnce(ctx context.Context) (ReconcileSnapshot, error) {
 			return ReconcileSnapshot{}, err
 		}
 	}
-	return r.reconcileNow(), nil
+	return r.reconcileNow(true), nil
 }
 
 // Snapshot returns the most recently compiled ReconcileSnapshot.
@@ -386,44 +389,70 @@ func (r *Reconciler) reconcileLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-r.reconcileCh:
-			r.reconcileNow()
+			r.reconcileNow(false)
 		}
 	}
 }
 
-func (r *Reconciler) reconcileNow() ReconcileSnapshot {
+func (r *Reconciler) reconcileNow(forceAll bool) ReconcileSnapshot {
 	r.reconcileMu.Lock()
 	defer r.reconcileMu.Unlock()
 
-	r.mu.RLock()
-	nss := make([]Namespace, 0, len(r.namespaces))
-	for _, ns := range r.namespaces {
-		nss = append(nss, ns)
+	r.mu.Lock()
+	runPolicy := forceAll || !r.initialReconciled || r.policyDirty
+	runService := forceAll || !r.initialReconciled || r.serviceDirty
+	if !runPolicy && !runService {
+		snap := r.lastSnapshot
+		r.mu.Unlock()
+		return snap
 	}
-	pods := make([]Pod, 0, len(r.pods))
-	for _, p := range r.pods {
-		pods = append(pods, p)
+	var nss []Namespace
+	var pods []Pod
+	var pols []NetworkPolicy
+	if runPolicy {
+		nss = make([]Namespace, 0, len(r.namespaces))
+		for _, ns := range r.namespaces {
+			nss = append(nss, ns)
+		}
+		pods = make([]Pod, 0, len(r.pods))
+		for _, p := range r.pods {
+			pods = append(pods, p)
+		}
+		pols = make([]NetworkPolicy, 0, len(r.netpols))
+		for _, np := range r.netpols {
+			pols = append(pols, np)
+		}
+		r.policyDirty = false
 	}
-	svcs := make([]Service, 0, len(r.services))
-	for _, s := range r.services {
-		svcs = append(svcs, s)
+	var svcs []Service
+	var slices []EndpointSlice
+	if runService {
+		svcs = make([]Service, 0, len(r.services))
+		for _, s := range r.services {
+			svcs = append(svcs, s)
+		}
+		slices = make([]EndpointSlice, 0, len(r.slices))
+		for _, es := range r.slices {
+			slices = append(slices, es)
+		}
+		r.serviceDirty = false
 	}
-	slices := make([]EndpointSlice, 0, len(r.slices))
-	for _, es := range r.slices {
-		slices = append(slices, es)
-	}
-	pols := make([]NetworkPolicy, 0, len(r.netpols))
-	for _, np := range r.netpols {
-		pols = append(pols, np)
-	}
+	r.initialReconciled = true
+	prevSnap := r.lastSnapshot
 	rvs := make(map[string]string, len(r.resourceVers))
 	for k, v := range r.resourceVers {
 		rvs[k] = v
 	}
-	r.mu.RUnlock()
+	r.mu.Unlock()
 
-	compiled := CompileNetworkPolicies(pols, pods, nss, r.cfg.NodeName)
-	backends := CompileServiceBackends(svcs, slices)
+	compiled := prevSnap.Policies
+	if runPolicy {
+		compiled = CompileNetworkPolicies(pols, pods, nss, r.cfg.NodeName)
+	}
+	backends := prevSnap.ServiceBackends
+	if runService {
+		backends = CompileServiceBackends(svcs, slices)
+	}
 	gen := r.generations.Add(1)
 	snap := ReconcileSnapshot{
 		Generation:       gen,
@@ -436,10 +465,10 @@ func (r *Reconciler) reconcileNow() ReconcileSnapshot {
 	r.lastSnapshot = snap
 	r.mu.Unlock()
 
-	if r.cfg.OnPolicyUpdate != nil {
+	if runPolicy && r.cfg.OnPolicyUpdate != nil {
 		r.cfg.OnPolicyUpdate(compiled)
 	}
-	if r.cfg.OnServiceUpdate != nil {
+	if runService && r.cfg.OnServiceUpdate != nil {
 		r.cfg.OnServiceUpdate(backends)
 	}
 	if r.cfg.OnReconcile != nil {
@@ -654,6 +683,7 @@ func (r *Reconciler) replaceKind(kind resourceKind, items []json.RawMessage, rv 
 			next[ns.Name] = ns
 		}
 		r.namespaces = next
+		r.policyDirty = true
 	case kindPods:
 		next := make(map[string]Pod, len(items))
 		for _, raw := range items {
@@ -664,6 +694,7 @@ func (r *Reconciler) replaceKind(kind resourceKind, items []json.RawMessage, rv 
 			next[namespacedKey(pod.Namespace, pod.Name)] = pod
 		}
 		r.pods = next
+		r.policyDirty = true
 	case kindServices:
 		next := make(map[string]Service, len(items))
 		for _, raw := range items {
@@ -674,6 +705,7 @@ func (r *Reconciler) replaceKind(kind resourceKind, items []json.RawMessage, rv 
 			next[namespacedKey(svc.Namespace, svc.Name)] = svc
 		}
 		r.services = next
+		r.serviceDirty = true
 	case kindEndpointSlices:
 		next := make(map[string]EndpointSlice, len(items))
 		for _, raw := range items {
@@ -684,6 +716,7 @@ func (r *Reconciler) replaceKind(kind resourceKind, items []json.RawMessage, rv 
 			next[namespacedKey(es.Namespace, es.Name)] = es
 		}
 		r.slices = next
+		r.serviceDirty = true
 	case kindNetworkPols:
 		next := make(map[string]NetworkPolicy, len(items))
 		for _, raw := range items {
@@ -694,6 +727,7 @@ func (r *Reconciler) replaceKind(kind resourceKind, items []json.RawMessage, rv 
 			next[namespacedKey(np.Namespace, np.Name)] = np
 		}
 		r.netpols = next
+		r.policyDirty = true
 	}
 	if rv != "" {
 		r.resourceVers[string(kind)] = rv
@@ -732,6 +766,7 @@ func (r *Reconciler) applyWatchEvent(kind resourceKind, evType string, raw json.
 		} else {
 			r.namespaces[ns.Name] = ns
 		}
+		r.policyDirty = true
 		rv = objRV
 	case kindPods:
 		pod, objRV, err := decodeK8sPod(raw)
@@ -744,6 +779,7 @@ func (r *Reconciler) applyWatchEvent(kind resourceKind, evType string, raw json.
 		} else {
 			r.pods[key] = pod
 		}
+		r.policyDirty = true
 		rv = objRV
 	case kindServices:
 		svc, objRV, err := decodeK8sService(raw)
@@ -756,6 +792,7 @@ func (r *Reconciler) applyWatchEvent(kind resourceKind, evType string, raw json.
 		} else {
 			r.services[key] = svc
 		}
+		r.serviceDirty = true
 		rv = objRV
 	case kindEndpointSlices:
 		es, objRV, err := decodeK8sEndpointSlice(raw)
@@ -768,6 +805,7 @@ func (r *Reconciler) applyWatchEvent(kind resourceKind, evType string, raw json.
 		} else {
 			r.slices[key] = es
 		}
+		r.serviceDirty = true
 		rv = objRV
 	case kindNetworkPols:
 		np, objRV, err := decodeK8sNetworkPolicy(raw)
@@ -780,6 +818,7 @@ func (r *Reconciler) applyWatchEvent(kind resourceKind, evType string, raw json.
 		} else {
 			r.netpols[key] = np
 		}
+		r.policyDirty = true
 		rv = objRV
 	default:
 		return "", false, fmt.Errorf("unknown resource kind %q", kind)
