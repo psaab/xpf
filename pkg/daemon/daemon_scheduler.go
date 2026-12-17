@@ -37,9 +37,12 @@ func (d *Daemon) reconcilePolicySchedulerLockedAt(cfg *config.Config, now time.T
 	}
 
 	previous := d.scheduler.Load()
-	if d.schedulerCancel != nil {
-		d.schedulerCancel()
-		d.schedulerCancel = nil
+	d.schedulerMu.Lock()
+	oldCancel := d.schedulerCancel
+	d.schedulerCancel = nil
+	d.schedulerMu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
 	}
 	d.scheduler.Store(nil)
 	epoch := d.policySchedulerEpoch.Add(1)
@@ -188,15 +191,21 @@ func (d *Daemon) startPolicySchedulerLoopLocked() {
 	// loop has been cancelled + joined, a late reconcile must NOT start a new
 	// generation — that Add would race the shutdown's schedulerWg.Wait (#5308).
 	// Capture the scheduler pointer at start time (a config-replace reconcile
-	// may reassign d.scheduler) and track the goroutine on schedulerWg so
-	// shutdown can join every generation after cancelling.
+	// may reassign d.scheduler) and track the goroutine on schedulerWg under
+	// schedulerMu so shutdown's post-timeout cancel/join never races (#20717).
 	sched := d.scheduler.Load()
-	if d.schedulerStopped.Load() || d.daemonCtx == nil || sched == nil || d.schedulerCancel != nil {
+	if d.daemonCtx == nil || sched == nil {
+		return
+	}
+	d.schedulerMu.Lock()
+	if d.schedulerStopped.Load() || d.schedulerCancel != nil {
+		d.schedulerMu.Unlock()
 		return
 	}
 	ctx, cancel := context.WithCancel(d.daemonCtx)
 	d.schedulerCancel = cancel
 	d.schedulerWg.Add(1)
+	d.schedulerMu.Unlock()
 	go func() {
 		defer d.schedulerWg.Done()
 		sched.Run(ctx)
@@ -224,9 +233,12 @@ func (d *Daemon) stopPolicySchedulerLoop() {
 // applySem, so Run's defensive deferred call is an immediate no-op after the
 // sequence has already stopped the scheduler.
 func (d *Daemon) stopPolicySchedulerLoopWithContext(ctx context.Context) {
+	d.schedulerMu.Lock()
 	if d.schedulerStopped.Load() || !d.schedulerStopped.CompareAndSwap(false, true) {
+		d.schedulerMu.Unlock()
 		return
 	}
+	d.schedulerMu.Unlock()
 
 	// #8597 (muse-004 K23): BOUNDED. This is a shutdown-path acquire, and
 	// daemon_run_shutdown.go shares one deadline across the drain, scheduler
@@ -265,8 +277,13 @@ func (d *Daemon) stopPolicySchedulerLoopWithContext(ctx context.Context) {
 			"policy scheduler; cancelling it anyway", "err", acquireErr,
 			"wait_budget", waitBudget, "issue", "#8597")
 	}
+	// #20717: exchange schedulerCancel under schedulerMu (independent of
+	// applySem) so an in-flight reconcile running after apply-drain timeout
+	// cannot race schedulerCancel or perform a late schedulerWg.Add.
+	d.schedulerMu.Lock()
 	cancel := d.schedulerCancel
 	d.schedulerCancel = nil
+	d.schedulerMu.Unlock()
 	permit.Release()
 	if cancel != nil {
 		cancel()

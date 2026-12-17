@@ -45,6 +45,7 @@ func TestShutdownTier2StepCensusAndReserveParity20351(t *testing.T) {
 	tier3Pos := tf.Pos(tier3Start)
 
 	foundSteps := make(map[string]bool)
+	var budgetedSpans [][2]token.Pos
 	ast.Inspect(file, func(n ast.Node) bool {
 		if n == nil {
 			return false
@@ -90,6 +91,49 @@ func TestShutdownTier2StepCensusAndReserveParity20351(t *testing.T) {
 				return true
 			}
 			foundSteps[name] = true
+			if sel.Sel.Name == "runStep" || sel.Sel.Name == "runStepWithDuration" {
+				budgetedSpans = append(budgetedSpans, [2]token.Pos{call.Pos(), call.End()})
+			}
+		}
+		return true
+	})
+
+	// #20723: verify no direct reset-handoff persistence call executes in Tier 2
+	// outside a budgeted budget.runStep / budget.runStepWithDuration span.
+	inBudgetedSpan := func(pos token.Pos) bool {
+		for _, span := range budgetedSpans {
+			if pos >= span[0] && pos <= span[1] {
+				return true
+			}
+		}
+		return false
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if n.Pos() < tier2Pos || n.Pos() >= tier3Pos {
+			return n.End() >= tier2Pos && n.Pos() < tier3Pos
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		var persistName string
+		switch fn := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			switch fn.Sel.Name {
+			case "MarkResetHandoffDirty", "WriteResetHandoff", "FlipResetHandoffClean", "ClearResetHandoff":
+				persistName = fn.Sel.Name
+			}
+		case *ast.Ident:
+			if fn.Name == "markResetHandoffDirtyFn" {
+				persistName = fn.Name
+			}
+		}
+		if persistName != "" && !inBudgetedSpan(call.Pos()) {
+			t.Errorf("Tier 2 calls durable persistence %s outside any budget.runStep/runStepWithDuration at %s (#20723)",
+				persistName, fset.Position(call.Pos()))
 		}
 		return true
 	})

@@ -13,6 +13,11 @@ import (
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
 
+// markResetHandoffDirtyFn wraps configstore.MarkResetHandoffDirty so shutdown
+// budget tests can inject a blocking durable writer without touching the host
+// filesystem (#20723).
+var markResetHandoffDirtyFn = configstore.MarkResetHandoffDirty
+
 // applyCloseoutDrainTimeout bounds the shared apply-semaphore acquisition
 // deadline for the shutdown sequence (and callers outside it). Sized at 2.5s
 // (#19108) so a wedged apply cannot starve Tier 2 HA-critical shutdown actions
@@ -40,7 +45,7 @@ const applyCloseoutDrainTimeout = 2500 * time.Millisecond
 //     applySem drain (2.5s), bounded run wg.Wait (0.75s), IPsec capture divert
 //     removal (0.25s). Strictly reserves shutdownHACriticalReserve (13.0s) so
 //     hung pre-fence waits can never starve Tier 2.
-//   - Tier 2 (max 13.0s == 13.0s reserve, 23 budgeted steps, #20351):
+//   - Tier 2 (max 13.0s == 13.0s reserve, 24 budgeted steps, #20351/#20723):
 //     HA-critical fail-closed & ownership release core — transit close (0.15s),
 //     rg_active clear (0.55s, #19093), Kea stop (2.5s, #6787), kernel
 //     proxy-ARP/NDP withdraw (0.2s, #19324), planned-shutdown resign (0.1s,
@@ -74,7 +79,7 @@ const (
 	// Tier 2: HA-critical fail-closed, failover resign, ownership release,
 	// session sync flush, FRR cleanup (#19083), CNI/LB/EVPN teardown, hitless
 	// NIC-journal handoff (#19808), and dataplane/helper stop
-	// (all 23 Tier-2 steps sum to 13.0s == shutdownHACriticalReserve, #20351).
+	// (all 24 Tier-2 steps sum to 13.0s == shutdownHACriticalReserve, #20351/#20723).
 	shutdownTransitCloseCap     = 150 * time.Millisecond
 	shutdownRGClearCap          = 550 * time.Millisecond
 	shutdownKeaStopCap          = 2500 * time.Millisecond
@@ -97,7 +102,8 @@ const (
 	shutdownFinalStatsCap       = 100 * time.Millisecond
 	shutdownDataplaneStopCap    = 4250 * time.Millisecond
 	shutdownNICJournalCap       = 150 * time.Millisecond
-	shutdownResetSweepCap       = 200 * time.Millisecond
+	shutdownResetSweepCap       = 125 * time.Millisecond
+	shutdownResetDirtyCap       = 75 * time.Millisecond
 	shutdownTier2Max            = shutdownTransitCloseCap +
 		shutdownRGClearCap +
 		shutdownKeaStopCap +
@@ -120,7 +126,8 @@ const (
 		shutdownFinalStatsCap +
 		shutdownDataplaneStopCap +
 		shutdownNICJournalCap +
-		shutdownResetSweepCap
+		shutdownResetSweepCap +
+		shutdownResetDirtyCap
 
 	// Tier 3: Best-effort background worker joins, telemetry exporters,
 	// host-tunable / RSS restore, and final syslog drain.
@@ -178,6 +185,7 @@ var shutdownTier2StepCaps = []shutdownTier2StepSpec{
 	{name: "dataplane-stop", cap: shutdownDataplaneStopCap},
 	{name: "nic-journal-finish", cap: shutdownNICJournalCap},
 	{name: "reset-helper-state-sweep", cap: shutdownResetSweepCap},
+	{name: "reset-handoff-dirty", cap: shutdownResetDirtyCap},
 }
 
 // clampBudget returns the duration a shutdown step may spend: at most stepCap
@@ -748,7 +756,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	// hitless NIC journal finish, and reset sweep.
 	resetReserve := time.Duration(0)
 	if d.isResetting() {
-		resetReserve = shutdownResetSweepCap
+		resetReserve = shutdownResetSweepCap + shutdownResetDirtyCap
 	}
 	journalReserve := time.Duration(0)
 	if hitless {
@@ -803,27 +811,43 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 
-	// #10769 d05-F6 / #19108: on a reset shutdown, remove the helper's final
-	// state file ONLY once the helper is proven stopped. If dataplane-stop
+	// #10769 d05-F6 / #19108 / #20723: on a reset shutdown, remove the helper's
+	// final state file ONLY once the helper is proven stopped. If dataplane-stop
 	// timed out, or if reset-helper-state-sweep itself timed out or was skipped
-	// due to budget exhaustion, fail closed by marking the reset handoff dirty.
+	// due to budget exhaustion, mark the reset handoff dirty inside a bounded
+	// Tier-2 step so a stalled filesystem read/fsync cannot overrun the
+	// shutdown envelope.
 	if d.isResetting() {
+		dirtyReason := ""
 		if !dataplaneStopped {
 			slog.Error("reset shutdown: dataplane/helper stop timed out; helper may still recreate its state file — marking reset handoff dirty (#10769, #19108)")
-			if derr := configstore.MarkResetHandoffDirty(configstore.ResetHandoffReasonHelper + ": dataplane stop timed out during shutdown"); derr != nil {
-				slog.Error("reset shutdown: cannot mark reset handoff dirty", "err", derr)
-			}
+			dirtyReason = configstore.ResetHandoffReasonHelper + ": dataplane stop timed out during shutdown"
 			budget.observe("reset-helper-state-sweep", false)
 		} else {
-			sweepOK := budget.runStep("reset-helper-state-sweep", shutdownResetSweepCap, 0, func() {
+			sweepOK := budget.runStep("reset-helper-state-sweep", shutdownResetSweepCap, shutdownResetDirtyCap, func() {
 				d.removeResetHelperStateAfterStop(cfg)
 			})
 			if !sweepOK {
 				slog.Error("reset shutdown: helper state sweep timed out or skipped; marking reset handoff dirty (#10769, #19108)")
-				if derr := configstore.MarkResetHandoffDirty(configstore.ResetHandoffReasonHelper + ": helper state sweep timed out or skipped during shutdown"); derr != nil {
+				dirtyReason = configstore.ResetHandoffReasonHelper + ": helper state sweep timed out or skipped during shutdown"
+			}
+		}
+		if dirtyReason != "" {
+			dirtyBudget := budget.stepBudget(shutdownResetDirtyCap, 0)
+			if dirtyBudget < 50*time.Millisecond {
+				// #19108/#20723: preserve a bounded minimum floor (<= shutdownResetDirtyCap)
+				// so fast local fsync still lands even when an earlier step exhausted the
+				// budget or a test injected a tiny total budget, while a blocked durable
+				// writer remains strictly capped inside the shutdown envelope.
+				dirtyBudget = min(shutdownResetDirtyCap, 50*time.Millisecond)
+			}
+			budget.runStepWithDuration("reset-handoff-dirty", dirtyBudget, func() {
+				if derr := markResetHandoffDirtyFn(dirtyReason); derr != nil {
 					slog.Error("reset shutdown: cannot mark reset handoff dirty", "err", derr)
 				}
-			}
+			})
+		} else {
+			budget.observe("reset-handoff-dirty", true)
 		}
 	}
 

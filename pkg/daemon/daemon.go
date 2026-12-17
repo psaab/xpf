@@ -986,14 +986,14 @@ type Daemon struct {
 	// under applySem (the "Locked" reconcile convention); the atomic only makes
 	// the concurrent lock-free read of the pointer word race-clean (#5669).
 	scheduler       atomic.Pointer[scheduler.Scheduler]
+	schedulerMu     sync.Mutex
 	schedulerCancel context.CancelFunc
 	// schedulerWg tracks every policy-scheduler Run() goroutine generation so
 	// daemon shutdown can join it after cancelling, and schedulerStopped
 	// latches shutdown so no new generation is started once stop begins (#5308).
-	// schedulerCancel and schedulerWg are mutated under applySem (the "Locked"
-	// convention for scheduler start/reconcile); the atomic latch is set before
-	// shutdown's bounded acquire so repeated stop calls return without waiting
-	// for that semaphore.
+	// schedulerMu serializes schedulerStopped admission, schedulerCancel
+	// exchange, and schedulerWg.Add independently of applySem so a timed-out
+	// shutdown apply-drain can never data-race an in-flight reconcile (#20717).
 	schedulerWg               sync.WaitGroup
 	schedulerStopped          atomic.Bool
 	policySchedulerConfigHash [32]byte
