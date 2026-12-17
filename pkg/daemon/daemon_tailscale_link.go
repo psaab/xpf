@@ -140,18 +140,10 @@ func ensureTailscaleLogicalLink(tc *config.TailscaleConfig, ops tailscaleLinkOps
 		}
 	}
 
-	ri := strings.TrimSpace(tc.RoutingInstance)
-	if ri != "" && ri != "main" && ri != "default" && ri != "inet.0" && ri != "inet6.0" {
-		vrfName := ri
-		if !strings.HasPrefix(vrfName, "vrf-") {
-			vrfName = "vrf-" + ri
-		}
+	if vrfName := tailscaleVRFDeviceName(tc.RoutingInstance); vrfName != "" {
 		vrfLink, vErr := ops.LinkByName(vrfName)
-		if vErr != nil && vrfName != ri {
-			vrfLink, vErr = ops.LinkByName(ri)
-		}
 		if vErr != nil || vrfLink == nil {
-			return link.Attrs().Index, fmt.Errorf("tailscale lookup VRF %q for logical interface %q: %w", ri, name, vErr)
+			return link.Attrs().Index, fmt.Errorf("tailscale lookup VRF %q (device %q) for logical interface %q: %w", strings.TrimSpace(tc.RoutingInstance), vrfName, name, vErr)
 		}
 		if link.Attrs().MasterIndex != vrfLink.Attrs().Index {
 			if mErr := ops.LinkSetMaster(link, vrfLink); mErr != nil {

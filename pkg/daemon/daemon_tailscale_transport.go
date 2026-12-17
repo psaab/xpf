@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/routing"
 	"golang.org/x/sys/unix"
 )
 
@@ -153,15 +154,19 @@ func (t *daemonTailscaleUDPTransport) ensureSocketLocked(isV6 bool) (*net.UDPCon
 	return conn, nil
 }
 
-func tailscaleControlSocketVRF(routingInstance string) string {
+// tailscaleVRFDeviceName maps a non-default Tailscale routing-instance name to
+// its canonical kernel VRF master device via routing.VRFDeviceName (#20702).
+// Default-table aliases resolve to "" so callers stay in the main table.
+func tailscaleVRFDeviceName(routingInstance string) string {
 	ri := strings.TrimSpace(routingInstance)
 	if ri == "" || ri == "main" || ri == "default" || ri == "inet.0" || ri == "inet6.0" {
 		return ""
 	}
-	if strings.HasPrefix(ri, "vrf-") {
-		return ri
-	}
-	return "vrf-" + ri
+	return routing.VRFDeviceName(ri)
+}
+
+func tailscaleControlSocketVRF(routingInstance string) string {
+	return tailscaleVRFDeviceName(routingInstance)
 }
 
 func listenTailscaleControlUDP(network, bindAddr, routingInstance string, port int) (*net.UDPConn, error) {

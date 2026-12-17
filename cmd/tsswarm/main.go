@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,15 +30,10 @@ func main() {
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
 		listen := fs.String("listen", ":9001", "TCP listen address for counting sink")
 		_ = fs.Parse(os.Args[2:])
-		addr, counter, stop, err := tailscale.RunCountingSink(ctx, *listen)
-		if err != nil {
+		if err := runServe(ctx, *listen, os.Stdout, tailscale.RunCountingSink); err != nil {
 			fmt.Fprintf(os.Stderr, "tsswarm serve: %v\n", err)
 			os.Exit(1)
 		}
-		defer stop()
-		fmt.Printf("tsswarm sink listening on %s\n", addr)
-		<-ctx.Done()
-		fmt.Printf("tsswarm sink total bytes received: %d\n", counter.Load())
 
 	case "load", "bench":
 		fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
@@ -81,6 +78,34 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
+}
+
+type countingSinkStarter func(ctx context.Context, listenAddr string) (addr string, counter *atomic.Uint64, stop func(), err error)
+
+func runServe(ctx context.Context, listen string, out io.Writer, startSink countingSinkStarter) error {
+	if startSink == nil {
+		startSink = tailscale.RunCountingSink
+	}
+	addr, counter, stop, err := startSink(ctx, listen)
+	if err != nil {
+		return err
+	}
+	var stopOnce sync.Once
+	stopSink := func() {
+		if stop != nil {
+			stopOnce.Do(stop)
+		}
+	}
+	defer stopSink()
+	if _, err := fmt.Fprintf(out, "tsswarm sink listening on %s\n", addr); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	// #20845: join sink readers before loading the final byte counter so bytes
+	// already returned by Read are accounted before the total line is printed.
+	stopSink()
+	_, err = fmt.Fprintf(out, "tsswarm sink total bytes received: %d\n", counter.Load())
+	return err
 }
 
 func resolveSwarmAuthKey(filePath, flagVal string) (string, error) {
