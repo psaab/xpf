@@ -25,6 +25,7 @@ type pcpListenerState struct {
 
 	mu               sync.Mutex
 	cfg              *config.Config
+	rev              uint64
 	cancel           context.CancelFunc
 	done             chan struct{}
 	running          bool
@@ -88,6 +89,7 @@ func (b *daemonPCPBackend) stopListenerRetryAsync() chan struct{} {
 	s.cancel = nil
 	s.done = nil
 	s.running = false
+	s.rev++
 	s.cfg = nil
 	s.lastMetaCfg = nil
 	s.lastInsideMeta = nil
@@ -173,6 +175,7 @@ func (b *daemonPCPBackend) ensureListenerRetry(
 	s := b.listenerState()
 	s.mu.Lock()
 	s.cfg = cfg
+	s.rev++
 	if s.running {
 		s.mu.Unlock()
 		return
@@ -204,15 +207,28 @@ func (b *daemonPCPBackend) ensureListenerRetry(
 				return
 			case <-timer.C:
 			}
+			s.mu.Lock()
+			attemptRev := s.rev
+			s.mu.Unlock()
 			if retryFn(runCtx) {
 				s.mu.Lock()
-				if s.done == done {
+				if s.done != done {
+					s.mu.Unlock()
+					return
+				}
+				// #20665: retire only when no newer ensureListenerRetry updated
+				// desired work while retryFn was running (e.g. during post-unlock
+				// startup announcement).
+				if s.rev == attemptRev {
 					s.cancel = nil
 					s.done = nil
 					s.running = false
+					s.mu.Unlock()
+					return
 				}
 				s.mu.Unlock()
-				return
+				delay = baseDelay
+				continue
 			}
 			delay *= 2
 			if delay > maxDelay {

@@ -283,7 +283,7 @@ func TestDaemonPCPHASyncStandbyAnnounceGateStaleInstanceAndOverflow20010(t *test
 	// Saturated inCh must still admit a complete PCPLeaseSyncSnapshot by evicting stale pre-snapshot deltas.
 	standby.stopPCPHASyncWorkers()
 	standby.pcpHASync.mu.Lock()
-	inCh := make(chan cluster.PCPLeaseSyncMsg, 2)
+	inCh := make(chan queuedPCPLeaseSyncMsg, 2)
 	standby.pcpHASync.running = true
 	standby.pcpHASync.inCh = inCh
 	standby.pcpHASync.mu.Unlock()
@@ -301,7 +301,7 @@ func TestDaemonPCPHASyncStandbyAnnounceGateStaleInstanceAndOverflow20010(t *test
 		t.Fatalf("inCh len after snapshot overflow recovery = %d, want 1", got)
 	}
 	recovered := <-inCh
-	if recovered.Op != cluster.PCPLeaseSyncSnapshot || recovered.Epoch != 2222 {
-		t.Fatalf("recovered queued message = %+v, want Snapshot epoch=2222", recovered)
+	if recovered.msg.Op != cluster.PCPLeaseSyncSnapshot || recovered.msg.Epoch != 2222 {
+		t.Fatalf("recovered queued message = %+v, want Snapshot epoch=2222", recovered.msg)
 	}
 }

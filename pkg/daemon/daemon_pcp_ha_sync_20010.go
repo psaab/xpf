@@ -17,6 +17,16 @@ const (
 	pcpHASyncWarnInterval = 30 * time.Second
 )
 
+type queuedPCPLeaseSyncMsg struct {
+	msg        cluster.PCPLeaseSyncMsg
+	receivedAt time.Time
+}
+
+type queuedPCPSyncEvent struct {
+	ev         pcp.SyncEvent
+	enqueuedAt time.Time
+}
+
 // pcpHASyncState coordinates bounded asynchronous HA replication for RFC 6887
 // PCP leases and epoch continuity over SessionSync (#20010).
 //
@@ -24,15 +34,51 @@ const (
 // Daemon.pcpMu, pcp.Server.mu, or perform network/control-socket I/O while held.
 type pcpHASyncState struct {
 	mu           sync.Mutex
+	nowFn        func() time.Time
 	running      bool
 	cancel       context.CancelFunc
 	done         chan struct{}
-	outCh        chan pcp.SyncEvent
-	inCh         chan cluster.PCPLeaseSyncMsg
+	outCh        chan queuedPCPSyncEvent
+	inCh         chan queuedPCPLeaseSyncMsg
 	nudgeCh      chan struct{}
-	pending      []cluster.PCPLeaseSyncMsg
+	pending      []queuedPCPLeaseSyncMsg
 	resyncNeeded bool
 	dropWarnAt   time.Time
+}
+
+func (d *Daemon) pcpHASyncNow() time.Time {
+	if d != nil {
+		d.pcpHASync.mu.Lock()
+		fn := d.pcpHASync.nowFn
+		d.pcpHASync.mu.Unlock()
+		if fn != nil {
+			return fn()
+		}
+	}
+	return time.Now()
+}
+
+// adjustPCPLeaseRemaining subtracts monotonic queue residence from an exported
+// relative RemainingSec duration (#20633). Immediate delivery (< 1s) retains
+// the full grant within second rounding; residence >= RemainingSec marks the
+// record elapsed so neither outbound send nor inbound import revives a dead
+// lease.
+func adjustPCPLeaseRemaining(remSec uint32, enqueuedAt, now time.Time) (uint32, bool) {
+	if remSec == 0 {
+		return 0, false
+	}
+	if enqueuedAt.IsZero() {
+		return remSec, true
+	}
+	elapsed := now.Sub(enqueuedAt)
+	if elapsed <= 0 {
+		return remSec, true
+	}
+	elapsedSec := uint64(elapsed / time.Second)
+	if elapsedSec >= uint64(remSec) {
+		return 0, false
+	}
+	return remSec - uint32(elapsedSec), true
 }
 
 func clonePCPLeaseSyncMsg(msg cluster.PCPLeaseSyncMsg) cluster.PCPLeaseSyncMsg {
@@ -90,11 +136,16 @@ func (d *Daemon) enqueuePeerPCPLeaseSync(msg cluster.PCPLeaseSyncMsg) {
 		return
 	}
 	copied := clonePCPLeaseSyncMsg(msg)
+	now := d.pcpHASyncNow()
+	item := queuedPCPLeaseSyncMsg{
+		msg:        copied,
+		receivedAt: now,
+	}
 	var warnDrop bool
 	d.pcpHASync.mu.Lock()
 	if d.pcpHASync.running && d.pcpHASync.inCh != nil {
 		select {
-		case d.pcpHASync.inCh <- copied:
+		case d.pcpHASync.inCh <- item:
 		default:
 			if copied.Op == cluster.PCPLeaseSyncSnapshot {
 				// A complete snapshot supersedes saturated pre-snapshot deltas:
@@ -108,11 +159,10 @@ func (d *Daemon) enqueuePeerPCPLeaseSync(msg cluster.PCPLeaseSyncMsg) {
 				}
 			pushSnap:
 				select {
-				case d.pcpHASync.inCh <- copied:
+				case d.pcpHASync.inCh <- item:
 				default:
 				}
 			} else {
-				now := time.Now()
 				if d.pcpHASync.dropWarnAt.IsZero() || now.Sub(d.pcpHASync.dropWarnAt) >= pcpHASyncWarnInterval {
 					d.pcpHASync.dropWarnAt = now
 					warnDrop = true
@@ -121,9 +171,9 @@ func (d *Daemon) enqueuePeerPCPLeaseSync(msg cluster.PCPLeaseSyncMsg) {
 		}
 	} else {
 		if copied.Op == cluster.PCPLeaseSyncSnapshot {
-			d.pcpHASync.pending = []cluster.PCPLeaseSyncMsg{copied}
+			d.pcpHASync.pending = []queuedPCPLeaseSyncMsg{item}
 		} else if len(d.pcpHASync.pending) < pcpHASyncPendingLimit {
-			d.pcpHASync.pending = append(d.pcpHASync.pending, copied)
+			d.pcpHASync.pending = append(d.pcpHASync.pending, item)
 		}
 	}
 	d.pcpHASync.mu.Unlock()
@@ -144,10 +194,14 @@ func (d *Daemon) handleLocalPCPSyncEvent(ev pcp.SyncEvent) {
 		return
 	}
 	ev.Lease.Filters = slices.Clone(ev.Lease.Filters)
+	item := queuedPCPSyncEvent{
+		ev:         ev,
+		enqueuedAt: d.pcpHASyncNow(),
+	}
 	d.pcpHASync.mu.Lock()
 	if d.pcpHASync.running && d.pcpHASync.outCh != nil {
 		select {
-		case d.pcpHASync.outCh <- ev:
+		case d.pcpHASync.outCh <- item:
 		default:
 			// Burst overflow: mark resyncNeeded and nudge a full snapshot so the
 			// peer converges without blocking pcp.Server.Handle.
@@ -191,8 +245,8 @@ func (d *Daemon) startPCPHASync() {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	outCh := make(chan pcp.SyncEvent, pcpHASyncQueueDepth)
-	inCh := make(chan cluster.PCPLeaseSyncMsg, pcpHASyncQueueDepth)
+	outCh := make(chan queuedPCPSyncEvent, pcpHASyncQueueDepth)
+	inCh := make(chan queuedPCPLeaseSyncMsg, pcpHASyncQueueDepth)
 	nudgeCh := make(chan struct{}, 1)
 	done := make(chan struct{})
 	pending := d.pcpHASync.pending
@@ -257,7 +311,7 @@ func (d *Daemon) takePCPLeaseResyncFlag() bool {
 	return needed
 }
 
-func (d *Daemon) pcpHASyncOutLoop(ctx context.Context, outCh <-chan pcp.SyncEvent, nudgeCh <-chan struct{}) {
+func (d *Daemon) pcpHASyncOutLoop(ctx context.Context, outCh <-chan queuedPCPSyncEvent, nudgeCh <-chan struct{}) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -274,7 +328,7 @@ func (d *Daemon) pcpHASyncOutLoop(ctx context.Context, outCh <-chan pcp.SyncEven
 		snapshot:
 			d.takePCPLeaseResyncFlag()
 			d.pushPCPLeaseSnapshot()
-		case ev := <-outCh:
+		case item := <-outCh:
 			if d.takePCPLeaseResyncFlag() {
 				for {
 					select {
@@ -287,29 +341,29 @@ func (d *Daemon) pcpHASyncOutLoop(ctx context.Context, outCh <-chan pcp.SyncEven
 				d.pushPCPLeaseSnapshot()
 				continue
 			}
-			d.pushPCPLeaseEvent(ev)
+			d.pushPCPLeaseEvent(item)
 		}
 	}
 }
 
-func (d *Daemon) pcpHASyncInLoop(ctx context.Context, inCh <-chan cluster.PCPLeaseSyncMsg, initialPending []cluster.PCPLeaseSyncMsg) {
-	for _, msg := range initialPending {
+func (d *Daemon) pcpHASyncInLoop(ctx context.Context, inCh <-chan queuedPCPLeaseSyncMsg, initialPending []queuedPCPLeaseSyncMsg) {
+	for _, item := range initialPending {
 		if ctx.Err() != nil {
 			return
 		}
-		d.applyPeerPCPLeaseSyncMsg(msg)
+		d.applyPeerPCPLeaseSyncMsg(item)
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case msg := <-inCh:
-			d.applyPeerPCPLeaseSyncMsg(msg)
+		case item := <-inCh:
+			d.applyPeerPCPLeaseSyncMsg(item)
 		}
 	}
 }
 
-func (d *Daemon) pushPCPLeaseEvent(ev pcp.SyncEvent) {
+func (d *Daemon) pushPCPLeaseEvent(item queuedPCPSyncEvent) {
 	if d == nil || d.pcpShuttingDown.Load() || !d.pcpLeaseSyncOutboundGateOpen() {
 		return
 	}
@@ -317,8 +371,14 @@ func (d *Daemon) pushPCPLeaseEvent(ev pcp.SyncEvent) {
 	if ss == nil {
 		return
 	}
+	ev := item.ev
 	switch ev.Kind {
 	case pcp.LeaseCreated, pcp.LeaseRefreshed:
+		rem, alive := adjustPCPLeaseRemaining(ev.Lease.RemainingSec, item.enqueuedAt, d.pcpHASyncNow())
+		if !alive {
+			return
+		}
+		ev.Lease.RemainingSec = rem
 		ss.QueuePCPLeaseUpsert(ev.Lease)
 	case pcp.LeaseDeleted, pcp.LeaseExpired, pcp.LeaseCleared:
 		ss.QueuePCPLeaseDelete(ev.Lease)
@@ -339,13 +399,13 @@ func (d *Daemon) pushPCPLeaseSnapshot() {
 	if srv == nil {
 		return
 	}
-	now := time.Now()
+	now := d.pcpHASyncNow()
 	epoch := srv.Epoch(now)
 	leases := srv.ExportSyncLeases(now)
 	ss.QueuePCPLeaseSnapshot(epoch, leases)
 }
 
-func (d *Daemon) applyPeerPCPLeaseSyncMsg(msg cluster.PCPLeaseSyncMsg) {
+func (d *Daemon) applyPeerPCPLeaseSyncMsg(item queuedPCPLeaseSyncMsg) {
 	if d == nil || d.pcpShuttingDown.Load() {
 		return
 	}
@@ -355,19 +415,32 @@ func (d *Daemon) applyPeerPCPLeaseSyncMsg(msg cluster.PCPLeaseSyncMsg) {
 	if srv == nil {
 		return
 	}
-	now := time.Now()
+	msg := item.msg
+	now := d.pcpHASyncNow()
 	srv.SyncEpoch(msg.Epoch, now)
 	switch msg.Op {
 	case cluster.PCPLeaseSyncUpsert, cluster.PCPLeaseSyncSnapshotChunk:
 		for _, rec := range msg.Leases {
+			rem, alive := adjustPCPLeaseRemaining(rec.RemainingSec, item.receivedAt, now)
+			if !alive {
+				continue
+			}
+			rec.RemainingSec = rem
 			srv.ImportSyncLease(now, rec)
 		}
 	case cluster.PCPLeaseSyncSnapshot:
+		liveLeases := make([]pcp.SyncLease, 0, len(msg.Leases))
 		for _, rec := range msg.Leases {
+			rem, alive := adjustPCPLeaseRemaining(rec.RemainingSec, item.receivedAt, now)
+			if !alive {
+				continue
+			}
+			rec.RemainingSec = rem
 			srv.ImportSyncLease(now, rec)
+			liveLeases = append(liveLeases, rec)
 		}
 		if d.pcpLeaseSyncIsPureStandby() {
-			srv.PruneSyncLeases(now, msg.Leases)
+			srv.PruneSyncLeases(now, liveLeases)
 		}
 	case cluster.PCPLeaseSyncDelete:
 		for _, rec := range msg.Leases {
