@@ -245,6 +245,7 @@ type Manager struct {
 	// updateVIPs publishes that family's addresses. Tests replace this with a
 	// no-network stub; production uses the instance socket setup.
 	ensureVIPFamilySockets func(vi *vrrpInstance, vips []string) error
+	vrrpFollowerHub20935
 }
 
 // SetOnEventDrop registers a callback invoked when a VRRP event is dropped
@@ -252,13 +253,14 @@ type Manager struct {
 // reconciliation pass.
 func (m *Manager) SetOnEventDrop(fn func()) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.onEventDrop = fn
+	m.syncFollowerEventSinkLocked()
+	m.mu.Unlock()
 }
 
 // NewManager creates a new VRRP manager.
 func NewManager() *Manager {
-	return &Manager{
+	m := &Manager{
 		instances:          make(map[instanceKey]*vrrpInstance),
 		unbuiltDesired:     make(map[instanceKey]string),
 		pendingRebind:      make(map[instanceKey]string),
@@ -277,6 +279,8 @@ func NewManager() *Manager {
 			return vi.ensureVIPFamilySockets(vips)
 		},
 	}
+	m.syncFollowerEventSinkLocked()
+	return m
 }
 
 // Start initializes the manager (no shared socket — each instance has its own).
@@ -322,12 +326,14 @@ func (m *Manager) resetRunStateLocked() {
 	// re-seeds it from current kernel state (ListExisting), so a stale mapping
 	// from before the Stop() must not survive into the new run.
 	m.linkNames = make(map[int]string)
+	m.syncFollowerEventSinkLocked()
 }
 
 // Stop stops all instances, removes VIPs, and cancels the context.
 func (m *Manager) Stop() {
 	m.mu.Lock()
 	m.stopped = true
+	m.syncFollowerEventSinkLocked()
 	m.syncHold = false
 	if m.syncHoldTimer != nil {
 		m.syncHoldTimer.Stop()
@@ -374,6 +380,9 @@ func (m *Manager) Stop() {
 	for _, vi := range instances {
 		vi.stop()
 	}
+	// Deactivate all silent followers (withdraw Active-gated connected routes
+	// and VIPs) before closing eventCh (#20935).
+	m.stopAllFollowers()
 
 	// Stop the singleton link/addr watchers (done-channel cancellation; the
 	// netlink subscriptions observe the same channel). Both watchers pinned
@@ -517,9 +526,7 @@ func (m *Manager) Events() <-chan VRRPEvent {
 	return m.eventCh
 }
 
-// UpdateInstances diffs the current instances against the desired set and
-// adds/removes/updates as needed.
-func (m *Manager) UpdateInstances(desired []*Instance) error {
+func (m *Manager) updateRegularInstances(desired []*Instance) (map[instanceKey]*vrrpInstance, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -544,7 +551,7 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			}
 		}
 		if err := validateInstanceFamily(inst); err != nil {
-			return err
+			return nil, err
 		}
 		key := instanceKey{iface: inst.Interface, groupID: inst.GroupID, family: inst.Family}
 		// #4573 defensive VRID range guard. The GroupID is truncated onto the
@@ -886,11 +893,7 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 					existing.setDesiredPreempt(inst.Preempt)
 				}
 				if trackIfaceChanged {
-					if len(inst.TrackInterfaces) > 0 {
-						m.seedTrackStateMulti(existing, inst.TrackInterfaces)
-					} else {
-						m.seedTrackState(existing, inst.TrackInterface)
-					}
+					m.seedInstanceTracks20933(existing, inst)
 				}
 				if sourceWithdrawErr == "" && vipSetChanged && !vipUpdateBlocked && vipSocketsReady {
 					if err := existing.updateVIPsWithMTU(targetVIPs, probeMTU); err != nil {
@@ -1007,17 +1010,14 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			instCfg.Priority = clampConfigPriority(instCfg.Priority)
 		}
 		vi := newInstance(instCfg, iface, m.eventCh, m.onEventDrop)
+		vi.onStateChange = m.notifyLeaderStateChange
 		vi.setKernelUpgradeHold(m.kernelUpgradeHold)
 		// Store the real configured preempt value for when sync hold releases.
 		vi.desiredPreempt = inst.Preempt
 
 		// Seed tracked-link state before the state machine starts so the
 		// first advert already carries the effective priority (#1814).
-		if len(inst.TrackInterfaces) > 0 {
-			m.seedTrackStateMulti(vi, inst.TrackInterfaces)
-		} else if inst.TrackInterface != "" {
-			m.seedTrackState(vi, inst.TrackInterface)
-		}
+		m.seedInstanceTracks20933(vi, inst)
 
 		// PROOF step: open the per-instance socket. This is the operation
 		// that fails on a transient member-link problem. On failure the new
@@ -1080,7 +1080,7 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 	m.unbuiltDesired = unbuilt
 	m.reconcilePendingVIPRemovalsLocked(liveVIPs)
 
-	return nil
+	return m.snapshotLeaderInstancesLocked(), nil
 }
 
 // ResignRG forces all VRRP instances for the given redundancy group
@@ -1386,12 +1386,12 @@ func (m *Manager) RGVRRPReady(rgID int, hasRETH bool) (bool, []string) {
 // Key format: "VI_<iface>_<group>[_<family>]" → "MASTER", "BACKUP", "INIT".
 func (m *Manager) States() map[string]string {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
 	states := make(map[string]string, len(m.instances))
 	for _, vi := range m.instances {
 		states[vi.key()] = vi.getState().String()
 	}
+	m.mu.RUnlock()
+	m.mergeFollowerStates(states)
 	return states
 }
 
@@ -1400,8 +1400,6 @@ func (m *Manager) States() map[string]string {
 // MASTERship from a configuration delta that has not fully actuated.
 func (m *Manager) InstanceStates() []VRRPEvent {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
 	out := make([]VRRPEvent, 0, len(m.instances))
 	for _, vi := range m.instances {
 		_, effective, trackDown := vi.prioritySnapshot()
@@ -1420,7 +1418,8 @@ func (m *Manager) InstanceStates() []VRRPEvent {
 			LastAdvertTXError: txErr,
 		})
 	}
-	return out
+	m.mu.RUnlock()
+	return m.appendFollowerEvents(out)
 }
 
 // RXDropStats returns per-instance RX drop, received, and unrecognized

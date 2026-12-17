@@ -27,6 +27,7 @@ func (m *Manager) SeedInstanceForTesting(inst Instance, state VRRPState) {
 
 	iface := &net.Interface{Name: inst.Interface, Index: 1}
 	vi := newInstance(inst, iface, m.eventCh, m.onEventDrop)
+	vi.onStateChange = m.notifyLeaderStateChange
 	vi.setState(state)
 	// No run goroutine exists for this fixture. Mark it stopped so the
 	// lifecycle seam can safely tear it down through either UpdateInstances

@@ -304,6 +304,7 @@ func (d *Daemon) initManagers(failClosed bool) error {
 	// Create VRRP manager eagerly — must exist before applyConfig runs.
 	d.vrrpMgr = vrrp.NewManager()
 	d.wireLiveVRRPSnapshotProvider20933()
+	d.wireVRRPFollowRouteManager20935()
 	// #14404: mirror the cluster kernel-upgrade hold (armed above, before
 	// the first election) onto the VRRP manager and RG state machines
 	// before any instance is built — a held candidate's RETH instances

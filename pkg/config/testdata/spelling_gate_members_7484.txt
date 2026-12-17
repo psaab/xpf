@@ -471,6 +471,7 @@ flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> vrrp
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> vrrp-group <*> authentication-type
 COMPARED	interfaces <*> unit <*> family inet address <*> vrrp-group <*> checksum-mode
 COMPARED	interfaces <*> unit <*> family inet address <*> vrrp-group <*> fast-interval
+COMPARED	interfaces <*> unit <*> family inet address <*> vrrp-group <*> follow interface <*> vrrp-group
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> vrrp-group <*> no-accept-data
 flag (read, but value-less)	interfaces <*> unit <*> family inet address <*> vrrp-group <*> no-preempt
 COMPARED	interfaces <*> unit <*> family inet address <*> vrrp-group <*> preempt hold-time
@@ -505,6 +506,7 @@ flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrr
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> advertise-interval
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> authentication-key
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> authentication-type
+COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> follow interface <*> vrrp-group
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> inet6-advertise-interval
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> no-accept-data
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-group <*> no-preempt
@@ -523,6 +525,7 @@ flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrr
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> advertise-interval
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> authentication-key
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> authentication-type
+COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> follow interface <*> vrrp-group
 COMPARED	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> inet6-advertise-interval
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> no-accept-data
 flag (read, but value-less)	interfaces <*> unit <*> family inet6 address <*> vrrp-inet6-group <*> no-preempt

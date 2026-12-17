@@ -278,11 +278,21 @@ type VRRPTrackInterface struct {
 	WithdrawOnDown bool // true when `decrement 0` is configured (#20933)
 }
 
+// VRRPFollowConfig names the leader VRRP virtual router that a silent follower
+// mirrors (#20935). A follower holds no election and emits no adverts: it is
+// MASTER iff its leader is MASTER, and installs its VIP subnets as
+// Active-gated connected routes while Active.
+type VRRPFollowConfig struct {
+	Interface string // leader interface reference (e.g. "ge-0/0/0.0", "irb.100")
+	GroupID   int    // leader VRRP group ID (1..255)
+}
+
 // VRRPGroup defines a VRRP (Virtual Router Redundancy Protocol) group.
 type VRRPGroup struct {
 	ID               int
 	VirtualAddresses []string // virtual IP addresses
 	Priority         int      // 1-255, default 100
+	PrioritySet      bool     // #20935: records explicit `priority` (rejected on followers)
 	Preempt          bool     // default true (Junos/RFC 5798); cleared only by `no-preempt` (#15047)
 	// PreemptSet records that preemption was explicitly authored
 	// (`preempt` or Junos `no-preempt`, #15046) so the emitter can
@@ -303,6 +313,8 @@ type VRRPGroup struct {
 	// "" or "pseudo-header" (RFC 5798/keepalived/FRR default),
 	// "rfc9568" (RFC 9568 no-pseudo-header), or "auto" (adapt to peer).
 	ChecksumMode string
+	// Follow names the leader virtual router mirrored by this silent follower (#20935).
+	Follow *VRRPFollowConfig
 	// Inet6AdvertiseIntervalMS is the Junos `inet6-advertise-interval`
 	// in milliseconds (100..40000, #16558), kept distinct from the
 	// seconds AdvertiseInterval so sub-second IPv6 cadence survives to

@@ -571,6 +571,29 @@ func vrrpGroupSchemaNode(v6 bool) *schemaNode {
 				},
 			}},
 		}},
+		"follow": {
+			desc: "Follow another VRRP virtual router's Active state without running an election",
+			children: map[string]*schemaNode{
+				"interface": {
+					desc:        "Leader interface hosting the followed VRRP group",
+					args:        1,
+					placeholder: "<interface>",
+					closedWorld: true,
+					children: map[string]*schemaNode{
+						"vrrp-group": {
+							desc:          "Leader VRRP group ID to follow",
+							args:          1,
+							placeholder:   "<1..255>",
+							valueType:     ValueInteger,
+							valueDesc:     "Leader VRRP group ID (1..255)",
+							valueExamples: []string{"1", "10", "100"},
+							validator:     ValidateInteger(1, 255),
+							children:      nil,
+						},
+					},
+				},
+			},
+		},
 		"track-priority-cost": {desc: "Priority cost when tracked interface fails", args: 1, placeholder: "<cost>", children: nil},
 		// #15199 (A05-07): the Junos IPv6 spelling carries its VIPs under
 		// `virtual-inet6-address` inside `vrrp-inet6-group`. Declared only

@@ -185,6 +185,9 @@ never deletes an address this package installs, because those carry no stamp.
   priority/withdrawal evaluation (#20933).
 - `irb_20934.go` — userspace-dp IRB bridge-domain member resolution,
   member-driven operational link state, and per-member GARP/NA flooding (#20934).
+- `follow_20935.go` — silent VRRP follower runtime (`FollowTarget`,
+  `ConnectedRouteHandler`, lock-decoupled leader-to-follower state sync and
+  Active-gated VIP/connected-route actuation, #20935).
 - `instance.go` — per-instance state machine core: the `vrrpInstance`
   struct, `newInstance`, `updateConfigHeld`, the timer arms
   (`armAdvertTimer`/`armMasterDownTimer`), the `run` loop, `stepBackup`/

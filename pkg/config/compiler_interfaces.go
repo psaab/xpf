@@ -64,6 +64,7 @@ var vrrpGroupPropertyKeywords = map[string]bool{
 	"authentication-key":         true,
 	"track-interface":            true,
 	"track":                      true,
+	"follow":                     true,
 	"track-priority-cost":        true,
 }
 
@@ -181,6 +182,23 @@ func vrrpTrackPending(keys []string) int {
 	}
 }
 
+// vrrpFollowPending recomputes the reservation for an open packed `follow`
+// statement (`follow interface <if> vrrp-group <id>`, #20935).
+func vrrpFollowPending(keys []string) int {
+	switch {
+	case len(keys) == 1: // [follow]
+		return 1
+	case len(keys) == 2 && keys[1] == "interface": // [follow interface]
+		return 1
+	case len(keys) == 3 && keys[1] == "interface": // [follow interface <if>]
+		return 1
+	case len(keys) == 4 && keys[1] == "interface" && keys[3] == "vrrp-group": // [follow interface <if> vrrp-group]
+		return 1
+	default:
+		return 0
+	}
+}
+
 // vrrpGroupStatements normalizes ONE vrrp-group instance into the single
 // statement list parseVRRPGroups reads (#17227). Before this helper the
 // function carried TWO independent readers — a Keys-packed switch over
@@ -234,7 +252,7 @@ func vrrpGroupStatements(inst *Node) []*Node {
 				cur = &Node{Keys: []string{tok}, Line: inst.Line, Column: inst.Column}
 				props = append(props, cur)
 				pending, multi = vrrpPendingAfter(tok)
-				if tok == "preempt" {
+				if tok == "preempt" || tok == "track" || tok == "follow" {
 					pending = 1
 				}
 				continue
@@ -253,7 +271,7 @@ func vrrpGroupStatements(inst *Node) []*Node {
 				cur = &Node{Keys: []string{tok}, Line: inst.Line, Column: inst.Column}
 				props = append(props, cur)
 				pending, multi = vrrpPendingAfter(tok)
-				if tok == "preempt" {
+				if tok == "preempt" || tok == "track" || tok == "follow" {
 					pending = 1
 				}
 				continue
@@ -265,7 +283,7 @@ func vrrpGroupStatements(inst *Node) []*Node {
 					cur = &Node{Keys: []string{tok}, Line: inst.Line, Column: inst.Column}
 					props = append(props, cur)
 					pending, multi = vrrpPendingAfter(tok)
-					if tok == "preempt" {
+					if tok == "preempt" || tok == "track" || tok == "follow" {
 						pending = 1
 					}
 					continue
@@ -278,14 +296,14 @@ func vrrpGroupStatements(inst *Node) []*Node {
 					pending = vrrpTrackPending(cur.Keys)
 				} else if cur.Keys[0] == "preempt" {
 					pending = vrrpPreemptPending(cur.Keys)
+				} else if cur.Keys[0] == "follow" {
+					pending = vrrpFollowPending(cur.Keys)
 				}
 			case cur == nil || isProp(tok):
 				cur = &Node{Keys: []string{tok}, Line: inst.Line, Column: inst.Column}
 				props = append(props, cur)
 				pending, multi = vrrpPendingAfter(tok)
-				if tok == "track" {
-					pending = 1
-				} else if tok == "preempt" {
+				if tok == "track" || tok == "preempt" || tok == "follow" {
 					pending = 1
 				}
 			default:
@@ -1788,6 +1806,7 @@ func parseVRRPGroups(unit *InterfaceUnit, addrName string, addrNode *Node) {
 				if v := nodeVal(prop); v != "" {
 					if n, err := strconv.Atoi(v); err == nil {
 						vg.Priority = n
+						vg.PrioritySet = true
 					}
 				}
 			case "preempt":
@@ -1898,6 +1917,10 @@ func parseVRRPGroups(unit *InterfaceUnit, addrName string, addrNode *Node) {
 			case "track":
 				for _, entry := range parseJunosTrackContainerAll20933(prop) {
 					addTracked(entry, entry.PriorityCost > 0 || entry.WithdrawOnDown)
+				}
+			case "follow":
+				if f := parseVRRPFollowNode20935(prop); f != nil {
+					vg.Follow = f
 				}
 			case "track-priority-cost":
 				if v := nodeVal(prop); v != "" {

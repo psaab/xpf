@@ -134,6 +134,9 @@ func (vi *vrrpInstance) emitEvent() {
 			}
 		}
 	}
+	if vi.onStateChange != nil {
+		vi.onStateChange(evt.Interface, evt.GroupID, evt.Family, evt.State)
+	}
 }
 
 // sendPacketDone, when non-nil, runs at the end of sendAdvert, after

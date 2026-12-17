@@ -462,6 +462,9 @@ type vrrpInstance struct {
 	// onEventDrop is called when an event is dropped due to a full eventCh.
 	// Set by the manager to trigger immediate reconciliation.
 	onEventDrop func()
+	// onStateChange is invoked after emitEvent to propagate leader state transitions
+	// to silent VRRP followers (#20935).
+	onStateChange func(iface string, groupID int, family string, state VRRPState)
 
 	// addrsFn, when non-nil, overrides interface address enumeration. Unit
 	// tests inject it to simulate an address change without a real kernel

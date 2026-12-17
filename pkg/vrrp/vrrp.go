@@ -68,6 +68,7 @@ type Instance struct {
 	IsIRB             bool              // #20934: true when running on a bridge-domain irb.<unit> gateway
 	BridgeDomain      string            // #20934: owning bridge domain name when IsIRB is true
 	BridgeMembers     []IRBBridgeMember // #20934: enabled bridge-domain member ports for IRB flooding & link state
+	Follow            *FollowTarget     // #20935: silent follower target; nil for normal election instances
 	GARPCount         int               // gratuitous ARP count per VIP on failover; 0 = default (3)
 }
 
@@ -207,6 +208,21 @@ func CollectInstances(cfg *config.Config) []*Instance {
 					IsIRB:             isIRB,
 					BridgeDomain:      bdName,
 					BridgeMembers:     bridgeMembers,
+				}
+				if vg.Follow != nil {
+					if lif, lunit, lfam, _, ok := cfg.ResolveVRRPFollowLeaderFor(vg, inst.Family, vg.Follow); ok {
+						inst.Follow = &FollowTarget{
+							Interface: cfg.ResolveKernelIfNameWith(fmt.Sprintf("%s.%d", lif, lunit), tm),
+							Family:    lfam,
+							GroupID:   vg.Follow.GroupID,
+						}
+					} else {
+						inst.Follow = &FollowTarget{
+							Interface: cfg.ResolveKernelIfNameWith(vg.Follow.Interface, tm),
+							Family:    inst.Family,
+							GroupID:   vg.Follow.GroupID,
+						}
+					}
 				}
 				// #16558 / #20933: Junos inet6-advertise-interval (IPv6) and
 				// fast-interval (IPv4 VRRPv3) are already milliseconds and take
