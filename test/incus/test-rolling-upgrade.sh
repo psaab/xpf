@@ -183,6 +183,47 @@ for _ in {1..30}; do
 done
 [[ "$client_running" == true ]] || { void "tracked iperf3 client did not become live"; finish; }
 
+# #20738: wait until every expected stream emits at least one positive
+# throughput interval BEFORE deploying so the first cut never races launch or
+# negotiation, and record the measured traffic-start wall epoch.
+traffic_ready=false
+client_first_data_at=""
+for _ in {1..100}; do
+	if incus exec "$CLUSTER_LAN_HOST" -- python3 - "$REMOTE_LOG" "$IPERF_STREAMS" <<'PY' >/dev/null 2>&1
+import json, sys
+path, need = sys.argv[1], int(sys.argv[2])
+pos = set()
+try:
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if ev.get("event") != "interval":
+                continue
+            for st in (ev.get("data") or {}).get("streams") or []:
+                if float(st.get("bits_per_second") or 0) > 0:
+                    pos.add(st.get("socket"))
+except OSError:
+    sys.exit(1)
+sys.exit(0 if len(pos) >= need else 1)
+PY
+	then
+		client_first_data_at=$(date +%s.%N)
+		traffic_ready=true
+		break
+	fi
+	if ! failover_main_iperf_running "$REMOTE_PID" "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAMS"; then
+		break
+	fi
+	sleep 0.1
+done
+[[ "$traffic_ready" == true ]] || { void "tracked iperf3 client did not produce positive intervals on all ${IPERF_STREAMS} streams before deploy (#20738)"; finish; }
+
 # Seed the sample stream with the exact pre-cut running images; subsequent
 # samples use the same authoritative /proc/<MainPID>/exe readback helper.
 printf '%s %s %s\n' "$(date +%s.%N)" "$old0" "$old1" >"$VERSION_SAMPLES"
@@ -225,7 +266,8 @@ fi
 oracle_rc=0
 oracle_output=$(python3 "${PROJECT_ROOT}/scripts/rolling_upgrade_oracle.py" \
 	--evidence "$LOCAL_LOG" --cuts "$CUT_TRACE" --samples "$VERSION_SAMPLES" \
-	--started-at "$client_started_at" --expected-version "$candidate_sha" \
+	--started-at "$client_started_at" --first-data-at "$client_first_data_at" \
+	--expected-version "$candidate_sha" \
 	--streams "$IPERF_STREAMS" --max-interval-sec 0.25 2>&1) || oracle_rc=$?
 if (( oracle_rc == 2 )); then
 	void "rolling-upgrade evidence unusable: ${oracle_output//$'\n'/; }"

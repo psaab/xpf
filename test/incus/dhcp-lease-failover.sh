@@ -180,17 +180,76 @@ dhcp_local_config_snapshot() {
 	return "$rc"
 }
 
-# rg0_primary_node <query-node> prints the node holding RG0 primary as seen from
-# <query-node>, or nothing when the RG0 row cannot be read (#9729).
+# #20919: single strict per-RG unique-primary selector used by rg0_primary_node,
+# record_cluster_state, and cleanup verification. Scans ALL rows for the target
+# RG (no first-row-wins / last-row-wins); returns:
+#   0 and prints "<node> primary <manual>" iff EXACTLY ONE primary row exists;
+#   1 if zero primary rows exist;
+#   2 if multiple/contradictory primary rows exist (dual-primary conflict).
+cluster_unique_primary_row() {
+	local want="$1"
+	awk -v want="$want" '
+		$1 == want {
+			r = tolower($3)
+			if (r ~ /^primary/) {
+				n++
+				node = $2
+				role = r
+				manual = $4
+			}
+		}
+		END {
+			if (n == 1) {
+				print node, "primary", manual
+				exit 0
+			}
+			if (n > 1) exit 2
+			exit 1
+		}
+	'
+}
+
+# rg0_primary_node <query-node> prints the unique node holding RG0 primary as
+# seen from <query-node>, or nothing (nonzero) when RG0 has zero or dual
+# primaries (#9729, #20919).
 rg0_primary_node() {
-	local status row0 row1
+	local status row node role manual rc=0
 	status="$(ssh_fw "$1" '/usr/local/sbin/cli -c "show chassis cluster status" 2>/dev/null' || true)"
-	row0="$(printf '%s\n' "$status" | awk '/^Redundancy group:[[:space:]]/ {rg=$3; next} rg=="0" && $1=="node0" {print tolower($3); exit}')"
-	row1="$(printf '%s\n' "$status" | awk '/^Redundancy group:[[:space:]]/ {rg=$3; next} rg=="0" && $1=="node1" {print tolower($3); exit}')"
-	case "$row0/$row1" in
-	primary*/*) echo "$FW0" ;;
-	*/primary*) echo "$FW1" ;;
+	row="$(printf '%s\n' "$status" | cluster_state_rows | cluster_unique_primary_row 0)" || rc=$?
+	if (( rc != 0 )); then
+		return "$rc"
+	fi
+	read -r node role manual <<<"$row"
+	case "$node" in
+	node0) echo "$FW0" ;;
+	node1) echo "$FW1" ;;
+	*) return 1 ;;
 	esac
+}
+
+# resolve_rg0_primary_node resolves the unique RG0 primary across FW0 -> FW1
+# under `set -euo pipefail`, failing closed immediately on dual-primary (rc=2)
+# and falling back to FW1 only on unreadable/zero-primary (rc=1) (#20919).
+resolve_rg0_primary_node() {
+	local primary="" rc=0
+	primary="$(rg0_primary_node "$FW0")" || rc=$?
+	if (( rc == 2 )); then
+		die "RG0 has dual primaries on $FW0; refusing to guess ownership (#20919)"
+	fi
+	if (( rc == 0 )) && [[ -n "$primary" ]]; then
+		printf '%s\n' "$primary"
+		return 0
+	fi
+	rc=0
+	primary="$(rg0_primary_node "$FW1")" || rc=$?
+	if (( rc == 2 )); then
+		die "RG0 has dual primaries on $FW1; refusing to guess ownership (#20919)"
+	fi
+	if (( rc == 0 )) && [[ -n "$primary" ]]; then
+		printf '%s\n' "$primary"
+		return 0
+	fi
+	die "cannot read the RG0 primary from either node"
 }
 
 # The reboot moves every redundancy group that was primary on the node we
@@ -220,20 +279,31 @@ cluster_state_rows() {
 }
 
 cluster_primary_node_from_status() {
-	local want="$1"
-	awk -v want="$want" '$1 == want && $3 == "primary" { print $2; exit }'
+	local want="$1" row node _role _manual
+	row="$(cluster_unique_primary_row "$want")" || return $?
+	read -r node _role _manual <<<"$row"
+	printf '%s\n' "$node"
 }
 
 record_cluster_state() {
-	local status rg node role manual owners=""
+	local status rows rg row node role manual owners="" rgs rc
 	status="$(cluster_status)"
-	while read -r rg node role manual; do
-		[[ "$role" == "primary" ]] || continue
+	rows="$(printf '%s\n' "$status" | cluster_state_rows)"
+	rgs="$(printf '%s\n' "$rows" | awk '{print $1}' | sort -nu)"
+	for rg in $rgs; do
+		rc=0
+		row="$(printf '%s\n' "$rows" | cluster_unique_primary_row "$rg")" || rc=$?
+		if (( rc == 2 )); then
+			die "ambiguous dual-primary ownership on RG${rg} before the destructive run (#20919)"
+		elif (( rc != 0 )); then
+			continue
+		fi
+		read -r node role manual <<<"$row"
 		ORIGINAL_RG_PRIMARY["$rg"]="$node"
 		ORIGINAL_RG_MANUAL["$rg"]="$manual"
-	done < <(printf '%s\n' "$status" | cluster_state_rows)
+	done
 	[[ -n "${ORIGINAL_RG_PRIMARY[0]:-}" ]] ||
-		die "cannot record the original RG0 owner before the destructive run"
+		die "cannot record a unique original RG0 owner before the destructive run"
 	ORIGINAL_STATE_RECORDED=1
 	for rg in "${!ORIGINAL_RG_PRIMARY[@]}"; do
 		owners+=" RG${rg}=${ORIGINAL_RG_PRIMARY[$rg]}/manual=${ORIGINAL_RG_MANUAL[$rg]}"
@@ -333,7 +403,13 @@ restore_cluster_state() {
 	# the same CLI shape used by the existing HA failover gates.
 	for rg in "${!ORIGINAL_RG_PRIMARY[@]}"; do
 		target_node="${ORIGINAL_RG_PRIMARY[$rg]}"
-		current_node="$(cluster_status | cluster_state_rows | cluster_primary_node_from_status "$rg")"
+		local cur_rc=0
+		current_node="$(cluster_status | cluster_state_rows | cluster_primary_node_from_status "$rg")" || cur_rc=$?
+		if (( cur_rc == 2 )); then
+			note_abort_cause "cleanup:dual-rg-owner"
+			echo "FATAL: cleanup observed dual RG${rg} primaries; refusing to guess owner; owner=test-dhcp-lease-failover" >&2
+			return 1
+		fi
 		[[ "$current_node" == "$target_node" ]] && continue
 		for node in "$FW0" "$FW1"; do
 			incus exec "$node" -- /usr/local/sbin/cli -c \
@@ -360,8 +436,11 @@ restore_cluster_state() {
 		status="$(cluster_status)"
 		all_ok=1
 		for rg in "${!ORIGINAL_RG_PRIMARY[@]}"; do
-			current_node="$(printf '%s\n' "$status" | cluster_state_rows | cluster_primary_node_from_status "$rg")"
-			[[ "$current_node" == "${ORIGINAL_RG_PRIMARY[$rg]}" ]] || all_ok=0
+			local poll_rc=0
+			current_node="$(printf '%s\n' "$status" | cluster_state_rows | cluster_primary_node_from_status "$rg")" || poll_rc=$?
+			if (( poll_rc != 0 )) || [[ "$current_node" != "${ORIGINAL_RG_PRIMARY[$rg]}" ]]; then
+				all_ok=0
+			fi
 		done
 		((all_ok)) && break
 		sleep 2
@@ -404,10 +483,14 @@ restore_cluster_state() {
 		for rg in "${!ORIGINAL_RG_PRIMARY[@]}"; do
 			current_node=""
 			current_role=""
-			read -r current_node current_role current_manual < <(
-				printf '%s\n' "$status" | cluster_state_rows |
-					awk -v want="$rg" '$1 == want && $3 == "primary" { print $2, $3, $4; exit }'
-			) || true
+			current_manual=""
+			local row_rc=0 row_out=""
+			row_out="$(printf '%s\n' "$status" | cluster_state_rows | cluster_unique_primary_row "$rg")" || row_rc=$?
+			if (( row_rc != 0 )); then
+				all_ok=0
+				continue
+			fi
+			read -r current_node current_role current_manual <<<"$row_out"
 			if [[ "$current_node" != "${ORIGINAL_RG_PRIMARY[$rg]}" ||
 				"$current_role" != "primary" ||
 				"$current_manual" != "${ORIGINAL_RG_MANUAL[$rg]}" ]]; then
@@ -652,9 +735,7 @@ main() {
 	preflight
 
 	local original_rg0
-	PRIMARY="$(rg0_primary_node "$FW0")"
-	[ -n "$PRIMARY" ] || PRIMARY="$(rg0_primary_node "$FW1")"
-	[ -n "$PRIMARY" ] || die "cannot read the RG0 primary from either node"
+	PRIMARY="$(resolve_rg0_primary_node)"
 	case "${ORIGINAL_RG_PRIMARY[0]}" in
 	node0) original_rg0="$FW0" ;;
 	node1) original_rg0="$FW1" ;;
@@ -666,6 +747,12 @@ main() {
 	info "roles: RG0 primary=$PRIMARY standby=$STANDBY"
 
 	info "1) Client A DISCOVERs a lease from the RG0 primary ($PRIMARY) Kea"
+	# #20846: sample the standby's Received counter BEFORE client A requests a
+	# lease so fast replication completing before post-grant inspection is still
+	# observed as an advance rather than missed against a post-grant baseline.
+	local rx_before_grant=""
+	rx_before_grant="$(lease_sync_count "$STANDBY" 4 || true)"
+	[[ "$rx_before_grant" =~ ^[0-9]+$ ]] || die "cannot read the standby's pre-grant DHCP lease-sync Received counter from 'show chassis cluster statistics'"
 	install_client_script || die "could not install the dhclient script on $DHCP_CLIENT"
 	ns_up "$NS_A" "$IF_A" || die "could not create client namespace $NS_A on $DHCP_CLIENT"
 	ns_dhclient "$NS_A" "$IF_A" || die "v4 DHCP DISCOVER failed for client A"
@@ -699,31 +786,31 @@ main() {
 	mac_a="$(ssh_fw "$DHCP_CLIENT" "nsenter --net=/run/netns/'$NS_A' ip -o link show dev '$IF_A'" 2>/dev/null | grep -o 'link/ether [0-9a-f:]*' | cut -d' ' -f2 | head -1 || true)"
 	[[ -n "$mac_a" ]] || die "cannot read client A's MAC"
 
-	# #9791: the reboot below tests the takeover pre-seed only if client A's
-	# grant has reached the standby. The primary pushes its full lease set on a
-	# 2 s change poll, and each set the standby receives bumps a counter visible
-	# on that node. So gate the reboot on the standby RECEIVING a set after the
-	# grant. Without this gate, "the pre-seed dropped A's binding" and "A's
-	# binding never left the primary" fail step 4b identically.
-	local rx_at_grant rx_now="" sent_now waited=0
-	rx_at_grant="$(lease_sync_count "$STANDBY" 4 || true)"
-	[[ "$rx_at_grant" =~ ^[0-9]+$ ]] || die "cannot read the standby's DHCP lease-sync Received counter from 'show chassis cluster statistics'"
-	while (( waited < 30 )); do
+	# #9791 / #20846: gate the reboot on the standby RECEIVING a lease set
+	# compared against the pre-grant baseline ($rx_before_grant), waiting up to
+	# a full 30s heartbeat cadence plus slack (34s) with a final counter read
+	# after the final sleep so neither fast pre-baseline delivery nor a 29.5s
+	# heartbeat is falsely reported as missing.
+	local rx_now="" sent_now waited=0
+	while :; do
 		rx_now="$(lease_sync_count "$STANDBY" 4 || true)"
-		if [[ "$rx_now" =~ ^[0-9]+$ ]] && (( rx_now > rx_at_grant )); then
+		if [[ "$rx_now" =~ ^[0-9]+$ ]] && (( rx_now > rx_before_grant )); then
+			break
+		fi
+		if (( waited >= 34 )); then
 			break
 		fi
 		sleep 2
 		waited=$((waited + 2))
 	done
 	sent_now="$(lease_sync_count "$PRIMARY" 3 || true)"
-	if [[ "$rx_now" =~ ^[0-9]+$ ]] && (( rx_now > rx_at_grant )); then
+	if [[ "$rx_now" =~ ^[0-9]+$ ]] && (( rx_now > rx_before_grant )); then
 		# One more change-poll tick: a push already in flight at the grant can
 		# land first, carrying the set read before the grant.
 		sleep 4
-		pass "the standby received a DHCP lease set after client A's grant (standby received ${rx_at_grant} -> $(lease_sync_count "$STANDBY" 4 || true); primary sent ${sent_now})"
+		pass "the standby received a DHCP lease set after client A's grant (standby received ${rx_before_grant} -> $(lease_sync_count "$STANDBY" 4 || true); primary sent ${sent_now})"
 	else
-		fail "the standby received NO DHCP lease set within 30s of client A's grant (standby received stayed ${rx_at_grant}; primary sent ${sent_now}) — lease sync did not deliver, so a step-4b failure below is not evidence about the pre-seed (#9791)"
+		fail "the standby received NO DHCP lease set within 34s of client A's grant (standby received stayed ${rx_before_grant}; primary sent ${sent_now}) — lease sync did not deliver, so a step-4b failure below is not evidence about the pre-seed (#9791/#20846)"
 	fi
 
 	info "3) Hard failover — reboot the RG0 primary ($PRIMARY)"
@@ -732,20 +819,35 @@ main() {
 	[[ "$since" =~ ^[0-9]+$ ]] || die "cannot read the standby clock"
 	incus restart "$PRIMARY" --force || die "reboot $PRIMARY failed"
 	sleep "$REBOOT_WAIT"
-	local promoted
-	promoted="$(rg0_primary_node "$STANDBY")"
-	if [ "$promoted" != "$STANDBY" ]; then
-		fail "no promotion observed: RG0 primary reads '${promoted:-unreadable}' on $STANDBY after rebooting $PRIMARY"
+	local promoted="" promoted_rc=0
+	promoted="$(rg0_primary_node "$STANDBY")" || promoted_rc=$?
+	if (( promoted_rc == 2 )) || [ "$promoted" != "$STANDBY" ]; then
+		if (( promoted_rc == 2 )); then
+			fail "ambiguous dual-primary RG0 ownership observed on $STANDBY after rebooting $PRIMARY (#20919)"
+		else
+			fail "no promotion observed: RG0 primary reads '${promoted:-unreadable}' on $STANDBY after rebooting $PRIMARY"
+		fi
 		echo "  DHCP lease-failover test: $PASS passed, $FAIL failed"
 		exit 1
 	fi
 	pass "the standby $STANDBY was promoted to RG0 primary"
 
 	info "4) (a) promoted node ($STANDBY) Kea loads the memfile after the failover, without errors"
-	local waited=0 loaded=0
-	while [ "$waited" -lt "$REBOOT_WAIT" ]; do
-		if ssh_fw "$STANDBY" "journalctl -u kea-dhcp4-server --since @$since 2>/dev/null | grep -q DHCPSRV_MEMFILE_LEASE_FILE_LOAD"; then
-			loaded=1
+	# #20729: capture ONE checked journal snapshot (verifying ssh_fw/journalctl
+	# exit 0) and run BOTH load and error assertions locally against that exact
+	# snapshot so an unreadable journal or transport error can NEVER masquerade
+	# as "no Kea memfile load error".
+	local waited=0 loaded=0 journal_ok=0 journal_snap="" snap_try=""
+	while :; do
+		if snap_try="$(ssh_fw "$STANDBY" "journalctl -u kea-dhcp4-server --since @$since --no-pager" 2>/dev/null)"; then
+			journal_ok=1
+			journal_snap="$snap_try"
+			if grep -q DHCPSRV_MEMFILE_LEASE_FILE_LOAD <<<"$journal_snap"; then
+				loaded=1
+				break
+			fi
+		fi
+		if [ "$waited" -ge "$REBOOT_WAIT" ]; then
 			break
 		fi
 		sleep 5
@@ -753,18 +855,13 @@ main() {
 	done
 	if [ "$loaded" = "1" ]; then
 		pass "Kea on $STANDBY logged a memfile lease-file load after the failover"
-		# Match Kea's memfile LOAD failures by message id, not any line carrying
-		# "error". #9791 lab run 4 failed this cell on DHCP4_BUFFER_RECEIVE_FAIL
-		# ("Value of the length of the IP header must not be lower than 5
-		# words"): a packet-receive error on the raw socket, unrelated to loading
-		# the lease file. DHCPSRV_MEMFILE_* is the memfile backend's id family, so
-		# its ERROR/FAIL members, a discarded row, and a server init or config
-		# load failure are what (a) is about.
-		if ssh_fw "$STANDBY" "journalctl -u kea-dhcp4-server --since @$since 2>/dev/null | grep -E 'DHCPSRV_MEMFILE_[A-Z_]*(ERROR|FAIL)|ROW_ERROR|DHCP4_(INIT_FAIL|CONFIG_LOAD_FAIL)'"; then
+		if grep -E 'DHCPSRV_MEMFILE_[A-Z_]*(ERROR|FAIL)|ROW_ERROR|DHCP4_(INIT_FAIL|CONFIG_LOAD_FAIL)' <<<"$journal_snap"; then
 			fail "Kea reported a memfile load error on the promoted node"
 		else
 			pass "no Kea memfile load error on the promoted node since the failover"
 		fi
+	elif [ "$journal_ok" = "0" ]; then
+		fail "cannot read kea-dhcp4-server journal on $STANDBY within ${REBOOT_WAIT}s of failover; cannot verify memfile load or absence of errors (#20729)"
 	else
 		fail "no Kea memfile lease-file load event on $STANDBY within ${REBOOT_WAIT}s of the failover (kea-dhcp4-server ActiveEnterTimestamp: $(ssh_fw "$STANDBY" 'systemctl show -p ActiveEnterTimestamp --value kea-dhcp4-server' 2>/dev/null || echo unknown)); (a) cannot be judged on a load that did not happen"
 	fi

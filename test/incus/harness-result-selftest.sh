@@ -75,6 +75,33 @@ else
 	bad "DHCP cleanup parser changed: expected captured all-RG status rows, got '$dhcp_fixture_rows'"
 fi
 
+# #20919: strict unique-primary selector rejects dual-primary in BOTH row orders
+# and zero-primary, and agrees across rg0_primary_node, record_cluster_state,
+# and cluster_primary_node_from_status.
+dhcp_sel_20919="$(
+	bash -c '
+		source "$1"
+		FW0=fw0; FW1=fw1
+		ok_out=$(printf "0 node0 primary no\n0 node1 secondary no\n" | cluster_unique_primary_row 0); rc_ok=$?
+		dual_a_rc=0; printf "0 node0 primary no\n0 node1 primary no\n" | cluster_unique_primary_row 0 >/dev/null || dual_a_rc=$?
+		dual_b_rc=0; printf "0 node1 primary no\n0 node0 primary no\n" | cluster_unique_primary_row 0 >/dev/null || dual_b_rc=$?
+		none_rc=0; printf "0 node0 secondary no\n0 node1 secondary no\n" | cluster_unique_primary_row 0 >/dev/null || none_rc=$?
+		printf "ok=%d:%s dual_a=%d dual_b=%d none=%d\n" "$rc_ok" "$ok_out" "$dual_a_rc" "$dual_b_rc" "$none_rc"
+	' _ "$SCRIPT_DIR/dhcp-lease-failover.sh"
+)"
+if [[ "$dhcp_sel_20919" == "ok=0:node0 primary no dual_a=2 dual_b=2 none=1" ]]; then
+	ok "#20919: DHCP unique-primary selector rejects both dual-primary orders and no-owner"
+else
+	bad "#20919: DHCP unique-primary selector unexpected: $dhcp_sel_20919"
+fi
+if grep -q 'rx_before_grant=' "$SCRIPT_DIR/dhcp-lease-failover.sh" &&
+	grep -q 'journal_snap=' "$SCRIPT_DIR/dhcp-lease-failover.sh" &&
+	! grep -q 'if ssh_fw "\$STANDBY" "journalctl -u kea-dhcp4-server --since @\$since 2>/dev/null | grep -E' "$SCRIPT_DIR/dhcp-lease-failover.sh"; then
+	ok "#20729/#20846: DHCP failover uses pre-grant rx baseline and single checked journal snapshot"
+else
+	bad "#20729/#20846: DHCP failover missing pre-grant baseline or single checked journal snapshot"
+fi
+
 # #10122: only BASH_SOURCE-vs-$0 selects the executable path. The inherited
 # variable used by the old guard must not occur in the gate at all. The source
 # probe also proves that the fixture functions remain available without taking
@@ -3400,6 +3427,47 @@ if [[ "$hc_rc" == "1" && "$(adapt_field smoke-cells "$hc_rc" 1)" == "FAIL" ]] &&
 	ok "#19521: real test-ha-crash.sh set -e abort after FAIL triggers cleanup() summary fallback and exits 1 -> FAIL"
 else
 	bad "#19521: real test-ha-crash.sh phase1-tcp-set-e-fail wrong: rc=$hc_rc verdict=$(adapt_field smoke-cells "$hc_rc" 1) summaries=$(grep -cE '[0-9]+ passed, [0-9]+ failed' "$LOG" || true) tail=$(tail -n 10 "$LOG" | tr '\n' '|')"
+fi
+
+# ── #20919: dhcp-lease-failover.sh resolve_rg0_primary_node under set -euo pipefail ──
+dhcp_20919_out=""
+dhcp_20919_rc=0
+dhcp_20919_out=$(bash -c '
+set -euo pipefail
+FW0=fw0-inst FW1=fw1-inst
+eval "$(sed -n "/^resolve_rg0_primary_node()/,/^}/p" "'"$SCRIPT_DIR/dhcp-lease-failover.sh"'")"
+die() { echo "DIE:$*" >&2; exit 9; }
+rg0_primary_node() {
+	if [[ "$1" == "$FW0" ]]; then return 1; fi
+	echo "$FW1"
+	return 0
+}
+resolve_rg0_primary_node
+' 2>&1) || dhcp_20919_rc=$?
+if [[ "$dhcp_20919_rc" == "0" && "$dhcp_20919_out" == "fw1-inst" ]]; then
+	ok "#20919: resolve_rg0_primary_node falls back to FW1 when FW0 returns rc=1 under set -e"
+else
+	bad "#20919: resolve_rg0_primary_node FW0 rc=1 fallback failed: rc=$dhcp_20919_rc out=$dhcp_20919_out"
+fi
+
+dhcp_20919_dual_out=""
+dhcp_20919_dual_rc=0
+dhcp_20919_dual_out=$(bash -c '
+set -euo pipefail
+FW0=fw0-inst FW1=fw1-inst
+eval "$(sed -n "/^resolve_rg0_primary_node()/,/^}/p" "'"$SCRIPT_DIR/dhcp-lease-failover.sh"'")"
+die() { echo "DIE:$*" >&2; exit 9; }
+rg0_primary_node() {
+	if [[ "$1" == "$FW0" ]]; then return 2; fi
+	echo "SHOULD_NOT_CALL_FW1"
+	return 0
+}
+resolve_rg0_primary_node
+' 2>&1) || dhcp_20919_dual_rc=$?
+if [[ "$dhcp_20919_dual_rc" == "9" && "$dhcp_20919_dual_out" == *"dual primaries"* && "$dhcp_20919_dual_out" != *"SHOULD_NOT_CALL_FW1"* ]]; then
+	ok "#20919: resolve_rg0_primary_node dies immediately on FW0 rc=2 (dual-primary) without consulting FW1"
+else
+	bad "#20919: resolve_rg0_primary_node FW0 rc=2 guard failed: rc=$dhcp_20919_dual_rc out=$dhcp_20919_dual_out"
 fi
 
 # ── summary ──────────────────────────────────────────────────────────

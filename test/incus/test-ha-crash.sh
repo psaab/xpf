@@ -225,16 +225,70 @@ start_instance() {
 	return 1
 }
 
+# #20714: monotonic elapsed-time helper (seconds, float) for recovery loops.
+# Uses /proc/uptime (monotonic kernel clock) by default; overridable via
+# HA_CRASH_MONO_NOW_CMD in hermetic selftests so probe delays are measured by
+# real elapsed time rather than loop attempt index.
+ha_crash_mono_now() {
+	if [[ -n "${HA_CRASH_MONO_NOW_CMD:-}" ]]; then
+		eval "$HA_CRASH_MONO_NOW_CMD"
+		return
+	fi
+	awk '{print $1}' /proc/uptime
+}
+
+ha_crash_elapsed_s() {
+	awk -v a="$1" -v b="$2" 'BEGIN { d = b - a; if (d < 0) d = 0; printf "%.1f", d }'
+}
+
+ha_crash_remaining_s() {
+	awk -v d="$1" -v n="$2" 'BEGIN { r = d - n; printf "%.3f", r }'
+}
+
+ha_crash_deadline_s() {
+	awk -v s="$1" -v b="$2" 'BEGIN { printf "%.3f", s + b }'
+}
+
+ha_crash_gt_zero() {
+	awk -v v="$1" 'BEGIN { exit !(v > 0) }'
+}
+
+ha_crash_le() {
+	awk -v a="$1" -v b="$2" 'BEGIN { exit !(a <= b) }'
+}
+
+ha_crash_probe_timeout() {
+	awk -v rem="$1" -v cap="$2" 'BEGIN {
+		t = (rem < cap) ? rem : cap;
+		if (t <= 0) { print 0; exit }
+		it = int(t);
+		if (t > it) it++;
+		if (it < 1) it = 1;
+		print it;
+	}'
+}
+
 wait_for_xpfd() {
 	local inst="$1" max="$2"
-	for i in $(seq 1 "$max"); do
+	local start deadline now rem elapsed
+	start=$(ha_crash_mono_now)
+	deadline=$(ha_crash_deadline_s "$start" "$max")
+	while :; do
+		now=$(ha_crash_mono_now)
+		rem=$(ha_crash_remaining_s "$deadline" "$now")
+		ha_crash_gt_zero "$rem" || return 1
 		if incus exec "$inst" -- systemctl is-active --quiet xpfd 2>/dev/null; then
-			echo "$i"
+			now=$(ha_crash_mono_now)
+			elapsed=$(ha_crash_elapsed_s "$start" "$now")
+			ha_crash_le "$now" "$deadline" || return 1
+			echo "$elapsed"
 			return 0
 		fi
-		sleep 1
+		now=$(ha_crash_mono_now)
+		rem=$(ha_crash_remaining_s "$deadline" "$now")
+		ha_crash_gt_zero "$rem" || return 1
+		sleep "$(awk -v r="$rem" 'BEGIN { printf "%.3f", (r < 1.0 ? r : 1.0) }')"
 	done
-	return 1
 }
 
 # Check that fw1 is primary for all RGs (takeover detection)
@@ -256,17 +310,28 @@ fw0_is_primary() {
 	deploy_restore_fw0_owns_all
 }
 
-# Wait for fw1 to become primary, return elapsed seconds
+# Wait for fw1 to become primary, return measured elapsed seconds (#20714)
 wait_for_takeover() {
 	local max="$1"
-	for i in $(seq 1 "$max"); do
+	local start deadline now rem elapsed
+	start=$(ha_crash_mono_now)
+	deadline=$(ha_crash_deadline_s "$start" "$max")
+	while :; do
+		now=$(ha_crash_mono_now)
+		rem=$(ha_crash_remaining_s "$deadline" "$now")
+		ha_crash_gt_zero "$rem" || return 1
 		if fw1_is_primary; then
-			echo "$i"
+			now=$(ha_crash_mono_now)
+			elapsed=$(ha_crash_elapsed_s "$start" "$now")
+			ha_crash_le "$now" "$deadline" || return 1
+			echo "$elapsed"
 			return 0
 		fi
-		sleep 1
+		now=$(ha_crash_mono_now)
+		rem=$(ha_crash_remaining_s "$deadline" "$now")
+		ha_crash_gt_zero "$rem" || return 1
+		sleep "$(awk -v r="$rem" 'BEGIN { printf "%.3f", (r < 1.0 ? r : 1.0) }')"
 	done
-	return 1
 }
 
 # Verify no dual-active: exactly one node should be primary per RG
@@ -327,18 +392,74 @@ check_no_dual_active() {
 	fi
 }
 
-# Test new TCP connection through cluster
+# Test new TCP connection through cluster within a monotonic deadline (#20714).
+# Bounds each remote probe by remaining time and reports measured elapsed seconds.
 test_new_tcp() {
-	local label="$1" max="$2"
-	for i in $(seq 1 "$max"); do
+	local label="$1" max="$2" port="${3:-5201}"
+	local start deadline now rem pto elapsed
+	start=$(ha_crash_mono_now)
+	deadline=$(ha_crash_deadline_s "$start" "$max")
+	while :; do
+		now=$(ha_crash_mono_now)
+		rem=$(ha_crash_remaining_s "$deadline" "$now")
+		ha_crash_gt_zero "$rem" || break
+		pto=$(ha_crash_probe_timeout "$rem" 3)
+		(( pto > 0 )) || break
 		if incus exec "$CLUSTER_LAN_HOST" -- bash -c \
-			"timeout 3 bash -c 'echo > /dev/tcp/${IPERF_TARGET}/5201'" 2>/dev/null; then
-			pass "$label: new TCP connection succeeded (${i}s)"
-			return 0
+			"timeout ${pto} bash -c 'echo > /dev/tcp/${IPERF_TARGET}/${port}'" 2>/dev/null; then
+			now=$(ha_crash_mono_now)
+			elapsed=$(ha_crash_elapsed_s "$start" "$now")
+			if ha_crash_le "$now" "$deadline"; then
+				pass "$label: new TCP connection succeeded (${elapsed}s)"
+				return 0
+			fi
+			fail "$label: new TCP connection exceeded ${max}s deadline (${elapsed}s)"
+			return 1
 		fi
-		sleep 1
+		now=$(ha_crash_mono_now)
+		rem=$(ha_crash_remaining_s "$deadline" "$now")
+		ha_crash_gt_zero "$rem" || break
+		sleep "$(awk -v r="$rem" 'BEGIN { printf "%.3f", (r < 1.0 ? r : 1.0) }')"
 	done
-	fail "$label: new TCP connection failed within ${max}s"
+	now=$(ha_crash_mono_now)
+	elapsed=$(ha_crash_elapsed_s "$start" "$now")
+	fail "$label: new TCP connection failed within ${max}s (elapsed ${elapsed}s)"
+	return 1
+}
+
+# #20843: shared transition readiness helper probing the SELECTED iperf3 stream
+# port ($IPERF_PORT) under a monotonic budget. Returns 0 when ready, 1 on budget
+# exhaustion (caller aborts phase as fixture-unavailable instead of launching).
+wait_for_iperf_ready() {
+	local phase_label="$1" target="$2" port="$3" max="$4"
+	local start deadline now rem pto elapsed
+	info "${phase_label}: waiting for iperf3 server at ${target}:${port} (budget ${max}s)"
+	start=$(ha_crash_mono_now)
+	deadline=$(ha_crash_deadline_s "$start" "$max")
+	while :; do
+		now=$(ha_crash_mono_now)
+		rem=$(ha_crash_remaining_s "$deadline" "$now")
+		ha_crash_gt_zero "$rem" || break
+		pto=$(ha_crash_probe_timeout "$rem" 3)
+		(( pto > 0 )) || break
+		if incus exec "$CLUSTER_LAN_HOST" -- bash -c \
+			"timeout ${pto} bash -c 'echo > /dev/tcp/${target}/${port}'" 2>/dev/null; then
+			now=$(ha_crash_mono_now)
+			elapsed=$(ha_crash_elapsed_s "$start" "$now")
+			if ha_crash_le "$now" "$deadline"; then
+				info "${phase_label}: iperf3 server at ${target}:${port} ready (${elapsed}s)"
+				return 0
+			fi
+			break
+		fi
+		now=$(ha_crash_mono_now)
+		rem=$(ha_crash_remaining_s "$deadline" "$now")
+		ha_crash_gt_zero "$rem" || break
+		sleep "$(awk -v r="$rem" 'BEGIN { printf "%.3f", (r < 1.0 ? r : 1.0) }')"
+	done
+	now=$(ha_crash_mono_now)
+	elapsed=$(ha_crash_elapsed_s "$start" "$now")
+	echo "ERROR: ${phase_label}: iperf3 server at ${target}:${port} not ready within ${max}s (elapsed ${elapsed}s)" >&2
 	return 1
 }
 
@@ -585,16 +706,10 @@ for i in $(seq 1 30); do
 	fi
 	sleep 1
 done
-# Then wait for iperf3 server to accept connections (TCP 5201)
-info "Phase 1→2: waiting for iperf3 server at ${IPERF_TARGET}:5201"
-for i in $(seq 1 120); do
-	if incus exec "$CLUSTER_LAN_HOST" -- bash -c \
-		"timeout 3 bash -c 'echo > /dev/tcp/${IPERF_TARGET}/5201'" 2>/dev/null; then
-		info "Phase 1→2: iperf3 server ready (${i}s)"
-		break
-	fi
-	sleep 1
-done
+# Then wait for iperf3 server to accept connections on the SELECTED IPERF_PORT (#20843)
+if ! wait_for_iperf_ready "Phase 1→2" "$IPERF_TARGET" "$IPERF_PORT" 120; then
+	abort_phase "phase1->2: iperf3 server at ${IPERF_TARGET}:${IPERF_PORT} unavailable within 120s"
+fi
 sleep 2
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -700,16 +815,10 @@ for i in $(seq 1 30); do
 	fi
 	sleep 1
 done
-# Wait for iperf3 server to release stale client
-info "Phase 2→3: waiting for iperf3 server at ${IPERF_TARGET}:5201"
-for i in $(seq 1 120); do
-	if incus exec "$CLUSTER_LAN_HOST" -- bash -c \
-		"timeout 3 bash -c 'echo > /dev/tcp/${IPERF_TARGET}/5201'" 2>/dev/null; then
-		info "Phase 2→3: iperf3 server ready (${i}s)"
-		break
-	fi
-	sleep 1
-done
+# Wait for iperf3 server on the SELECTED IPERF_PORT to release stale client (#20843)
+if ! wait_for_iperf_ready "Phase 2→3" "$IPERF_TARGET" "$IPERF_PORT" 120; then
+	abort_phase "phase2->3: iperf3 server at ${IPERF_TARGET}:${IPERF_PORT} unavailable within 120s"
+fi
 sleep 2
 
 # ═══════════════════════════════════════════════════════════════════════

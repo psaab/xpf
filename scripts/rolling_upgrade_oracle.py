@@ -193,6 +193,37 @@ def run_verdict(
     return True, "no multi-second per-stream zero window anywhere in the client run"
 
 
+MAX_UNANCHORED_START_BRACKET_SECONDS = 1.0
+
+
+def _extract_stream_start_epoch(raw_text: str) -> tuple[float | None, bool, bool]:
+    """Return (epoch, has_subsecond, has_json_start) from iperf3 JSON-stream (#20738).
+
+    Prefers `start.data.timestamp.timemillisecs / 1000.0` (sub-second accurate)
+    and falls back to integer `timesecs` only when `timemillisecs` is absent.
+    Rejects booleans and non-finite floats.
+    """
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            continue
+        if ev.get("event") == "start":
+            ts_obj = (ev.get("data") or {}).get("timestamp")
+            if isinstance(ts_obj, dict):
+                ms = ts_obj.get("timemillisecs")
+                if isinstance(ms, (int, float)) and not isinstance(ms, bool) and math.isfinite(ms):
+                    return float(ms) / 1000.0, True, True
+                secs = ts_obj.get("timesecs")
+                if isinstance(secs, (int, float)) and not isinstance(secs, bool) and math.isfinite(secs):
+                    return float(secs), False, True
+            return None, False, True
+    return None, False, False
+
+
 def cut_verdict(
     parsed: Mapping[str, object],
     raw_text: str,
@@ -202,14 +233,47 @@ def cut_verdict(
     resume_deadline_seconds: float = 3.0,
     pre_window_seconds: float = 5.0,
     max_interval_seconds: float | None = None,
+    first_data_at: float | None = None,
 ) -> tuple[bool, str]:
     """Require per-stream traffic before and across one cut without stalls."""
     streams = parsed.get("streams")
     if not isinstance(streams, dict) or len(streams) != expected_streams:
         observed = len(streams) if isinstance(streams, dict) else 0
         return False, f"only {observed}/{expected_streams} expected streams in interval evidence"
-    start = cut.start_epoch - started_at
-    end = cut.end_epoch - started_at
+    if not math.isfinite(started_at):
+        return False, f"non-finite started_at {started_at!r} (#20738)"
+    if first_data_at is not None and not math.isfinite(first_data_at):
+        return False, f"non-finite first_data_at {first_data_at!r} (#20738)"
+    # #20738: bind the relative iperf interval clock to a measured traffic-start
+    # bracket. Reject any cut that started before positive traffic was observed
+    # (first_data_at) or before iperf3's own start timestamp, and fail closed if
+    # launch-to-first-data spans a wide bracket without a sub-second start anchor.
+    stream_start_epoch, has_subsecond, _has_json_start = _extract_stream_start_epoch(raw_text)
+    if first_data_at is not None and cut.start_epoch < first_data_at:
+        return False, (
+            f"cut started at {cut.start_epoch:.3f} before positive client traffic "
+            f"was observed at {first_data_at:.3f} (#20738)"
+        )
+    clock_origin = started_at
+    if stream_start_epoch is not None and stream_start_epoch > clock_origin:
+        clock_origin = stream_start_epoch
+    if (
+        first_data_at is not None
+        and not has_subsecond
+        and (first_data_at - clock_origin) > MAX_UNANCHORED_START_BRACKET_SECONDS
+    ):
+        return False, (
+            f"uncertain traffic clock origin bracket: first_data_at ({first_data_at:.3f}) - "
+            f"origin ({clock_origin:.3f}) = {first_data_at - clock_origin:.3f}s exceeds "
+            f"{MAX_UNANCHORED_START_BRACKET_SECONDS:.1f}s without sub-second start timestamp (#20738)"
+        )
+    start = cut.start_epoch - clock_origin
+    end = cut.end_epoch - clock_origin
+    if start <= 0:
+        return False, (
+            f"cut started at {cut.start_epoch:.3f} at or before traffic clock origin "
+            f"{clock_origin:.3f} (#20738)"
+        )
     before: set[str] = set()
     for sid, intervals in streams.items():
         if any(start - pre_window_seconds <= iv.start < start and iv.bps > 0 for iv in intervals):
@@ -270,6 +334,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--cuts", required=True, help="cluster-setup timestamped cut trace")
     parser.add_argument("--samples", required=True, help="timestamped running-exe SHA samples")
     parser.add_argument("--started-at", required=True, type=float, help="client launch epoch seconds")
+    parser.add_argument("--first-data-at", type=float, default=None,
+                        help="wall epoch when all expected streams first produced positive data (#20738)")
     parser.add_argument("--expected-version", required=True, help="xpfd SHA inside candidate .deb")
     parser.add_argument("--streams", required=True, type=int)
     parser.add_argument("--resume-deadline", type=float, default=3.0)
@@ -291,6 +357,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.max_interval_sec is not None
             and (not math.isfinite(args.max_interval_sec) or args.max_interval_sec <= 0)
         )
+        or (args.first_data_at is not None and not math.isfinite(args.first_data_at))
     ):
         print("VERSION FAIL invalid oracle thresholds")
         return EXIT_UNUSABLE
@@ -302,6 +369,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cut_verdict(
                 parsed, raw, cuts[0], args.started_at, args.streams,
                 args.resume_deadline, max_interval_seconds=args.max_interval_sec,
+                first_data_at=args.first_data_at,
             ),
         ),
         (
@@ -309,6 +377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cut_verdict(
                 parsed, raw, cuts[1], args.started_at, args.streams,
                 args.resume_deadline, max_interval_seconds=args.max_interval_sec,
+                first_data_at=args.first_data_at,
             ),
         ),
         ("RUN", run_verdict(parsed, args.streams, args.resume_deadline)),

@@ -27,6 +27,41 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test/incus/wire-gate-lib.sh
 source "${SCRIPT_DIR}/wire-gate-lib.sh"
 
+# #20745: checked configuration snapshot parser. Distinguishes a genuinely empty
+# subtree (rc=0 with only `^set ` lines or blank, or exact expected
+# `(error: )?configuration path not found: <path>` on rc=0/1) from any CLI /
+# transport failure so a transient query failure can NEVER read as empty ("")
+# and trigger `delete applications` in restore_application_cmd().
+wire_conntrack_parse_snapshot() {
+    local rc="$1" raw="$2" path="${3:-}"
+    local non_empty="" line=""
+    non_empty="$(printf '%s\n' "$raw" | sed '/^[[:space:]]*$/d')"
+    # Case (b): exact expected path-not-found diagnostic on rc=0 (interactive) or rc=1 (`cli -c`).
+    if (( rc == 0 || rc == 1 )) && [[ -n "$non_empty" ]]; then
+        if [[ -n "$path" ]]; then
+            if [[ "$non_empty" == "configuration path not found: ${path}" || "$non_empty" == "error: configuration path not found: ${path}" ]]; then
+                return 0
+            fi
+        else
+            if [[ "$non_empty" != *$'\n'* && "$non_empty" =~ ^(error:\ )?configuration\ path\ not\ found:\ .+ ]]; then
+                return 0
+            fi
+        fi
+    fi
+    # Case (a): rc=0 and every non-empty line is `^set ` (zero unrecognized/error lines).
+    if (( rc != 0 )); then
+        return 1
+    fi
+    if [[ -z "$non_empty" ]]; then
+        return 0
+    fi
+    while IFS= read -r line; do
+        [[ "$line" == set\ * ]] || return 1
+    done <<<"$non_empty"
+    printf '%s\n' "$non_empty"
+    return 0
+}
+
 # Emit the parent-container delete only when the pre-run applications subtree
 # was empty. `show configuration applications | display set` can hide an
 # empty container while whole-config display still preserves it; cleanup must
@@ -80,6 +115,81 @@ if [[ "$MODE" == selftest ]]; then
         echo "  FAIL  pre-existing applications are preserved on restore"; fail=$((fail + 1))
     fi
     unset APP_SNAP
+    # #20745: checked snapshot parser rejects failed/error reads and distinguishes empty subtree.
+    if ! wire_conntrack_parse_snapshot 1 "Error: cannot connect to xpfd" "applications" >/dev/null; then
+        echo "  PASS  failed snapshot rc=1 rejected (#20745)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  failed snapshot rc=1 accepted as empty (#20745)"; fail=$((fail + 1))
+    fi
+    if ! wire_conntrack_parse_snapshot 0 "Error: connection refused" "applications" >/dev/null; then
+        echo "  PASS  error-bearing snapshot rc=0 rejected (#20745)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  error-bearing snapshot rc=0 accepted as empty (#20745)"; fail=$((fail + 1))
+    fi
+    if ! wire_conntrack_parse_snapshot 0 "unexpected unrecognized warning line" "applications" >/dev/null; then
+        echo "  PASS  unrecognized non-set line rc=0 rejected (#20745)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  unrecognized non-set line rc=0 accepted (#20745)"; fail=$((fail + 1))
+    fi
+    if ! wire_conntrack_parse_snapshot 1 "error: configuration path not found: security flow" "applications" >/dev/null; then
+        echo "  PASS  mismatched path-not-found subtree rejected (#20745)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  mismatched path-not-found subtree accepted (#20745)"; fail=$((fail + 1))
+    fi
+    empty_out=$(wire_conntrack_parse_snapshot 0 $'\n' "applications") && [[ -z "$empty_out" ]]
+    if [[ $? -eq 0 ]]; then
+        echo "  PASS  genuinely empty subtree accepted as empty (#20745)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  genuinely empty subtree rejected (#20745)"; fail=$((fail + 1))
+    fi
+    pnf_out=$(wire_conntrack_parse_snapshot 1 "error: configuration path not found: applications" "applications") && [[ -z "$pnf_out" ]]
+    if [[ $? -eq 0 ]]; then
+        echo "  PASS  cli -c rc=1 error: path-not-found accepted as empty (#20745)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  cli -c rc=1 error: path-not-found rejected (#20745)"; fail=$((fail + 1))
+    fi
+    pnf_int_out=$(wire_conntrack_parse_snapshot 0 "error: configuration path not found: applications" "applications") && [[ -z "$pnf_int_out" ]]
+    if [[ $? -eq 0 ]]; then
+        echo "  PASS  interactive rc=0 error: path-not-found accepted as empty (#20745)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  interactive rc=0 error: path-not-found rejected (#20745)"; fail=$((fail + 1))
+    fi
+    pop_out=$(wire_conntrack_parse_snapshot 0 $'set applications application custom protocol tcp\n' "applications")
+    if [[ $? -eq 0 && "$pop_out" == "set applications application custom protocol tcp" ]]; then
+        echo "  PASS  populated applications subtree preserved (#20745)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  populated applications subtree mangled (#20745): '$pop_out'"; fail=$((fail + 1))
+    fi
+    # Mocked failed `applications` read between healthy `policies` and `flow` reads.
+    mock_seq_ok=0
+    (
+        cli_show() {
+            case "$1" in
+            *'security policies'*) printf 'set security policies default-policy deny-all\n'; return 0 ;;
+            *'applications'*) printf 'error: xpfd control socket closed\n'; return 1 ;;
+            *'security flow'*) printf 'set security flow tcp-session initial-timeout 30\n'; return 0 ;;
+            esac
+        }
+        snapshot_checked() {
+            local cmd="$1" out_var="$2" path="${3:-}" raw="" rc=0 parsed=""
+            raw="$(cli_show "$cmd" 2>&1)" || rc=$?
+            parsed="$(wire_conntrack_parse_snapshot "$rc" "$raw" "$path")" || return 1
+            printf -v "$out_var" '%s' "$parsed"
+            return 0
+        }
+        POLICY_SNAP=""; APP_SNAP="sentinel"; FLOW_SNAP=""
+        snapshot_checked 'show configuration security policies | display set' POLICY_SNAP 'security policies' || exit 10
+        if snapshot_checked 'show configuration applications | display set' APP_SNAP 'applications'; then
+            exit 11
+        fi
+        [[ "$POLICY_SNAP" == "set security policies default-policy deny-all" && "$APP_SNAP" == "sentinel" ]] || exit 12
+        exit 0
+    ) && mock_seq_ok=1
+    if (( mock_seq_ok == 1 )); then
+        echo "  PASS  failed applications read between healthy reads aborts before mutation (#20745)"; pass=$((pass + 1))
+    else
+        echo "  FAIL  failed applications read between healthy reads was not rejected (#20745)"; fail=$((fail + 1))
+    fi
     if [[ "$(wire_conntrack_stale_present 0)" == 0 ]]; then
         echo "  PASS  dropped expired tuple is not stale"; pass=$((pass + 1))
     else
@@ -311,8 +421,14 @@ RESERVE_PID_FILE="/tmp/xpf-wire-reserve.pid"
 
 run_cli() { $SG "incus exec ${NODE} -- bash -lc 'cli'"; }
 run_cli_t() { timeout 90 $SG "incus exec ${NODE} -- bash -lc 'cli'" 2>&1; }
-cli_show() { printf '%s\nexit\n' "$1" | run_cli; }
-snapshot() { cli_show "$1" 2>&1 | sed -n '/^set /p'; }
+cli_show() { $SG "incus exec ${NODE} -- /usr/local/sbin/cli -c $(printf '%q' "$1")"; }
+snapshot_checked() {
+    local cmd="$1" out_var="$2" path="${3:-}" raw="" rc=0 parsed=""
+    raw="$(cli_show "$cmd" 2>&1)" || rc=$?
+    parsed="$(wire_conntrack_parse_snapshot "$rc" "$raw" "$path")" || return 1
+    printf -v "$out_var" '%s' "$parsed"
+    return 0
+}
 fail_void() {
     WIRE_GATE_FINAL_OUT="WIRE_GATE wire_conntrack_lifecycle VOID reason=$1 created=0 witnessed=0 evicted=0 subj_absent=0 stale_present=0 exp_offered=0 exp_leaked=0 fresh_offered=0 fresh_leaked=0 syn_offered=0 syn_observed=0 ctrl_sess=0 lifecycle_bad=0 cksum_bad=0"
     WIRE_GATE_FINAL_RC=3
@@ -354,12 +470,10 @@ restore_config() {
     cmds+="commit\nexit\n"
     if ! printf '%b' "$cmds" | $SG "incus exec ${NODE} -- bash -lc 'cli'" >"$log" 2>&1; then RESTORE_OK=0; fi
     grep -qE 'commit (complete|succeeded)' "$log" 2>/dev/null || RESTORE_OK=0
-    local f; f="$(snapshot 'show configuration security flow | display set')"
-    [[ "$f" == "$FLOW_SNAP" ]] || RESTORE_OK=0
-    local p; p="$(snapshot 'show configuration security policies | display set')"
-    [[ "$p" == "$POLICY_SNAP" ]] || RESTORE_OK=0
-    local a; a="$(snapshot 'show configuration applications | display set')"
-    [[ "$a" == "$APP_SNAP" ]] || RESTORE_OK=0
+    local f="" p="" a=""
+    if ! snapshot_checked 'show configuration security flow | display set' f 'security flow' || [[ "$f" != "$FLOW_SNAP" ]]; then RESTORE_OK=0; fi
+    if ! snapshot_checked 'show configuration security policies | display set' p 'security policies' || [[ "$p" != "$POLICY_SNAP" ]]; then RESTORE_OK=0; fi
+    if ! snapshot_checked 'show configuration applications | display set' a 'applications' || [[ "$a" != "$APP_SNAP" ]]; then RESTORE_OK=0; fi
     RESTORE_NEEDED=0
 }
 cleanup() {
@@ -386,9 +500,10 @@ trap wire_gate_signal_abort INT TERM
 for port in "$LIFECYCLE_SRC_PORT" "$FRESH_SOURCE_PORT" "$CONTROL_SOURCE_PORT"; do
     [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && ((10#$port <= 65535)) || fail_void harness-void
 done
-POLICY_SNAP="$(snapshot 'show configuration security policies | display set')"
-APP_SNAP="$(snapshot 'show configuration applications | display set')"
-FLOW_SNAP="$(snapshot 'show configuration security flow | display set')"
+POLICY_SNAP=""; APP_SNAP=""; FLOW_SNAP=""
+snapshot_checked 'show configuration security policies | display set' POLICY_SNAP 'security policies' || fail_void env-void
+snapshot_checked 'show configuration applications | display set' APP_SNAP 'applications' || fail_void env-void
+snapshot_checked 'show configuration security flow | display set' FLOW_SNAP 'security flow' || fail_void env-void
 [[ "$POLICY_SNAP" == *"set security policies default-policy deny-all"* ]] || fail_void env-void
 [[ "$POLICY_SNAP" == *"from-zone lan to-zone wan policy allow-all match application any"* ]] || fail_void env-void
 [[ "$POLICY_SNAP" != *"wire-10030"* ]] || fail_void env-void

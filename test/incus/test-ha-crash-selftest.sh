@@ -1070,6 +1070,111 @@ else
 	bad "test-ha-crash.sh does not sample event wall clock on CLUSTER_LAN_HOST"
 fi
 
+# ── 6. #20714 (monotonic recovery time) & #20843 (selected IPERF_PORT) ─
+echo "== 6. Monotonic recovery timing (#20714) & selected IPERF_PORT (#20843) =="
+
+# Extract helper functions from test-ha-crash.sh cleanly (up to cleanup()).
+HC_FUNCS="$WORK/hc_funcs.sh"
+awk '/^ha_crash_mono_now\(\)/{p=1} /^cleanup\(\)/{p=0} p{print}' "$TARGET" >"$HC_FUNCS"
+
+# 6a. #20714: 3 failed 3s probes + 1s sleeps = 12s > CONN_TIMEOUT=10s -> MUST FAIL
+#     (previously counted attempt index 4 <= 10 and falsely passed as 4s!).
+tc20714_fail=$(bash -c '
+	set -euo pipefail
+	source "$1"
+	CLOCK=100.0
+	HA_CRASH_MONO_NOW_CMD="printf \"%s\n\" \"\$CLOCK\""
+	PASS=0; FAIL=0; LAST_MSG=""
+	pass() { PASS=$((PASS+1)); LAST_MSG="PASS:$*"; }
+	fail() { FAIL=$((FAIL+1)); LAST_MSG="FAIL:$*"; }
+	CLUSTER_LAN_HOST=lan; IPERF_TARGET=10.0.0.1
+	TRIES=0
+	sleep() { CLOCK=$(awk -v c="$CLOCK" -v d="$1" "BEGIN{printf \"%.3f\", c+d}"); }
+	incus() {
+		TRIES=$((TRIES+1))
+		if (( TRIES <= 3 )); then
+			CLOCK=$(awk -v c="$CLOCK" "BEGIN{printf \"%.3f\", c+3.0}")
+			return 1
+		fi
+		return 0
+	}
+	rc=0; test_new_tcp "p1" 10 || rc=$?
+	printf "rc=%d pass=%d fail=%d msg=%s\n" "$rc" "$PASS" "$FAIL" "$LAST_MSG"
+' _ "$HC_FUNCS")
+if [[ "$tc20714_fail" == *"rc=1 pass=0 fail=1"* ]]; then
+	ok "#20714: three 3s probe failures + sleeps exceed 10s deadline and FAIL ($tc20714_fail)"
+else
+	bad "#20714: expected 10s deadline failure, got: $tc20714_fail"
+fi
+
+# 6b. #20714: a 9s recovery (two 3s failures + sleeps + 1s probe = 9s) passes and reports 9.0s.
+tc20714_pass=$(bash -c '
+	set -euo pipefail
+	source "$1"
+	CLOCK=100.0
+	HA_CRASH_MONO_NOW_CMD="printf \"%s\n\" \"\$CLOCK\""
+	PASS=0; FAIL=0; LAST_MSG=""
+	pass() { PASS=$((PASS+1)); LAST_MSG="PASS:$*"; }
+	fail() { FAIL=$((FAIL+1)); LAST_MSG="FAIL:$*"; }
+	CLUSTER_LAN_HOST=lan; IPERF_TARGET=10.0.0.1
+	TRIES=0
+	sleep() { CLOCK=$(awk -v c="$CLOCK" -v d="$1" "BEGIN{printf \"%.3f\", c+d}"); }
+	incus() {
+		TRIES=$((TRIES+1))
+		if (( TRIES <= 2 )); then
+			CLOCK=$(awk -v c="$CLOCK" "BEGIN{printf \"%.3f\", c+3.0}")
+			return 1
+		fi
+		CLOCK=$(awk -v c="$CLOCK" "BEGIN{printf \"%.3f\", c+1.0}")
+		return 0
+	}
+	rc=0; test_new_tcp "p1" 10 || rc=$?
+	printf "rc=%d pass=%d fail=%d msg=%s\n" "$rc" "$PASS" "$FAIL" "$LAST_MSG"
+' _ "$HC_FUNCS")
+if [[ "$tc20714_pass" == *"rc=0 pass=1 fail=0"* && "$tc20714_pass" == *"(9.0s)"* ]]; then
+	ok "#20714: 9.0s recovery passes and reports measured 9.0s, not attempt index 3"
+else
+	bad "#20714: expected 9.0s pass, got: $tc20714_pass"
+fi
+
+# 6c. #20843: wait_for_iperf_ready probes ONLY the selected IPERF_PORT (5211), not 5201.
+tc20843=$(bash -c '
+	set -euo pipefail
+	source "$1"
+	CLOCK=100.0
+	HA_CRASH_MONO_NOW_CMD="printf \"%s\n\" \"\$CLOCK\""
+	info() { :; }
+	CLUSTER_LAN_HOST=lan
+	sleep() { CLOCK=$(awk -v c="$CLOCK" -v d="$1" "BEGIN{printf \"%.3f\", c+d}"); }
+	# Case 1: 5201 ready, 5211 busy -> waiting on 5211 must fail when budget expires.
+	incus() {
+		local body="${6:-}"
+		if [[ "$body" == *"/5201"* ]]; then return 0; fi
+		CLOCK=$(awk -v c="$CLOCK" "BEGIN{printf \"%.3f\", c+2.0}")
+		return 1
+	}
+	rc1=0; wait_for_iperf_ready "P1->2" "10.0.0.1" "5211" 4 >/dev/null 2>&1 || rc1=$?
+	# Case 2: 5211 ready, 5201 busy -> waiting on 5211 must pass immediately.
+	CLOCK=100.0
+	incus() {
+		local body="${6:-}"
+		if [[ "$body" == *"/5211"* ]]; then return 0; fi
+		return 1
+	}
+	rc2=0; wait_for_iperf_ready "P1->2" "10.0.0.1" "5211" 4 >/dev/null 2>&1 || rc2=$?
+	printf "rc1=%d rc2=%d\n" "$rc1" "$rc2"
+' _ "$HC_FUNCS")
+if [[ "$tc20843" == "rc1=1 rc2=0" ]]; then
+	ok "#20843: wait_for_iperf_ready checks selected IPERF_PORT (5211), ignoring 5201"
+else
+	bad "#20843: wait_for_iperf_ready unexpected result: $tc20843"
+fi
+if grep -q 'waiting for iperf3 server at \${IPERF_TARGET}:5201' "$TARGET"; then
+	bad "#20843: test-ha-crash.sh still hardcodes port 5201 in phase transition wait"
+else
+	ok "#20843: test-ha-crash.sh has no hardcoded 5201 phase transition wait"
+fi
+
 # ── Summary ───────────────────────────────────────────────────────────
 echo
 echo "test-ha-crash-selftest: ${PASS} passed, ${FAIL} failed"
