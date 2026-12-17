@@ -140,9 +140,13 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String
             }
             "--packets" | "-packets" => {
                 let raw = it.next().ok_or("missing value for --packets")?;
-                opts.packets = raw
+                let parsed = raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --packets {raw:?}"))?;
+                if parsed == 0 {
+                    return Err("--packets must be > 0".to_string());
+                }
+                opts.packets = parsed;
             }
             "--warmup" | "-warmup" => {
                 let raw = it.next().ok_or("missing value for --warmup")?;
@@ -577,6 +581,9 @@ fn run_sweep_batch(opts: &Options, batch_size: usize) -> SweepResult {
 }
 
 fn run_cli(opts: &Options) -> Result<(), String> {
+    if opts.packets == 0 {
+        return Err("--packets must be > 0".to_string());
+    }
     let mut csv_writer = match &opts.csv_path {
         Some(path) => {
             let f = File::create(path).map_err(|e| format!("create {path}: {e}"))?;
@@ -733,5 +740,73 @@ mod tests {
                 assert_eq!(pkts, 1024, "stage={stage} batch_size={bs}");
             }
         }
+    }
+
+    #[test]
+    fn stageprofile_rejects_zero_packets_before_csv_and_allows_one_packet_20865() {
+        let dir = std::env::temp_dir().join(format!(
+            "xpf-stageprofile-20865-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zero_csv = dir.join("zero.csv");
+        let zero_csv_s = zero_csv.to_string_lossy().into_owned();
+
+        // 1. Parser rejects --packets 0 before CSV creation.
+        let err = parse_args([
+            "stageprofile".into(),
+            "--packets".into(),
+            "0".into(),
+            "--csv".into(),
+            zero_csv_s.clone(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("--packets"), "got: {err}");
+        assert!(!zero_csv.exists(), "CSV must not be created on --packets 0");
+
+        // Defensive direct run_cli check also refuses zero packets before creating CSV.
+        let direct_zero = Options {
+            config: "full".to_string(),
+            frames: vec![16],
+            pkt_size: 64,
+            packets: 0,
+            warmup: 0,
+            flows: 4,
+            filter_rules: 4,
+            csv_path: Some(zero_csv_s),
+        };
+        assert!(run_cli(&direct_zero).is_err());
+        assert!(!zero_csv.exists(), "run_cli must not create CSV on packets=0");
+
+        // 2. Zero warmup + 1-packet budget with larger batch size (64) succeeds
+        //    and emits all configured stage rows.
+        let one_csv = dir.join("one.csv");
+        let one_csv_s = one_csv.to_string_lossy().into_owned();
+        let opts = parse_args([
+            "stageprofile".into(),
+            "--config".into(),
+            "full".into(),
+            "--warmup".into(),
+            "0".into(),
+            "--packets".into(),
+            "1".into(),
+            "--frames".into(),
+            "64".into(),
+            "--flows".into(),
+            "4".into(),
+            "--csv".into(),
+            one_csv_s,
+        ])
+        .expect("1-packet zero-warmup budget must parse");
+        run_cli(&opts).expect("1-packet budget must succeed");
+        let csv = std::fs::read_to_string(&one_csv).unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1 + STAGE_COUNT,
+            "expected header + {STAGE_COUNT} stage rows, got:\n{csv}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

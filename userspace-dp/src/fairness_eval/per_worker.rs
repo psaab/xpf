@@ -16,6 +16,15 @@ pub(crate) const CSTRUCT_TIE_EPS: f64 = 1e-12;
 pub(crate) struct AggregateResult {
     pub(crate) distribution_a_i: Vec<u32>,
     pub(crate) iface_filter_active: bool,
+    /// True iff at least one in-window, source-matched worker row existed (#20617).
+    pub(crate) has_in_window_samples: bool,
+}
+
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct CosAggregateResult {
+    pub(crate) distribution_a_i: Vec<u32>,
+    /// True iff at least one in-window, queue-matched CoS row existed (#20617).
+    pub(crate) has_in_window_samples: bool,
 }
 
 /// Per-worker {a_i} aggregation over the steady-state window.
@@ -84,11 +93,13 @@ pub(crate) fn aggregate_per_worker(
             .or_insert(0) += row.count;
     }
 
+    let has_in_window_samples = !per_ts_worker.is_empty();
     let distribution_a_i = median_per_worker_zero_filled(&per_ts_worker, n_total_workers);
 
     Ok(AggregateResult {
         distribution_a_i,
         iface_filter_active,
+        has_in_window_samples,
     })
 }
 
@@ -101,7 +112,7 @@ pub(crate) fn aggregate_cos_per_worker(
     final_burst_secs: u64,
     iperf_epoch: u64,
     iperf_total_dur: u64,
-) -> Result<Vec<u32>, String> {
+) -> Result<CosAggregateResult, String> {
     let (ss_start_ts, ss_end_ts) = steady_window_bounds(
         cos_flows.iter().map(|r| r.timestamp),
         warmup_secs,
@@ -130,7 +141,11 @@ pub(crate) fn aggregate_cos_per_worker(
             .or_insert(0) += row.count;
     }
 
-    Ok(median_per_worker_zero_filled(&per_ts_worker, n_total_workers))
+    let has_in_window_samples = !per_ts_worker.is_empty();
+    Ok(CosAggregateResult {
+        distribution_a_i: median_per_worker_zero_filled(&per_ts_worker, n_total_workers),
+        has_in_window_samples,
+    })
 }
 
 /// Per-worker median of the summed active-flow count, zero-filling

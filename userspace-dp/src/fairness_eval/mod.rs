@@ -56,6 +56,7 @@ pub(crate) fn run_evaluation(args: &Args, inputs: Inputs) -> Result<Report, Stri
     )?;
     let binding_distribution_a_i = agg.distribution_a_i;
     let mut iface_filter_active = agg.iface_filter_active;
+    let mut has_worker_samples = agg.has_in_window_samples;
     let mut distribution_a_i = binding_distribution_a_i.clone();
     let mut cstruct_source = "binding";
     let mut selected_cos_ifindex = None;
@@ -68,7 +69,7 @@ pub(crate) fn run_evaluation(args: &Args, inputs: Inputs) -> Result<Report, Stri
         let cos_queue_id = args
             .cos_queue_id
             .ok_or_else(|| "--cos-flows requires --cos-queue-id".to_string())?;
-        distribution_a_i = aggregate_cos_per_worker(
+        let cos_agg = aggregate_cos_per_worker(
             cos_flows,
             cos_ifindex,
             cos_queue_id,
@@ -78,6 +79,8 @@ pub(crate) fn run_evaluation(args: &Args, inputs: Inputs) -> Result<Report, Stri
             iperf_epoch,
             iperf_total_dur,
         )?;
+        distribution_a_i = cos_agg.distribution_a_i;
+        has_worker_samples = cos_agg.has_in_window_samples;
         iface_filter_active = true;
         cstruct_source = "cos_queue";
         selected_cos_ifindex = Some(cos_ifindex);
@@ -86,15 +89,27 @@ pub(crate) fn run_evaluation(args: &Args, inputs: Inputs) -> Result<Report, Stri
 
     let rss_expectation = parse_rss_expectation(&args.rss_expectation)?;
 
-    let aggregate_mbps = if window.aggregate_buckets_bps.is_empty() {
+    // #20624: duration-weight aggregate throughput across clipped steady-state
+    // interval durations so mixed sampling intervals produce the exact same
+    // aggregate rate as an equivalent 1-second trace (consistent with the
+    // duration-weighted per-flow means in windowing.rs).
+    let total_dur_secs: f64 = window
+        .aggregate_bucket_durations_secs
+        .iter()
+        .copied()
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .sum();
+    let aggregate_mbps = if total_dur_secs <= 0.0 {
         0.0
     } else {
-        let total_bps: u128 = window
+        let weighted_bits: f64 = window
             .aggregate_buckets_bps
             .iter()
-            .map(|&b| b as u128)
+            .zip(window.aggregate_bucket_durations_secs.iter())
+            .filter(|(_, d)| d.is_finite() && **d > 0.0)
+            .map(|(&b, &d)| (b as f64) * d)
             .sum();
-        (total_bps as f64 / window.aggregate_buckets_bps.len() as f64) / 1_000_000.0
+        (weighted_bits / total_dur_secs) / 1_000_000.0
     };
     let iperf_retransmits = inputs
         .iperf
@@ -159,10 +174,12 @@ pub(crate) fn run_evaluation(args: &Args, inputs: Inputs) -> Result<Report, Stri
     let decision = evaluate(VerdictInput {
         observed_cov,
         aggregate_buckets_bps: &window.aggregate_buckets_bps,
+        aggregate_bucket_durations_secs: &window.aggregate_bucket_durations_secs,
         shaper_rate_bps: args.shaper_rate_bps,
         distribution_a_i: &distribution_a_i,
         binding_distribution_a_i: &binding_distribution_a_i,
         cstruct_source,
+        has_worker_samples,
         starved,
         n_iperf_streams,
         n_total_workers,

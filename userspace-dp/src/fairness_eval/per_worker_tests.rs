@@ -165,7 +165,8 @@ fn aggregate_cos_per_worker_filters_ifindex_and_queue() {
         rows.push(cos_row(ts, 81, 4, 1, 99));
     }
     let r = aggregate_cos_per_worker(&rows, 80, 4, 3, 0, 0, 0, 0).unwrap();
-    assert_eq!(r, vec![3, 5, 0]);
+    assert!(r.has_in_window_samples);
+    assert_eq!(r.distribution_a_i, vec![3, 5, 0]);
 }
 
 #[test]
@@ -185,11 +186,12 @@ fn aggregate_cos_per_worker_zero_fills_dead_worker_across_window() {
         }
     }
     let r = aggregate_cos_per_worker(&rows, 80, 4, 6, 0, 0, 0, 0).unwrap();
+    assert!(r.has_in_window_samples);
     assert_eq!(
-        r[0], 0,
+        r.distribution_a_i[0], 0,
         "dead worker must be seen as inactive (median 0), not its stale live value"
     );
-    assert_eq!(&r[1..], &[2, 2, 2, 2, 2]);
+    assert_eq!(&r.distribution_a_i[1..], &[2, 2, 2, 2, 2]);
 }
 
 #[test]

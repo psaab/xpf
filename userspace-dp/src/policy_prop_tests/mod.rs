@@ -66,19 +66,60 @@ fn assert_seed_rows_are_fresh(rows: &[GeneratedRow]) {
     }
 }
 
+/// #20927: parse an opt-in generated-policy case budget strictly.
+/// - Defaults to `32` ONLY when both `XPF_EMIT_POLICY_CASES` and
+///   `PROPTEST_CASES` are absent.
+/// - When `XPF_EMIT_POLICY_CASES` is present, parses it as a required positive
+///   decimal integer (never silently falling back to `PROPTEST_CASES` or 32).
+/// - When only `PROPTEST_CASES` is present, parses it as a required positive
+///   decimal integer.
+fn parse_emit_policy_cases(explicit: Option<&str>, fallback: Option<&str>) -> Result<u32, String> {
+    let (var_name, raw) = match (explicit, fallback) {
+        (Some(v), _) => ("XPF_EMIT_POLICY_CASES", v),
+        (None, Some(v)) => ("PROPTEST_CASES", v),
+        (None, None) => return Ok(32),
+    };
+    let parsed = raw.parse::<u32>().map_err(|_| {
+        format!("{var_name} must be a positive decimal integer (got {raw:?})")
+    })?;
+    if parsed == 0 {
+        return Err(format!(
+            "{var_name} must be a positive decimal integer (got {raw:?})"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn emit_policy_corpus_to_dir(
+    path: &std::path::Path,
+    explicit_cases: Option<&str>,
+    fallback_cases: Option<&str>,
+) -> Result<u32, String> {
+    // Validate BEFORE writing any seed or generated files so a malformed or
+    // zero budget can never partially rewrite an evidence directory (#20927).
+    let cases = parse_emit_policy_cases(explicit_cases, fallback_cases)?;
+    emit_seed_rows(path);
+    emit_generated_rows(path, cases);
+    eprintln!(
+        "policy_prop_tests: emitted {cases} generated rows (+ 51 seed rows) into {}",
+        path.display()
+    );
+    Ok(cases)
+}
+
 #[test]
 fn policy_generated_seed_rows_are_fresh_and_emittable_10587() {
     let rows = oracle::seed_rows();
     assert_seed_rows_are_fresh(&rows);
     if let Ok(dir) = std::env::var("XPF_EMIT_POLICY_ROWS") {
-        let path = std::path::Path::new(&dir);
-        emit_seed_rows(path);
-        let cases = std::env::var("XPF_EMIT_POLICY_CASES")
-            .or_else(|_| std::env::var("PROPTEST_CASES"))
-            .ok()
-            .and_then(|raw| raw.parse().ok())
-            .unwrap_or(32);
-        emit_generated_rows(path, cases.max(1));
+        let explicit = std::env::var("XPF_EMIT_POLICY_CASES").ok();
+        let fallback = std::env::var("PROPTEST_CASES").ok();
+        emit_policy_corpus_to_dir(
+            std::path::Path::new(&dir),
+            explicit.as_deref(),
+            fallback.as_deref(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
     }
     if let Ok(dir) = std::env::var("XPF_RESTAMP_POLICY_ROWS") {
         restamp_rows(std::path::Path::new(&dir));
@@ -294,4 +335,68 @@ fn p10_content_reject_refusal_10587() {
         error.to_string().contains("unrepresentable address"),
         "address refusal lost its error kind: {error}"
     );
+}
+
+#[test]
+fn emit_policy_cases_rejects_malformed_or_zero_before_writing_20927() {
+    // 1. Default only when both variables are absent.
+    assert_eq!(parse_emit_policy_cases(None, None).unwrap(), 32);
+    // 2. Valid explicit and valid fallback values.
+    assert_eq!(parse_emit_policy_cases(Some("256"), Some("64")).unwrap(), 256);
+    assert_eq!(parse_emit_policy_cases(None, Some("128")).unwrap(), 128);
+    // 3. Malformed explicit value MUST fail naming XPF_EMIT_POLICY_CASES even
+    //    when PROPTEST_CASES holds a valid integer.
+    for bad in ["1_000", "64 ", " 64", "abc", "", "0"] {
+        let err = parse_emit_policy_cases(Some(bad), Some("128")).unwrap_err();
+        assert!(
+            err.contains("XPF_EMIT_POLICY_CASES"),
+            "malformed explicit {bad:?} must name XPF_EMIT_POLICY_CASES, got: {err}"
+        );
+    }
+    // 4. Malformed/zero fallback when explicit is absent names PROPTEST_CASES.
+    for bad in ["0", "1_000", "32 "] {
+        let err = parse_emit_policy_cases(None, Some(bad)).unwrap_err();
+        assert!(
+            err.contains("PROPTEST_CASES"),
+            "malformed fallback {bad:?} must name PROPTEST_CASES, got: {err}"
+        );
+    }
+
+    // 5. Evidence directory must NOT be created/rewritten on malformed input.
+    let dir = std::env::temp_dir().join(format!(
+        "xpf-policy-emit-20927-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = emit_policy_corpus_to_dir(&dir, Some("1_000"), Some("64")).unwrap_err();
+    assert!(err.contains("XPF_EMIT_POLICY_CASES"), "got: {err}");
+    assert!(
+        !dir.exists(),
+        "malformed case count must fail before creating or modifying evidence directory"
+    );
+
+    // 6. Valid 256-case run writes exactly 256 generated rows + 51 seed rows.
+    let emitted = emit_policy_corpus_to_dir(&dir, Some("256"), None).unwrap();
+    assert_eq!(emitted, 256);
+    let gen_rows_count = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name();
+            let s = n.to_string_lossy();
+            s.starts_with("generated-") && s.ends_with(".json")
+        })
+        .count();
+    let total_json = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+        .count();
+    assert_eq!(gen_rows_count, 256, "expected exactly 256 generated rows");
+    assert_eq!(
+        total_json,
+        256 + 51,
+        "expected 256 generated rows plus 51 independent seed rows"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

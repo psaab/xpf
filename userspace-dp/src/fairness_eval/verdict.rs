@@ -1,4 +1,6 @@
-use crate::fairness::{compute_cstruct, is_saturated};
+use crate::fairness::{
+    compute_cstruct, is_saturated, is_saturated_weighted, saturated_time_fraction,
+};
 
 use super::per_worker::{
     CSTRUCT_TIE_EPS, direction_multiplier, guard_sum_tolerances, max_worker_flow_share,
@@ -29,10 +31,16 @@ pub(crate) const GUARD_ABSOLUTE: u32 = 2;
 pub(crate) struct VerdictInput<'a> {
     pub(crate) observed_cov: f64,
     pub(crate) aggregate_buckets_bps: &'a [u64],
+    /// Optional 1:1 clipped interval durations in seconds for duration-weighted
+    /// saturation (#20624). When empty, falls back to unit-weight buckets.
+    pub(crate) aggregate_bucket_durations_secs: &'a [f64],
     pub(crate) shaper_rate_bps: u64,
     pub(crate) distribution_a_i: &'a [u32],
     pub(crate) binding_distribution_a_i: &'a [u32],
     pub(crate) cstruct_source: &'static str,
+    /// True iff the selected worker source (`binding` or `cos_queue`) had at
+    /// least one in-window matched observation (#20617).
+    pub(crate) has_worker_samples: bool,
     pub(crate) starved: u32,
     pub(crate) n_iperf_streams: u32,
     pub(crate) n_total_workers: u32,
@@ -104,7 +112,7 @@ pub(crate) fn evaluate(input: VerdictInput<'_>) -> VerdictDecision {
     } else {
         under_tolerance
     };
-    let a_i_sum_check_ok = a_i_abs_delta <= tolerance;
+    let a_i_sum_check_ok = input.has_worker_samples && a_i_abs_delta <= tolerance;
 
     // Candidate stream-consistent normalization (#19557, superseding #4274's
     // largest-bucket-only trim): when sum(a_i) != expected_sum within the
@@ -179,12 +187,31 @@ pub(crate) fn evaluate(input: VerdictInput<'_>) -> VerdictDecision {
     } else {
         0
     };
-    // `saturated` stays a report-only descriptive LABEL (is_saturated
-    // over the observed aggregate). It does NOT drive Gate 3 — enforcing
-    // the aggregate gate off this same label is vacuous (V-3).
-    let saturated = is_saturated(input.aggregate_buckets_bps, structural_cap_bps);
-    let saturated_bucket_fraction =
-        if structural_cap_bps > 0 && !input.aggregate_buckets_bps.is_empty() {
+    // `saturated` stays a report-only descriptive LABEL (duration-weighted
+    // when interval durations are supplied, #20624). It does NOT drive Gate 3 —
+    // enforcing the aggregate gate off this same label is vacuous (V-3).
+    let use_weighted =
+        input.aggregate_bucket_durations_secs.len() == input.aggregate_buckets_bps.len()
+            && !input.aggregate_bucket_durations_secs.is_empty();
+    let saturated = if use_weighted {
+        is_saturated_weighted(
+            input.aggregate_buckets_bps,
+            input.aggregate_bucket_durations_secs,
+            structural_cap_bps,
+        )
+    } else {
+        is_saturated(input.aggregate_buckets_bps, structural_cap_bps)
+    };
+    let saturated_bucket_fraction = if structural_cap_bps > 0
+        && !input.aggregate_buckets_bps.is_empty()
+    {
+        if use_weighted {
+            saturated_time_fraction(
+                input.aggregate_buckets_bps,
+                input.aggregate_bucket_durations_secs,
+                structural_cap_bps,
+            )
+        } else {
             let threshold = (structural_cap_bps as f64 * 0.95) as u64;
             let above = input
                 .aggregate_buckets_bps
@@ -192,9 +219,10 @@ pub(crate) fn evaluate(input: VerdictInput<'_>) -> VerdictDecision {
                 .filter(|&&b| b >= threshold)
                 .count();
             above as f64 / input.aggregate_buckets_bps.len() as f64
-        } else {
-            0.0
-        };
+        }
+    } else {
+        0.0
+    };
 
     let mut failure_reasons: Vec<String> = Vec::new();
     if input.starved > 0 {
@@ -238,7 +266,14 @@ pub(crate) fn evaluate(input: VerdictInput<'_>) -> VerdictDecision {
         }
         failure_reasons.push(reason);
     }
-    if !a_i_sum_check_ok {
+    if !input.has_worker_samples {
+        failure_reasons.push(format!(
+            "Harness guard: zero in-window worker samples for selected source={} \
+             (expected={expected_sum}, non-starved={n_non_starved} × dir_mult={dir_mult}); \
+             refusing to pass without worker observations",
+            input.cstruct_source
+        ));
+    } else if !a_i_sum_check_ok {
         let direction = if a_i_delta > 0 { "above" } else { "below" };
         failure_reasons.push(format!(
             "Harness guard: sum(a_i)={a_i_sum} vs expected={expected_sum} \
@@ -329,10 +364,12 @@ mod tests {
         VerdictInput {
             observed_cov,
             aggregate_buckets_bps: &[],
+            aggregate_bucket_durations_secs: &[],
             shaper_rate_bps: 0,
             distribution_a_i,
             binding_distribution_a_i: distribution_a_i,
             cstruct_source: "binding",
+            has_worker_samples: true,
             starved: 0,
             n_iperf_streams,
             n_total_workers,

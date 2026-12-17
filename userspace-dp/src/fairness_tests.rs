@@ -176,3 +176,27 @@ fn saturated_zero_cap() {
 fn saturated_empty() {
     assert!(!is_saturated(&[], 1_000));
 }
+
+#[test]
+fn saturated_weighted_matches_time_fraction_under_unequal_durations_20624() {
+    // 80s saturated split across 8x10s buckets + 20s unsaturated split across
+    // 20x1s buckets => 80% of elapsed time is saturated (PASS), whereas an
+    // unweighted bucket count sees only 8/28 = 28.6%.
+    let mut bps = vec![1_000u64; 8];
+    let mut dur = vec![10.0f64; 8];
+    bps.extend(vec![400u64; 20]);
+    dur.extend(vec![1.0f64; 20]);
+    let frac = saturated_time_fraction(&bps, &dur, 1_000);
+    assert!((frac - 0.80).abs() < 1e-12, "got {frac}");
+    assert!(is_saturated_weighted(&bps, &dur, 1_000));
+
+    // Conversely, 20s saturated across 20x1s buckets + 80s unsaturated across
+    // 8x10s buckets => 20% of elapsed time is saturated (FAIL).
+    let mut bps_fail = vec![1_000u64; 20];
+    let mut dur_fail = vec![1.0f64; 20];
+    bps_fail.extend(vec![400u64; 8]);
+    dur_fail.extend(vec![10.0f64; 8]);
+    let frac_fail = saturated_time_fraction(&bps_fail, &dur_fail, 1_000);
+    assert!((frac_fail - 0.20).abs() < 1e-12, "got {frac_fail}");
+    assert!(!is_saturated_weighted(&bps_fail, &dur_fail, 1_000));
+}

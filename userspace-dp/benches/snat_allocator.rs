@@ -371,6 +371,7 @@ impl ProposedAllocator {
 trait Alloc: Send + Sync {
     fn allocate(&self, flow: FlowKey) -> Option<Translated>;
     fn release(&self, flow: FlowKey);
+    fn occupied_by_addr(&self) -> Vec<usize>;
 }
 impl Alloc for CurrentAllocator {
     fn allocate(&self, f: FlowKey) -> Option<Translated> {
@@ -378,6 +379,16 @@ impl Alloc for CurrentAllocator {
     }
     fn release(&self, f: FlowKey) {
         CurrentAllocator::release(self, f)
+    }
+    fn occupied_by_addr(&self) -> Vec<usize> {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counts = vec![0usize; self.num_addrs];
+        for &addr in live.addr_index_by_translated.values() {
+            if addr < counts.len() {
+                counts[addr] += 1;
+            }
+        }
+        counts
     }
 }
 impl Alloc for ProposedAllocator {
@@ -387,6 +398,33 @@ impl Alloc for ProposedAllocator {
     fn release(&self, f: FlowKey) {
         ProposedAllocator::release(self, f)
     }
+    fn occupied_by_addr(&self) -> Vec<usize> {
+        self.bitmaps
+            .iter()
+            .map(|bm| {
+                bm.words
+                    .iter()
+                    .map(|w| w.load(Ordering::Relaxed).count_ones() as usize)
+                    .sum()
+            })
+            .collect()
+    }
+}
+
+/// #20758: distinguish source-ID skew (dispersed across all address bitmaps by
+/// `mix32`) from true mixer-stratified address-bin skew (concentrating ~80% of
+/// requests onto `hot_addrs` chosen address bitmaps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkewMode {
+    Uniform,
+    /// 80% of traffic from the lowest 10% of source IDs; because `mix32`
+    /// scatters sequential IPs uniformly, this stresses source-ID skew across
+    /// all `num_addrs` bitmaps.
+    SourceSkew80_20,
+    /// 80% of traffic from source IDs whose `addr_for(0x0a00_0000 + id, num_addrs)`
+    /// hashes into the first `hot_addrs` address bins (e.g. 2 of 16 = 12.5%),
+    /// concentrating per-address bitmap/CAS contention onto those bins.
+    AddressSkew80_20 { hot_addrs: usize },
 }
 
 // ── workload profiles (AGY-5) ──────────────────────────────────────
@@ -399,7 +437,7 @@ struct Profile {
     occupancy_num: u64, // occupancy = occupancy_num / occupancy_den
     occupancy_den: u64,
     num_sources: u32, // source-IP space size
-    skew: bool,       // 80% of traffic from 10% of sources
+    skew: SkewMode,
     ops_per_thread: usize,
 }
 
@@ -428,7 +466,7 @@ fn profiles() -> Vec<Profile> {
             occupancy_num: 10,
             occupancy_den: 100,
             num_sources: 8192,
-            skew: false,
+            skew: SkewMode::Uniform,
             ops_per_thread: 300_000,
         },
         // (b) 85-98% occupancy — same wide pool, 92% full, uniform sources.
@@ -440,12 +478,12 @@ fn profiles() -> Vec<Profile> {
             occupancy_num: 92,
             occupancy_den: 100,
             num_sources: 8192,
-            skew: false,
+            skew: SkewMode::Uniform,
             ops_per_thread: 300_000,
         },
-        // (c) 80/20 source skew — 80% of flows from 10% of sources; with
-        // sticky addressing that concentrates load onto ~10% of the
-        // bitmaps (per-address CAS contention stress). Mid occupancy.
+        // (c) 80/20 source-ID skew control — 80% of flows from 10% of source
+        // IDs; `mix32` disperses those hot source IDs across all 16 address
+        // bitmaps (source-skew control, not address-bitmap concentration).
         Profile {
             name: "skew-80-20",
             num_addrs: 16,
@@ -454,7 +492,21 @@ fn profiles() -> Vec<Profile> {
             occupancy_num: 50,
             occupancy_den: 100,
             num_sources: 8192,
-            skew: true,
+            skew: SkewMode::SourceSkew80_20,
+            ops_per_thread: 300_000,
+        },
+        // (c2) #20758 80/20 address-bitmap skew — hot source IDs stratified
+        // using the actual `addr_for` mixer so ~80% of allocation attempts
+        // concentrate onto 2 of 16 address bitmaps (per-address CAS stress).
+        Profile {
+            name: "address-skew-80-20",
+            num_addrs: 16,
+            port_low: 1024,
+            port_high: 5119,
+            occupancy_num: 50,
+            occupancy_den: 100,
+            num_sources: 8192,
+            skew: SkewMode::AddressSkew80_20 { hot_addrs: 2 },
             ops_per_thread: 300_000,
         },
         // (d) narrow 64-port range — single address, one AtomicU64 word.
@@ -473,7 +525,7 @@ fn profiles() -> Vec<Profile> {
             occupancy_num: 75,
             occupancy_den: 100,
             num_sources: 4096,
-            skew: true,
+            skew: SkewMode::SourceSkew80_20,
             ops_per_thread: 150_000,
         },
     ]
@@ -493,18 +545,65 @@ impl XorShift {
     }
 }
 
-// Pick a source id following the profile distribution.
-#[inline]
-fn pick_source(rng: &mut XorShift, p: &Profile) -> u32 {
-    if p.skew {
-        let hot = (p.num_sources / 10).max(1);
-        if rng.next() % 100 < 80 {
-            (rng.next() as u32) % hot // 80% from the hot 10%
-        } else {
-            hot + (rng.next() as u32) % (p.num_sources - hot)
+/// Pre-stratified source-ID picker so hot-address selection uses the actual
+/// `addr_for` mixer with O(1) per-op sampling (#20758).
+struct SourcePicker {
+    num_sources: u32,
+    skew: SkewMode,
+    hot_ids: Vec<u32>,
+    cold_ids: Vec<u32>,
+}
+
+impl SourcePicker {
+    fn new(p: &Profile) -> Self {
+        match p.skew {
+            SkewMode::AddressSkew80_20 { hot_addrs } => {
+                let target_bins = hot_addrs.clamp(1, p.num_addrs);
+                let mut hot_ids = Vec::new();
+                let mut cold_ids = Vec::new();
+                for id in 0..p.num_sources {
+                    if addr_for(0x0a00_0000 + id, p.num_addrs) < target_bins {
+                        hot_ids.push(id);
+                    } else {
+                        cold_ids.push(id);
+                    }
+                }
+                Self {
+                    num_sources: p.num_sources,
+                    skew: p.skew,
+                    hot_ids,
+                    cold_ids,
+                }
+            }
+            SkewMode::Uniform | SkewMode::SourceSkew80_20 => Self {
+                num_sources: p.num_sources,
+                skew: p.skew,
+                hot_ids: Vec::new(),
+                cold_ids: Vec::new(),
+            },
         }
-    } else {
-        (rng.next() as u32) % p.num_sources
+    }
+
+    #[inline]
+    fn pick(&self, rng: &mut XorShift) -> u32 {
+        match self.skew {
+            SkewMode::Uniform => (rng.next() as u32) % self.num_sources,
+            SkewMode::SourceSkew80_20 => {
+                let hot = (self.num_sources / 10).max(1);
+                if rng.next() % 100 < 80 {
+                    (rng.next() as u32) % hot
+                } else {
+                    hot + (rng.next() as u32) % (self.num_sources - hot)
+                }
+            }
+            SkewMode::AddressSkew80_20 { .. } => {
+                if !self.hot_ids.is_empty() && (self.cold_ids.is_empty() || rng.next() % 100 < 80) {
+                    self.hot_ids[(rng.next() as usize) % self.hot_ids.len()]
+                } else {
+                    self.cold_ids[(rng.next() as usize) % self.cold_ids.len()]
+                }
+            }
+        }
     }
 }
 
@@ -587,10 +686,13 @@ struct RunResult {
     p99: u32,
     p999: u32,
     fail_frac: f64,
+    attempts_by_addr: Vec<u64>,
+    occupied_by_addr: Vec<usize>,
 }
 
 fn run_config(build: &dyn Fn() -> Arc<dyn Alloc>, p: &Profile, m: usize) -> RunResult {
     let alloc = build();
+    let picker = Arc::new(SourcePicker::new(p));
 
     // Pre-populate to target occupancy, single-threaded, and hand each
     // worker its own outstanding-flow FIFO so churn keeps occupancy
@@ -608,7 +710,7 @@ fn run_config(build: &dyn Fn() -> Arc<dyn Alloc>, p: &Profile, m: usize) -> RunR
     let mut attempts = 0usize;
     while installed < target && attempts < target * 4 {
         attempts += 1;
-        let src = pick_source(&mut prepop_rng, p);
+        let src = picker.pick(&mut prepop_rng);
         let flow = make_flow(src, PREPOP_TAG, prepop_n);
         prepop_n += 1;
         if alloc.allocate(flow).is_some() {
@@ -623,6 +725,7 @@ fn run_config(build: &dyn Fn() -> Arc<dyn Alloc>, p: &Profile, m: usize) -> RunR
     for tid in 0..m {
         let alloc = alloc.clone();
         let barrier = barrier.clone();
+        let picker = picker.clone();
         let profile = *p;
         let mut queue = std::mem::take(&mut outstanding[tid]);
         let ops = profile.ops_per_thread;
@@ -630,14 +733,16 @@ fn run_config(build: &dyn Fn() -> Arc<dyn Alloc>, p: &Profile, m: usize) -> RunR
             let mut rng = XorShift(0xdead_beef_0000_0001u64.wrapping_add((tid as u64) << 32));
             let mut lat: Vec<u32> = Vec::with_capacity(ops);
             let mut fails: u64 = 0;
+            let mut addr_attempts = vec![0u64; profile.num_addrs];
             // Per-thread churn key space: owner byte = tid, n = op index,
             // so the 5-tuple is globally unique (see make_flow).
             let tag = WORKER_TAG_BASE + tid as u8;
             barrier.wait();
             let start = Instant::now();
             for n in 0..ops {
-                let src = pick_source(&mut rng, &profile);
+                let src = picker.pick(&mut rng);
                 let flow = make_flow(src, tag, n as u32);
+                addr_attempts[addr_for(flow.src_ip, profile.num_addrs)] += 1;
                 let t0 = Instant::now();
                 let got = alloc.allocate(flow);
                 // #6610: clamp rather than truncate. `as u32` on a u128
@@ -660,7 +765,7 @@ fn run_config(build: &dyn Fn() -> Arc<dyn Alloc>, p: &Profile, m: usize) -> RunR
                 }
             }
             let elapsed = start.elapsed();
-            (elapsed.as_secs_f64(), lat, ops as u64, fails)
+            (elapsed.as_secs_f64(), lat, ops as u64, fails, addr_attempts)
         }));
     }
 
@@ -668,11 +773,15 @@ fn run_config(build: &dyn Fn() -> Arc<dyn Alloc>, p: &Profile, m: usize) -> RunR
     let mut max_elapsed = 0f64;
     let mut total_ops = 0u64;
     let mut total_fail = 0u64;
+    let mut attempts_by_addr = vec![0u64; p.num_addrs];
     for h in handles {
-        let (elapsed, lat, ops, fails) = h.join().unwrap();
+        let (elapsed, lat, ops, fails, addr_attempts) = h.join().unwrap();
         max_elapsed = max_elapsed.max(elapsed);
         total_ops += ops;
         total_fail += fails;
+        for (dst, src) in attempts_by_addr.iter_mut().zip(addr_attempts.iter()) {
+            *dst += *src;
+        }
         all_lat.extend_from_slice(&lat);
     }
     all_lat.sort_unstable();
@@ -687,10 +796,117 @@ fn run_config(build: &dyn Fn() -> Arc<dyn Alloc>, p: &Profile, m: usize) -> RunR
         p99: pct(&all_lat, 0.99),
         p999: pct(&all_lat, 0.999),
         fail_frac: total_fail as f64 / total_ops as f64,
+        attempts_by_addr,
+        occupied_by_addr: alloc.occupied_by_addr(),
     }
 }
 
+/// #20758 self-test verifying that `address-skew-80-20` concentrates ~80% of
+/// attempted allocations onto the two selected address bins while the
+/// `skew-80-20` source-skew control continues to spread its hot source IDs
+/// across all 16 address bins.
+fn run_self_test() {
+    let all = profiles();
+    let src_skew = all
+        .iter()
+        .find(|p| p.name == "skew-80-20")
+        .expect("skew-80-20 profile");
+    let addr_skew = all
+        .iter()
+        .find(|p| p.name == "address-skew-80-20")
+        .expect("address-skew-80-20 profile");
+
+    // 1. Source-skew control: all 16 address bins receive hot IDs (0..819).
+    let hot_n = (src_skew.num_sources / 10).max(1);
+    let mut src_hot_bins = vec![0usize; src_skew.num_addrs];
+    for id in 0..hot_n {
+        src_hot_bins[addr_for(0x0a00_0000 + id, src_skew.num_addrs)] += 1;
+    }
+    assert!(
+        src_hot_bins.iter().all(|&c| c > 0),
+        "source-skew control must reach all 16 address bins, got {src_hot_bins:?}"
+    );
+
+    // 2. Address-skew profile: ~80% of attempts land in bins 0..2 for both
+    //    CurrentAllocator and ProposedAllocator, with per-address occupancy
+    //    reported accurately.
+    let mut small_addr = *addr_skew;
+    small_addr.ops_per_thread = 20_000;
+    small_addr.occupancy_num = 10;
+    let cur = run_config(
+        &move || -> Arc<dyn Alloc> {
+            Arc::new(CurrentAllocator::new(
+                small_addr.num_addrs,
+                small_addr.port_low,
+                small_addr.port_high,
+                small_addr.max_tracked(),
+            ))
+        },
+        &small_addr,
+        2,
+    );
+    let prop = run_config(
+        &move || -> Arc<dyn Alloc> {
+            Arc::new(ProposedAllocator::new(
+                small_addr.num_addrs,
+                small_addr.port_low,
+                small_addr.port_high,
+                small_addr.max_tracked(),
+            ))
+        },
+        &small_addr,
+        2,
+    );
+    for (label, res) in [("CUR", &cur), ("NEW", &prop)] {
+        let total: u64 = res.attempts_by_addr.iter().sum();
+        let top2: u64 = res.attempts_by_addr[0] + res.attempts_by_addr[1];
+        let share = top2 as f64 / total as f64;
+        assert!(
+            (0.77..=0.83).contains(&share),
+            "{label} address-skew-80-20 top-2 share must be ~80%, got {:.4} (bins={:?})",
+            share,
+            res.attempts_by_addr
+        );
+        let occ_total: usize = res.occupied_by_addr.iter().sum();
+        assert!(
+            occ_total > 0 && res.occupied_by_addr[0] + res.occupied_by_addr[1] > occ_total / 2,
+            "{label} realized occupancy must concentrate on the hot bins: {:?}",
+            res.occupied_by_addr
+        );
+    }
+
+    // 3. Source-skew control runtime check: attempts spread across all 16 bins.
+    let mut small_src = *src_skew;
+    small_src.ops_per_thread = 10_000;
+    small_src.occupancy_num = 10;
+    let src_res = run_config(
+        &move || -> Arc<dyn Alloc> {
+            Arc::new(ProposedAllocator::new(
+                small_src.num_addrs,
+                small_src.port_low,
+                small_src.port_high,
+                small_src.max_tracked(),
+            ))
+        },
+        &small_src,
+        2,
+    );
+    let src_total: u64 = src_res.attempts_by_addr.iter().sum();
+    let src_top2 = (src_res.attempts_by_addr[0] + src_res.attempts_by_addr[1]) as f64
+        / src_total as f64;
+    assert!(
+        src_res.attempts_by_addr.iter().all(|&c| c > 0) && src_top2 < 0.25,
+        "skew-80-20 source-skew control must remain dispersed across all 16 bins (top2={src_top2:.4}, bins={:?})",
+        src_res.attempts_by_addr
+    );
+    println!("snat_allocator --self-test (#20758): PASS");
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "--self-test") {
+        run_self_test();
+        return;
+    }
     let threads = [1usize, 2, 4, 6, 8];
     let profiles = profiles();
 
@@ -703,7 +919,7 @@ fn main() {
 
     for p in &profiles {
         println!(
-            "## profile: {}  (addrs={}, ports={}..={} => {} range, cap={}, target_occ={:.0}%, sources={}, skew={}, ops/thread={})",
+            "## profile: {}  (addrs={}, ports={}..={} => {} range, cap={}, target_occ={:.0}%, sources={}, skew={:?}, ops/thread={})",
             p.name,
             p.num_addrs,
             p.port_low,
@@ -766,6 +982,16 @@ fn main() {
                 cur.fail_frac * 100.0,
                 new.fail_frac * 100.0,
             );
+            if m == *threads.last().unwrap() {
+                println!(
+                    "  per-addr attempts CUR={:?} NEW={:?}",
+                    cur.attempts_by_addr, new.attempts_by_addr
+                );
+                println!(
+                    "  per-addr occupied CUR={:?} NEW={:?}",
+                    cur.occupied_by_addr, new.occupied_by_addr
+                );
+            }
         }
         println!();
     }

@@ -2214,3 +2214,250 @@ fn make_cos_distribution_tsv(
     }
     synth_cos_tsv_5col(&rows)
 }
+
+#[test]
+fn guard_single_stream_empty_binding_and_cos_tsvs_fail_20617() {
+    // 1. One healthy stream with header-only binding TSV must NOT pass via the
+    //    GUARD_ABSOLUTE=2 tolerance floor (#20617).
+    let tmp = TempGuard::new("guard_single_empty_20617");
+    let (_sockets, json_str) = make_balanced_pass_inputs(1, 60);
+    let empty_binding = "# timestamp\tbinding_slot\tqueue_id\tworker_id\tiface\tcount\n";
+    let (output, verdict) = run_with_inputs(
+        &tmp,
+        &json_str,
+        empty_binding,
+        &[
+            "--n-workers",
+            "6",
+            "--warmup-secs",
+            "0",
+            "--final-burst-secs",
+            "0",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "single-stream header-only binding TSV must fail (#20617); stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let v = verdict.expect("verdict JSON on single-stream empty binding TSV");
+    assert_eq!(v["verdict"], "FAIL");
+    assert_eq!(v["a_i_sum_check_ok"], false);
+    let reasons = v["failure_reasons"].as_array().expect("failure_reasons");
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("zero in-window worker samples")),
+        "expected empty-source guard failure reason, got: {reasons:?}"
+    );
+
+    // 2. Single healthy stream with populated binding TSV but header-only selected
+    //    CoS TSV must ALSO fail (never pass with zero selected CoS observations).
+    let tmp_cos = TempGuard::new("guard_single_empty_cos_20617");
+    let binding_rows = make_distribution_tsv(&[1, 0, 0, 0, 0, 0], &timestamps_for(60), "ge-0-0-2");
+    let empty_cos = "# timestamp\tifindex\tqueue_id\tworker_id\tcount\n";
+    let cos_path = tmp_cos.path().join("cos.tsv");
+    fs::write(&cos_path, empty_cos).expect("write cos.tsv");
+    let (output_cos, verdict_cos) = run_with_inputs(
+        &tmp_cos,
+        &json_str,
+        &binding_rows,
+        &[
+            "--iface",
+            "ge-0-0-2",
+            "--cos-flows",
+            cos_path.to_str().unwrap(),
+            "--cos-ifindex",
+            "80",
+            "--cos-queue-id",
+            "4",
+            "--n-workers",
+            "6",
+            "--warmup-secs",
+            "0",
+            "--final-burst-secs",
+            "0",
+        ],
+    );
+    assert_eq!(
+        output_cos.status.code(),
+        Some(1),
+        "single-stream header-only CoS TSV must fail (#20617); stderr={}",
+        String::from_utf8_lossy(&output_cos.stderr)
+    );
+    let vc = verdict_cos.expect("verdict JSON on single-stream empty CoS TSV");
+    assert_eq!(vc["verdict"], "FAIL");
+    assert_eq!(vc["a_i_sum_check_ok"], false);
+}
+
+#[test]
+fn unequal_sampling_intervals_match_1s_equivalent_saturation_and_aggregate_20624() {
+    let sockets = [5u64, 6];
+    let tsv_str = make_distribution_tsv(&[1, 1, 0, 0, 0, 0], &timestamps_for(60), "ge-0-0-2");
+    let common_args = &[
+        "--iface",
+        "ge-0-0-2",
+        "--n-workers",
+        "6",
+        "--warmup-secs",
+        "0",
+        "--final-burst-secs",
+        "0",
+        // 2 active workers out of 6 => structural_cap_bps = (2/6) * 300 Mbps = 100 Mbps.
+        "--shaper-rate-bps",
+        "300000000",
+        "--expect-saturation",
+    ];
+
+    // 1. Mixed trace: 40 × 1s @ 100 Mbps + 10 × 2s @ 50 Mbps = 60s total, only
+    //    40/60 = 66.7% of wall-clock time at cap, duration-weighted aggregate = 83.33 Mbps.
+    let mut mixed_intervals: Vec<Vec<StreamSample>> = Vec::new();
+    for i in 0..40u64 {
+        let s = i as f64;
+        mixed_intervals.push(vec![
+            StreamSample {
+                socket: sockets[0],
+                start: s,
+                end: s + 1.0,
+                bits_per_second: 50_000_000.0,
+            },
+            StreamSample {
+                socket: sockets[1],
+                start: s,
+                end: s + 1.0,
+                bits_per_second: 50_000_000.0,
+            },
+        ]);
+    }
+    for j in 0..10u64 {
+        let s = 40.0 + (j * 2) as f64;
+        mixed_intervals.push(vec![
+            StreamSample {
+                socket: sockets[0],
+                start: s,
+                end: s + 2.0,
+                bits_per_second: 25_000_000.0,
+            },
+            StreamSample {
+                socket: sockets[1],
+                start: s,
+                end: s + 2.0,
+                bits_per_second: 25_000_000.0,
+            },
+        ]);
+    }
+    let mixed_json = synth_iperf3_json(60, &sockets, mixed_intervals);
+    let tmp_mixed = TempGuard::new("mixed_20624");
+    let (out_mixed, v_mixed) = run_with_inputs(&tmp_mixed, &mixed_json, &tsv_str, common_args);
+    assert_eq!(
+        out_mixed.status.code(),
+        Some(1),
+        "mixed 40x1s@cap + 10x2s@half-cap must FAIL declared saturation (#20624)"
+    );
+    let vm = v_mixed.expect("mixed verdict JSON");
+    assert_eq!(vm["verdict"], "FAIL");
+    assert_eq!(vm["saturated"], false);
+    let mixed_agg = vm["aggregate_mbps"].as_f64().unwrap();
+    let mixed_frac = vm["saturation_series"]["saturated_bucket_fraction"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (mixed_agg - (500.0 / 6.0)).abs() < 0.05,
+        "duration-weighted aggregate must be ~83.33 Mbps, got {mixed_agg}"
+    );
+    assert!(
+        (mixed_frac - (40.0 / 60.0)).abs() < 1e-6,
+        "duration-weighted saturated fraction must be 40/60, got {mixed_frac}"
+    );
+
+    // 2. 1-second equivalent trace: 40 × 1s @ 100 Mbps + 20 × 1s @ 50 Mbps.
+    let mut eq_intervals: Vec<Vec<StreamSample>> = Vec::new();
+    for i in 0..60u64 {
+        let s = i as f64;
+        let per_stream = if i < 40 { 50_000_000.0 } else { 25_000_000.0 };
+        eq_intervals.push(vec![
+            StreamSample {
+                socket: sockets[0],
+                start: s,
+                end: s + 1.0,
+                bits_per_second: per_stream,
+            },
+            StreamSample {
+                socket: sockets[1],
+                start: s,
+                end: s + 1.0,
+                bits_per_second: per_stream,
+            },
+        ]);
+    }
+    let eq_json = synth_iperf3_json(60, &sockets, eq_intervals);
+    let tmp_eq = TempGuard::new("eq_20624");
+    let (out_eq, v_eq) = run_with_inputs(&tmp_eq, &eq_json, &tsv_str, common_args);
+    assert_eq!(out_eq.status.code(), Some(1));
+    let ve = v_eq.expect("1s-equivalent verdict JSON");
+    assert_eq!(ve["verdict"], vm["verdict"]);
+    assert_eq!(ve["saturated"], vm["saturated"]);
+    assert!(
+        (ve["aggregate_mbps"].as_f64().unwrap() - mixed_agg).abs() < 1e-6,
+        "mixed and 1s-equivalent aggregate_mbps must agree"
+    );
+    assert!(
+        (ve["saturation_series"]["saturated_bucket_fraction"]
+            .as_f64()
+            .unwrap()
+            - mixed_frac)
+            .abs()
+            < 1e-6,
+        "mixed and 1s-equivalent saturated_bucket_fraction must agree"
+    );
+
+    // 3. Complete 48-of-60s at-cap control MUST PASS Gate 3.
+    let mut pass_intervals: Vec<Vec<StreamSample>> = Vec::new();
+    for i in 0..48u64 {
+        let s = i as f64;
+        pass_intervals.push(vec![
+            StreamSample {
+                socket: sockets[0],
+                start: s,
+                end: s + 1.0,
+                bits_per_second: 50_000_000.0,
+            },
+            StreamSample {
+                socket: sockets[1],
+                start: s,
+                end: s + 1.0,
+                bits_per_second: 50_000_000.0,
+            },
+        ]);
+    }
+    for j in 0..6u64 {
+        let s = 48.0 + (j * 2) as f64;
+        pass_intervals.push(vec![
+            StreamSample {
+                socket: sockets[0],
+                start: s,
+                end: s + 2.0,
+                bits_per_second: 25_000_000.0,
+            },
+            StreamSample {
+                socket: sockets[1],
+                start: s,
+                end: s + 2.0,
+                bits_per_second: 25_000_000.0,
+            },
+        ]);
+    }
+    let pass_json = synth_iperf3_json(60, &sockets, pass_intervals);
+    let tmp_pass = TempGuard::new("pass_48of60_20624");
+    let (out_pass, v_pass) = run_with_inputs(&tmp_pass, &pass_json, &tsv_str, common_args);
+    assert_eq!(
+        out_pass.status.code(),
+        Some(0),
+        "48-of-60s at-cap control must PASS Gate 3; stderr={}",
+        String::from_utf8_lossy(&out_pass.stderr)
+    );
+    let vp = v_pass.expect("48-of-60s verdict JSON");
+    assert_eq!(vp["verdict"], "PASS");
+    assert_eq!(vp["saturated"], true);
+}

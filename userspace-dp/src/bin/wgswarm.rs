@@ -160,6 +160,9 @@ struct SwarmReportJson {
     reorder_depth: usize,
     replay_window: u64,
     elapsed_secs: f64,
+    expected_packets_per_peer: u64,
+    expected_total_packets: u64,
+    expected_total_bytes: u64,
     total_packets: u64,
     total_bytes: u64,
     aggregate_mpps: f64,
@@ -169,6 +172,7 @@ struct SwarmReportJson {
     peer_spread_ratio: f64,
     total_replay_drops: u64,
     total_crypto_drops: u64,
+    total_demux_misses: u64,
     nonce_interleave_max_displacement: u64,
     nonce_interleave_duplicates: u64,
     nonce_interleave_out_of_window: u64,
@@ -303,6 +307,12 @@ struct BenchHooks {
     coordinator_pre_t0_delay: Option<std::time::Duration>,
     coordinator_post_release_delay: Option<std::time::Duration>,
     worker_batch_delay: Option<Arc<dyn Fn(usize) -> std::time::Duration + Send + Sync>>,
+    /// #20869 test seam: shorten peer 0's final partial batch by 1 packet while
+    /// leaving drop counters untouched.
+    shorten_peer0_final_batch: bool,
+    /// #20869 test seam: corrupt one packet's demux receiver index so demux
+    /// misses once while replay/crypto drop counters remain zero.
+    inject_demux_miss_once: bool,
 }
 
 #[cfg(not(test))]
@@ -407,9 +417,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             report.min_peer_gbps, report.max_peer_gbps, report.peer_spread_ratio
         );
         println!(
-            "  drops: replay={} crypto={} | nonce-interleave(depth={}): max_disp={} dups={} oow={}",
+            "  drops: replay={} crypto={} demux_miss={} | nonce-interleave(depth={}): max_disp={} dups={} oow={}",
             report.total_replay_drops,
             report.total_crypto_drops,
+            report.total_demux_misses,
             report.reorder_depth,
             report.nonce_interleave_max_displacement,
             report.nonce_interleave_duplicates,
@@ -417,18 +428,61 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         );
     }
 
+    validate_report_integrity(&report)
+}
+
+/// #20869: verify both zero error/demux-miss counters AND exact packet/byte
+/// completeness against the configured workload (globally and per peer).
+fn validate_report_integrity(report: &SwarmReportJson) -> Result<(), String> {
     if report.total_replay_drops != 0
         || report.total_crypto_drops != 0
+        || report.total_demux_misses != 0
         || report.nonce_interleave_duplicates != 0
         || report.nonce_interleave_out_of_window != 0
     {
         return Err(format!(
-            "wgswarm integrity failure: replay_drops={} crypto_drops={} dup_nonces={} oow_nonces={}",
+            "wgswarm integrity failure: replay_drops={} crypto_drops={} demux_misses={} dup_nonces={} oow_nonces={}",
             report.total_replay_drops,
             report.total_crypto_drops,
+            report.total_demux_misses,
             report.nonce_interleave_duplicates,
             report.nonce_interleave_out_of_window
         ));
+    }
+    if report.total_packets != report.expected_total_packets
+        || report.total_bytes != report.expected_total_bytes
+    {
+        return Err(format!(
+            "wgswarm completeness failure: got {}/{} packets, {}/{} bytes",
+            report.total_packets,
+            report.expected_total_packets,
+            report.total_bytes,
+            report.expected_total_bytes
+        ));
+    }
+    if report.per_peer.len() != report.peers {
+        return Err(format!(
+            "wgswarm completeness failure: expected {} peers, got {}",
+            report.peers,
+            report.per_peer.len()
+        ));
+    }
+    let expected_peer_bytes = report
+        .expected_packets_per_peer
+        .saturating_mul(report.payload_bytes as u64);
+    for peer in &report.per_peer {
+        if peer.rx_packets != report.expected_packets_per_peer
+            || peer.rx_bytes != expected_peer_bytes
+        {
+            return Err(format!(
+                "wgswarm peer {} completeness failure: got {}/{} packets, {}/{} bytes",
+                peer.peer_id,
+                peer.rx_packets,
+                report.expected_packets_per_peer,
+                peer.rx_bytes,
+                expected_peer_bytes
+            ));
+        }
     }
     Ok(())
 }
@@ -509,6 +563,9 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
     let total_batches_per_peer = (packets_per_peer as usize).div_ceil(batch_size);
     let peer_next_batch: Arc<Vec<AtomicU64>> =
         Arc::new((0..num_peers).map(|_| AtomicU64::new(0)).collect());
+    let total_demux_misses = Arc::new(AtomicU64::new(0));
+    #[cfg(test)]
+    let injected_demux_miss = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // #19780: separate worker-ready and worker-release gates so thread creation
     // and arena allocation stay outside the timed interval while `t0` is
@@ -521,6 +578,9 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
         let demux = demux.clone();
         let tx_sessions = tx_sessions.clone();
         let peer_next_batch = peer_next_batch.clone();
+        let total_demux_misses = total_demux_misses.clone();
+        #[cfg(test)]
+        let injected_demux_miss = injected_demux_miss.clone();
         let ready_barrier = ready_barrier.clone();
         let release_barrier = release_barrier.clone();
         let start_instant = start_instant.clone();
@@ -568,7 +628,16 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
 
                     let tx = &tx_sessions[p];
                     let rem = packets_per_peer.saturating_sub(b_idx * batch_size as u64);
-                    let n = rem.min(batch_size as u64) as usize;
+                    #[allow(unused_mut)]
+                    let mut n = rem.min(batch_size as u64) as usize;
+                    #[cfg(test)]
+                    if worker_hooks.shorten_peer0_final_batch
+                        && p == 0
+                        && b_idx as usize + 1 == total_batches_per_peer
+                        && n > 0
+                    {
+                        n -= 1;
+                    }
                     let base = tx.reserve_batch(n as u64).expect("nonce space");
 
                     // Batched encrypt (single-copy SIMD seal into arena).
@@ -592,11 +661,22 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
                     let table = demux.load();
                     for k in 0..n {
                         let rec = &mut arena[k * wire_len..(k + 1) * wire_len];
-                        let recv_idx = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+                        #[allow(unused_mut)]
+                        let mut recv_idx =
+                            u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+                        #[cfg(test)]
+                        if worker_hooks.inject_demux_miss_once
+                            && p == 0
+                            && k == 0
+                            && !injected_demux_miss.swap(true, Ordering::AcqRel)
+                        {
+                            recv_idx = 0xffff_ffff;
+                        }
                         let counter = u64::from_le_bytes([
                             rec[8], rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15],
                         ]);
                         let Some(rx) = table.get(&recv_idx) else {
+                            total_demux_misses.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
                         if rx
@@ -716,6 +796,10 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
         f64::INFINITY
     };
 
+    let expected_total_packets = packets_per_peer.saturating_mul(num_peers as u64);
+    let expected_total_bytes = expected_total_packets.saturating_mul(payload_bytes as u64);
+    let demux_misses = total_demux_misses.load(Ordering::Relaxed);
+
     Ok(SwarmReportJson {
         peers: num_peers,
         workers: num_workers,
@@ -725,6 +809,9 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
         reorder_depth: interleave.effective_depth,
         replay_window: REPLAY_WINDOW,
         elapsed_secs,
+        expected_packets_per_peer: packets_per_peer,
+        expected_total_packets,
+        expected_total_bytes,
         total_packets,
         total_bytes,
         aggregate_mpps,
@@ -734,6 +821,7 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
         peer_spread_ratio: spread,
         total_replay_drops,
         total_crypto_drops,
+        total_demux_misses: demux_misses,
         nonce_interleave_max_displacement: interleave.max_displacement,
         nonce_interleave_duplicates: interleave.duplicates,
         nonce_interleave_out_of_window: interleave.out_of_window,
@@ -995,6 +1083,7 @@ mod tests {
             coordinator_pre_t0_delay: Some(Duration::from_millis(100)),
             coordinator_post_release_delay: None,
             worker_batch_delay: Some(Arc::new(|_| Duration::from_millis(35))),
+            ..BenchHooks::default()
         };
         let report = run_bench(cfg, &hooks).expect("delayed-coordinator bench succeeds");
         assert_eq!(report.total_packets, 64);
@@ -1020,6 +1109,7 @@ mod tests {
             coordinator_pre_t0_delay: None,
             coordinator_post_release_delay: Some(Duration::from_millis(50)),
             worker_batch_delay: Some(Arc::new(|_| Duration::from_millis(35))),
+            ..BenchHooks::default()
         };
         let report_post = run_bench(cfg, &hooks_post).expect("post-release delay bench succeeds");
         assert_eq!(report_post.total_packets, 64);
@@ -1123,5 +1213,53 @@ mod tests {
             equal.peer_spread_ratio,
             delayed.peer_spread_ratio
         );
+    }
+
+    #[test]
+    fn wgswarm_integrity_verifies_completeness_and_demux_misses_20869() {
+        // Non-divisible workload: 100 packets/peer across batch_size=64 (1 full + 36 tail).
+        let cfg = BenchConfig {
+            num_peers: 2,
+            num_workers: 2,
+            packets_per_peer: 100,
+            payload_bytes: 128,
+            batch_size: 64,
+            reorder_depth: 16,
+        };
+
+        // 1. Intact non-divisible workload passes integrity validation.
+        let ok_report = run_bench(cfg, &BenchHooks::default()).expect("intact run succeeds");
+        validate_report_integrity(&ok_report).expect("intact non-divisible workload must pass");
+        assert_eq!(ok_report.total_packets, 200);
+        assert_eq!(ok_report.total_bytes, 200 * 128);
+        assert_eq!(ok_report.total_demux_misses, 0);
+
+        // 2. Shortened final partial batch with zero drop counters must FAIL integrity.
+        let short_hooks = BenchHooks {
+            shorten_peer0_final_batch: true,
+            ..BenchHooks::default()
+        };
+        let short_report = run_bench(cfg, &short_hooks).expect("shortened run returns report");
+        assert_eq!(short_report.total_replay_drops, 0);
+        assert_eq!(short_report.total_crypto_drops, 0);
+        assert_eq!(short_report.total_demux_misses, 0);
+        assert_eq!(short_report.total_packets, 199);
+        let short_err = validate_report_integrity(&short_report)
+            .expect_err("omitted final partial-batch packet must fail integrity (#20869)");
+        assert!(short_err.contains("completeness"), "got: {short_err}");
+
+        // 3. Missed demux lookup with zero replay/crypto drops must increment
+        //    total_demux_misses and FAIL integrity.
+        let miss_hooks = BenchHooks {
+            inject_demux_miss_once: true,
+            ..BenchHooks::default()
+        };
+        let miss_report = run_bench(cfg, &miss_hooks).expect("demux-miss run returns report");
+        assert_eq!(miss_report.total_replay_drops, 0);
+        assert_eq!(miss_report.total_crypto_drops, 0);
+        assert_eq!(miss_report.total_demux_misses, 1);
+        let miss_err = validate_report_integrity(&miss_report)
+            .expect_err("demux miss must fail integrity (#20869)");
+        assert!(miss_err.contains("demux_misses=1"), "got: {miss_err}");
     }
 }

@@ -146,6 +146,55 @@ pub fn is_saturated(aggregate_buckets_bps: &[u64], structural_cap_bps: u64) -> b
     ratio >= 0.80
 }
 
+/// Duration-weighted fraction of observed steady-state time spent at or above
+/// 95% of `structural_cap_bps` (#20624), so unequal interval durations cannot
+/// distort the saturation gate relative to an equivalent 1-second partition.
+pub fn saturated_time_fraction(
+    aggregate_buckets_bps: &[u64],
+    bucket_durations_secs: &[f64],
+    structural_cap_bps: u64,
+) -> f64 {
+    if aggregate_buckets_bps.is_empty()
+        || aggregate_buckets_bps.len() != bucket_durations_secs.len()
+        || structural_cap_bps == 0
+    {
+        return 0.0;
+    }
+    let threshold = (structural_cap_bps as f64 * 0.95) as u64;
+    let mut total_dur = 0.0_f64;
+    let mut above_dur = 0.0_f64;
+    for (&bps, &dur) in aggregate_buckets_bps
+        .iter()
+        .zip(bucket_durations_secs.iter())
+    {
+        if !dur.is_finite() || dur <= 0.0 {
+            continue;
+        }
+        total_dur += dur;
+        if bps >= threshold {
+            above_dur += dur;
+        }
+    }
+    if total_dur <= 0.0 {
+        return 0.0;
+    }
+    above_dur / total_dur
+}
+
+/// Duration-weighted saturation predicate (`>= 80%` of observed steady-state
+/// time at `>= 95%` of `structural_cap_bps`, #20624).
+pub fn is_saturated_weighted(
+    aggregate_buckets_bps: &[u64],
+    bucket_durations_secs: &[f64],
+    structural_cap_bps: u64,
+) -> bool {
+    saturated_time_fraction(
+        aggregate_buckets_bps,
+        bucket_durations_secs,
+        structural_cap_bps,
+    ) >= 0.80
+}
+
 #[cfg(test)]
 #[path = "fairness_tests.rs"]
 mod tests;

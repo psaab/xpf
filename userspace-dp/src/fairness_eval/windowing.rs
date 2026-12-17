@@ -13,6 +13,10 @@ pub(crate) struct Window {
     /// unobserved streams (empty vecs) when `start.connected` is absent.
     pub(crate) per_stream_buckets: Vec<Vec<u64>>,
     pub(crate) aggregate_buckets_bps: Vec<u64>,
+    /// Clipped steady-state duration (seconds) corresponding 1:1 to
+    /// `aggregate_buckets_bps` (#20624), so aggregate rate and saturation
+    /// fraction are duration-weighted across unequal intervals.
+    pub(crate) aggregate_bucket_durations_secs: Vec<f64>,
     /// Per-stream window-mean throughput (bytes/sec) over the ACTIVE flow
     /// set only — streams that produced no steady-state samples are
     /// dropped. This feeds the observed-CoV / Gate-2 input, whose
@@ -96,6 +100,7 @@ pub(crate) fn extract_window(
         per_stream_total_bytes.insert(c.socket, 0.0);
     }
     let mut aggregate_buckets_bps: Vec<u64> = Vec::new();
+    let mut aggregate_bucket_durations_secs: Vec<f64> = Vec::new();
     let mut accepted_spans: Vec<(f64, f64)> = Vec::new();
 
     for interval in &iperf.intervals {
@@ -187,6 +192,7 @@ pub(crate) fn extract_window(
         }
         accepted_spans.push((clipped_start, clipped_end));
         aggregate_buckets_bps.push(iv_total_bps.min(u64::MAX as f64) as u64);
+        aggregate_bucket_durations_secs.push(clipped_end - clipped_start);
     }
 
     // Reject on OBSERVED disjoint elapsed coverage, not self-reported
@@ -303,6 +309,7 @@ pub(crate) fn extract_window(
     Ok(Window {
         per_stream_buckets: per_stream_buckets_vec,
         aggregate_buckets_bps,
+        aggregate_bucket_durations_secs,
         per_flow_throughputs,
         per_flow_throughputs_all,
         stream_population,
