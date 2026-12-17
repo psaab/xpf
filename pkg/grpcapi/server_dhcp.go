@@ -17,7 +17,8 @@ func (s *Server) GetDHCPLeases(_ context.Context, _ *pb.GetDHCPLeasesRequest) (*
 	if s.dhcp == nil {
 		return &pb.GetDHCPLeasesResponse{}, nil
 	}
-	return BuildDHCPLeasesResponse(s.dhcp.Leases(), s.dhcp.DelegatedPrefixes()), nil
+	leases, pds := s.dhcp.LeasesAndDelegatedPrefixes()
+	return BuildDHCPLeasesResponse(leases, pds), nil
 }
 
 // BuildDHCPLeasesResponse aggregates DHCP address leases (IA_NA) and IPv6

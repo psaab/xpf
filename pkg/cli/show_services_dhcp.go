@@ -20,42 +20,45 @@ func (c *CLI) showDHCPLeases() error {
 		return nil
 	}
 
-	leases := c.dhcp.Leases()
-	if len(leases) == 0 {
+	leases, pds := c.dhcp.LeasesAndDelegatedPrefixes()
+	if len(leases) == 0 && len(pds) == 0 {
 		fmt.Println("No active DHCP leases")
 		return nil
 	}
 
-	fmt.Println("DHCP leases:")
-	for _, l := range leases {
-		family := "inet"
-		if l.Family == dhcp.AFInet6 {
-			family = "inet6"
-		}
-		elapsed := time.Since(l.Obtained).Round(time.Second)
-		remaining := l.LeaseTime - elapsed
-		if remaining < 0 {
-			remaining = 0
-		}
-		fmt.Printf("  Interface: %s, Family: %s\n", l.Interface, family)
-		fmt.Printf("    Address:   %s\n", l.Address)
-		if l.Gateway.IsValid() {
-			fmt.Printf("    Gateway:   %s\n", l.Gateway)
-		}
-		if len(l.DNS) > 0 {
-			dnsStrs := make([]string, len(l.DNS))
-			for i, d := range l.DNS {
-				dnsStrs[i] = d.String()
+	if len(leases) > 0 {
+		fmt.Println("DHCP leases:")
+		for _, l := range leases {
+			family := "inet"
+			if l.Family == dhcp.AFInet6 {
+				family = "inet6"
 			}
-			fmt.Printf("    DNS:       %s\n", strings.Join(dnsStrs, ", "))
+			elapsed := time.Since(l.Obtained).Round(time.Second)
+			remaining := l.LeaseTime - elapsed
+			if remaining < 0 {
+				remaining = 0
+			}
+			fmt.Printf("  Interface: %s, Family: %s\n", l.Interface, family)
+			if l.Address.IsValid() {
+				fmt.Printf("    Address:   %s\n", l.Address)
+			}
+			if l.Gateway.IsValid() {
+				fmt.Printf("    Gateway:   %s\n", l.Gateway)
+			}
+			if len(l.DNS) > 0 {
+				dnsStrs := make([]string, len(l.DNS))
+				for i, d := range l.DNS {
+					dnsStrs[i] = d.String()
+				}
+				fmt.Printf("    DNS:       %s\n", strings.Join(dnsStrs, ", "))
+			}
+			fmt.Printf("    Lease:     %s (remaining: %s)\n", l.LeaseTime.Round(time.Second), remaining.Round(time.Second))
+			fmt.Printf("    Obtained:  %s\n", l.Obtained.Format("2006-01-02 15:04:05"))
+			fmt.Println()
 		}
-		fmt.Printf("    Lease:     %s (remaining: %s)\n", l.LeaseTime.Round(time.Second), remaining.Round(time.Second))
-		fmt.Printf("    Obtained:  %s\n", l.Obtained.Format("2006-01-02 15:04:05"))
-		fmt.Println()
 	}
 
 	// Show delegated prefixes
-	pds := c.dhcp.DelegatedPrefixes()
 	if len(pds) > 0 {
 		fmt.Println("Delegated prefixes (DHCPv6 PD):")
 		for _, dp := range pds {

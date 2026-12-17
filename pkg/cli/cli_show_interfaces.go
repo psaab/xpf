@@ -483,8 +483,9 @@ func (c *CLI) showInterfaces(args []string) error {
 				if unit.DHCP {
 					fmt.Println("    DHCPv4: enabled")
 					if lease := c.dhcpLease(cfg, physName, li.unitNum, dhcp.AFInet); lease != nil {
-						fmt.Printf("      Address: %s, Gateway: %s\n",
-							lease.Address, lease.Gateway)
+						if ann := lease.FormatInterfaceAnnotation(); ann != "" {
+							fmt.Printf("      %s\n", ann)
+						}
 					}
 				}
 				if unit.DHCPv6 {
@@ -494,8 +495,9 @@ func (c *CLI) showInterfaces(args []string) error {
 					}
 					fmt.Printf("    DHCPv6: enabled%s\n", duidInfo)
 					if lease := c.dhcpLease(cfg, physName, li.unitNum, dhcp.AFInet6); lease != nil {
-						fmt.Printf("      Address: %s, Gateway: %s\n",
-							lease.Address, lease.Gateway)
+						if ann := lease.FormatInterfaceAnnotation(); ann != "" {
+							fmt.Printf("      %s\n", ann)
+						}
 					}
 				}
 			}

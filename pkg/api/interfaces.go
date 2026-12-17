@@ -332,10 +332,10 @@ func (s *Server) writeInterfacesDetail(w http.ResponseWriter, cfg *config.Config
 			if base, unitNum, ok := parseRefBaseUnit(ifName); ok {
 				if key, ok := cfg.DHCPLeaseKey(base, unitNum); ok {
 					if lease := s.dhcp.LeaseFor(key, dhcp.AFInet); lease != nil {
-						fmt.Fprintf(&b, "  DHCPv4: %s (gw %s)\n", lease.Address, lease.Gateway)
+						fmt.Fprintf(&b, "  DHCPv4: %s\n", lease.FormatCompactAnnotation())
 					}
 					if lease := s.dhcp.LeaseFor(key, dhcp.AFInet6); lease != nil {
-						fmt.Fprintf(&b, "  DHCPv6: %s (gw %s)\n", lease.Address, lease.Gateway)
+						fmt.Fprintf(&b, "  DHCPv6: %s\n", lease.FormatCompactAnnotation())
 					}
 				}
 			}

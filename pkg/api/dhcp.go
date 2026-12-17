@@ -17,7 +17,8 @@ func (s *Server) dhcpLeasesHandler(w http.ResponseWriter, _ *http.Request) {
 		writeOK(w, []DHCPLeaseInfo{})
 		return
 	}
-	writeOK(w, restDHCPLeases(s.dhcp.Leases(), s.dhcp.DelegatedPrefixes()))
+	leases, pds := s.dhcp.LeasesAndDelegatedPrefixes()
+	writeOK(w, restDHCPLeases(leases, pds))
 }
 
 // restDHCPLeases renders the REST lease table from the SAME aggregation the gRPC

@@ -4,6 +4,7 @@
 package dhcp
 
 import (
+	"fmt"
 	"net/netip"
 	"time"
 
@@ -141,6 +142,84 @@ func (m *Manager) Leases() []*Lease {
 		result = append(result, &lc)
 	}
 	return result
+}
+
+// LeasesAndDelegatedPrefixes returns an atomic snapshot of all current DHCP
+// leases and live delegated prefixes captured under a single lock acquisition
+// so callers never observe an address lease from before a commit paired with
+// delegated prefixes from after it (#20726). Expired delegations are pruned
+// under the lock and any resulting recompile is scheduled after unlock.
+func (m *Manager) LeasesAndDelegatedPrefixes() ([]*Lease, []DelegatedPrefix) {
+	now := dhcpTimeNow()
+	m.mu.Lock()
+	changed := m.pruneExpiredDelegatedLocked(now)
+	leases := make([]*Lease, 0, len(m.leases))
+	for _, l := range m.leases {
+		lc := *l
+		if len(l.DNS) > 0 {
+			lc.DNS = append([]netip.Addr(nil), l.DNS...)
+		}
+		if len(l.DomainSearch) > 0 {
+			lc.DomainSearch = append([]string(nil), l.DomainSearch...)
+		}
+		if len(l.ClasslessRoutes) > 0 {
+			lc.ClasslessRoutes = append([]LeaseRoute(nil), l.ClasslessRoutes...)
+		}
+		leases = append(leases, &lc)
+	}
+	var pds []DelegatedPrefix
+	for _, list := range m.delegatedPDs {
+		pds = append(pds, list...)
+	}
+	m.mu.Unlock()
+	if changed {
+		m.scheduleRecompile()
+	}
+	return leases, pds
+}
+
+// FormatInterfaceAnnotation renders a lease's valid address and gateway for
+// `show interfaces` CLI/gRPC views without printing zero-value netip strings
+// ("invalid Prefix" / "invalid IP") on addressless or gatewayless leases
+// such as PD-only DHCPv6 (#20856). Returns "" when neither field is valid.
+func (l *Lease) FormatInterfaceAnnotation() string {
+	if l == nil {
+		return ""
+	}
+	hasAddr := l.Address.IsValid()
+	hasGW := l.Gateway.IsValid()
+	switch {
+	case hasAddr && hasGW:
+		return fmt.Sprintf("Address: %s, Gateway: %s", l.Address, l.Gateway)
+	case hasAddr:
+		return fmt.Sprintf("Address: %s", l.Address)
+	case hasGW:
+		return fmt.Sprintf("Gateway: %s", l.Gateway)
+	default:
+		return ""
+	}
+}
+
+// FormatCompactAnnotation renders a lease's valid address and gateway for
+// compact single-line REST interface detail output without printing zero-value
+// netip strings ("invalid Prefix" / "invalid IP") on addressless or
+// gatewayless leases (#20856).
+func (l *Lease) FormatCompactAnnotation() string {
+	if l == nil {
+		return ""
+	}
+	hasAddr := l.Address.IsValid()
+	hasGW := l.Gateway.IsValid()
+	switch {
+	case hasAddr && hasGW:
+		return fmt.Sprintf("%s (gw %s)", l.Address, l.Gateway)
+	case hasAddr:
+		return l.Address.String()
+	case hasGW:
+		return fmt.Sprintf("none (gw %s)", l.Gateway)
+	default:
+		return "none"
+	}
 }
 
 // LeaseFor returns the current lease for a specific interface/family, or nil.

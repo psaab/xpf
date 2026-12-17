@@ -498,7 +498,9 @@ func (s *Server) ShowInterfacesDetail(_ context.Context, req *pb.ShowInterfacesD
 					if s.dhcp != nil {
 						if key, ok := cfg.DHCPLeaseKey(physName, li.unitNum); ok {
 							if lease := s.dhcp.LeaseFor(key, dhcp.AFInet); lease != nil {
-								fmt.Fprintf(&buf, "      Address: %s, Gateway: %s\n", lease.Address, lease.Gateway)
+								if ann := lease.FormatInterfaceAnnotation(); ann != "" {
+									fmt.Fprintf(&buf, "      %s\n", ann)
+								}
 							}
 						}
 					}
@@ -512,7 +514,9 @@ func (s *Server) ShowInterfacesDetail(_ context.Context, req *pb.ShowInterfacesD
 					if s.dhcp != nil {
 						if key, ok := cfg.DHCPLeaseKey(physName, li.unitNum); ok {
 							if lease := s.dhcp.LeaseFor(key, dhcp.AFInet6); lease != nil {
-								fmt.Fprintf(&buf, "      Address: %s, Gateway: %s\n", lease.Address, lease.Gateway)
+								if ann := lease.FormatInterfaceAnnotation(); ann != "" {
+									fmt.Fprintf(&buf, "      %s\n", ann)
+								}
 							}
 						}
 					}
