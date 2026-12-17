@@ -173,13 +173,13 @@ func sweepStaleStackedQinQInnerChildren20107(
 		}
 
 		physMAC := physLink.Attrs().HardwareAddr.String()
-		physExternal := externalNetwork.MatchesForApply(physName, physMAC)
+		physExternal := externalNetwork.MatchesForApplyWithPermMAC(physName, physMAC, linkPermMAC(physLink))
 		physOwned := configured[physName] ||
 			(!physExternal && (!leaveAloneUnmapped || mappedLinuxNames[physName]))
 		if !physOwned {
 			continue
 		}
-		if externalNetwork.MatchesChildByName(name, physName, iface.HardwareAddr.String()) {
+		if externalNetwork.MatchesChildByNameWithPermMAC(name, physName, iface.HardwareAddr.String(), linkPermMAC(nl)) {
 			continue
 		}
 		if hasLocalStackedChild(iface.Index, allIfaces, result, configured, leaveAloneUnmapped, mappedLinuxNames) {

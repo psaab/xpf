@@ -392,20 +392,26 @@ func TestReconcileClusterBulkUsesIteratorValueForCompanionDeleteV4(t *testing.T)
 	}
 }
 
+func testNetworkOrderPort(hostPort uint16) uint16 {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], hostPort)
+	return binary.NativeEndian.Uint16(b[:])
+}
+
 func TestDeleteWithCompanionsV4PreservesPersistentNATBinding(t *testing.T) {
 	forward := SessionKey{
 		Protocol: 6,
 		SrcIP:    [4]byte{10, 0, 0, 1},
 		DstIP:    [4]byte{10, 0, 0, 2},
-		SrcPort:  1234,
-		DstPort:  80,
+		SrcPort:  testNetworkOrderPort(1234),
+		DstPort:  testNetworkOrderPort(80),
 	}
 	reverse := SessionKey{
 		Protocol: 6,
 		SrcIP:    [4]byte{10, 0, 0, 2},
 		DstIP:    [4]byte{10, 0, 0, 1},
-		SrcPort:  80,
-		DstPort:  1234,
+		SrcPort:  testNetworkOrderPort(80),
+		DstPort:  testNetworkOrderPort(1234),
 	}
 	const natIPU32 = 0x0a0200c0
 	var natIPBytes [4]byte
@@ -425,7 +431,7 @@ func TestDeleteWithCompanionsV4PreservesPersistentNATBinding(t *testing.T) {
 				ReverseKey: reverse,
 				Flags:      SessFlagSNAT,
 				NATSrcIP:   natIPU32,
-				NATSrcPort: 40000,
+				NATSrcPort: testNetworkOrderPort(40000),
 			},
 			reverse: {IsReverse: 1},
 		},
@@ -436,17 +442,83 @@ func TestDeleteWithCompanionsV4PreservesPersistentNATBinding(t *testing.T) {
 	if err := store.DeleteWithCompanionsV4(forward, DeleteReasonGCExpired, false); err != nil {
 		t.Fatalf("DeleteWithCompanionsV4: %v", err)
 	}
-	binding := pnat.Lookup(netip.AddrFrom4(forward.SrcIP), forward.SrcPort, "pool-a")
+	binding := pnat.Lookup(netip.AddrFrom4(forward.SrcIP), 1234, "pool-a")
 	if binding == nil {
 		t.Fatal("persistent NAT binding was not preserved")
 	}
-	if binding.NatIP != natIP || binding.NatPort != 40000 {
-		t.Fatalf("binding NAT tuple = %v:%d, want %v:%d",
-			binding.NatIP, binding.NatPort, natIP, 40000)
+	if binding.SrcPort != 1234 || binding.NatIP != natIP || binding.NatPort != 40000 {
+		t.Fatalf("binding tuple = %v:%d -> %v:%d, want :1234 -> %v:40000",
+			binding.SrcIP, binding.SrcPort, binding.NatIP, binding.NatPort, natIP)
 	}
 	if binding.Permit != config.PersistentNATPermitAnyRemoteHost || binding.Timeout != time.Hour {
 		t.Fatalf("binding pool metadata = permit=%v timeout=%v",
 			binding.Permit, binding.Timeout)
+	}
+}
+
+func TestPreservePersistentNATDecodesNetworkOrderPorts20646(t *testing.T) {
+	pnat := NewPersistentNATTable()
+	pnat.SetPoolConfig("pool-v4", PersistentNATPoolInfo{
+		Timeout: time.Hour,
+		Permit:  config.PersistentNATPermitAnyRemoteHost,
+	})
+	pnat.SetPoolConfig("pool-v6", PersistentNATPoolInfo{
+		Timeout: time.Hour,
+		Permit:  config.PersistentNATPermitAnyRemoteHost,
+	})
+	natV4 := netip.MustParseAddr("198.51.100.20")
+	natV4Bytes := natV4.As4()
+	natV4Raw := binary.NativeEndian.Uint32(natV4Bytes[:])
+	pnat.RegisterNATIP(natV4, "pool-v4")
+
+	natV6 := netip.MustParseAddr("2001:db8:2064::20")
+	pnat.RegisterNATIP(natV6, "pool-v6")
+
+	store := dataPlaneSessionStore{dp: &sessionStoreTestDP{pnat: pnat}}
+
+	// Network-order bytes 0x9c 0x40 represent host port 40000 (swapped = 16540).
+	rawPort40000 := binary.NativeEndian.Uint16([]byte{0x9c, 0x40})
+	rawPort51234 := binary.NativeEndian.Uint16([]byte{0xc8, 0x22})
+	rawPortSameByte := binary.NativeEndian.Uint16([]byte{0x1f, 0x1f})
+
+	// IPv4 non-palindromic port + same-byte control.
+	store.preservePersistentNATV4(
+		SessionKey{Protocol: 6, SrcIP: [4]byte{10, 0, 0, 11}, SrcPort: rawPort51234},
+		SessionValue{Flags: SessFlagSNAT, NATSrcIP: natV4Raw, NATSrcPort: rawPort40000, RoutingDomain: 7},
+	)
+	store.preservePersistentNATV4(
+		SessionKey{Protocol: 17, SrcIP: [4]byte{10, 0, 0, 12}, SrcPort: rawPortSameByte},
+		SessionValue{Flags: SessFlagSNAT, NATSrcIP: natV4Raw, NATSrcPort: rawPortSameByte, RoutingDomain: 7},
+	)
+	// IPv6 non-palindromic port.
+	srcV6 := netip.MustParseAddr("2001:db8:1::11")
+	store.preservePersistentNATV6(
+		SessionKeyV6{Protocol: 6, SrcIP: srcV6.As16(), SrcPort: rawPort51234},
+		SessionValueV6{Flags: SessFlagSNAT, NATSrcIP: natV6.As16(), NATSrcPort: rawPort40000, RoutingDomain: 9},
+	)
+
+	b4 := pnat.LookupScoped(netip.MustParseAddr("10.0.0.11"), 51234, "pool-v4", 6, 7)
+	if b4 == nil {
+		t.Fatal("v4 binding not found at host-order SrcPort 51234")
+	}
+	if b4.NatPort != 40000 {
+		t.Fatalf("v4 binding NatPort = %d, want 40000 (not swapped 16540)", b4.NatPort)
+	}
+	if swapped := pnat.LookupScoped(netip.MustParseAddr("10.0.0.11"), 0x22c8, "pool-v4", 6, 7); swapped != nil {
+		t.Fatalf("v4 binding unexpectedly keyed under byte-swapped SrcPort: %+v", swapped)
+	}
+
+	b4Same := pnat.LookupScoped(netip.MustParseAddr("10.0.0.12"), 0x1f1f, "pool-v4", 17, 7)
+	if b4Same == nil || b4Same.NatPort != 0x1f1f {
+		t.Fatalf("v4 same-byte control binding = %+v, want NatPort 0x1f1f", b4Same)
+	}
+
+	b6 := pnat.LookupScoped(srcV6, 51234, "pool-v6", 6, 9)
+	if b6 == nil {
+		t.Fatal("v6 binding not found at host-order SrcPort 51234")
+	}
+	if b6.NatPort != 40000 {
+		t.Fatalf("v6 binding NatPort = %d, want 40000 (not swapped 16540)", b6.NatPort)
 	}
 }
 

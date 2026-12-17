@@ -1106,6 +1106,16 @@ func (s dataPlaneSessionStore) DeleteClusterScopedV6(key SessionKeyV6, domain ui
 	return err
 }
 
+// sessionPortHostOrder decodes a BPF/Rust-mirrored __be16 port stored in
+// native-endian uint16 form into host byte order (#20646), matching the
+// native-endian byte recovery used for SessionValue.NATSrcIP and
+// pkg/natshow.natSessionPortHostOrder.
+func sessionPortHostOrder(raw uint16) uint16 {
+	var b [2]byte
+	binary.NativeEndian.PutUint16(b[:], raw)
+	return binary.BigEndian.Uint16(b[:])
+}
+
 func (s dataPlaneSessionStore) preservePersistentNATV4(key SessionKey, val SessionValue) {
 	if val.IsReverse != 0 || val.Flags&SessFlagSNAT == 0 || val.Flags&SessFlagStaticNAT != 0 {
 		return
@@ -1120,9 +1130,9 @@ func (s dataPlaneSessionStore) preservePersistentNATV4(key SessionKey, val Sessi
 	if poolName, poolCfg, ok := pnat.LookupPool(natIP); ok {
 		pnat.Save(&PersistentNATBinding{
 			SrcIP:        netip.AddrFrom4(key.SrcIP),
-			SrcPort:      key.SrcPort,
+			SrcPort:      sessionPortHostOrder(key.SrcPort),
 			NatIP:        natIP,
-			NatPort:      val.NATSrcPort,
+			NatPort:      sessionPortHostOrder(val.NATSrcPort),
 			PoolName:     poolName,
 			LastSeen:     time.Now(),
 			Timeout:      poolCfg.Timeout,
@@ -1145,9 +1155,9 @@ func (s dataPlaneSessionStore) preservePersistentNATV6(key SessionKeyV6, val Ses
 	if poolName, poolCfg, ok := pnat.LookupPool(natIP); ok {
 		pnat.Save(&PersistentNATBinding{
 			SrcIP:        netip.AddrFrom16(key.SrcIP),
-			SrcPort:      key.SrcPort,
+			SrcPort:      sessionPortHostOrder(key.SrcPort),
 			NatIP:        natIP,
-			NatPort:      val.NATSrcPort,
+			NatPort:      sessionPortHostOrder(val.NATSrcPort),
 			PoolName:     poolName,
 			LastSeen:     time.Now(),
 			Timeout:      poolCfg.Timeout,

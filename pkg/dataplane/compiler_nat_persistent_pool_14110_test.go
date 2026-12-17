@@ -120,13 +120,13 @@ func TestPersistentNATPoolRegistrationExpandsMembers14110(t *testing.T) {
 	}
 
 	// End-to-end consumer: preservePersistentNATV4 saves a binding for a
-	// non-base CIDR member (NATSrcIP in native-endian form, as in
-	// session_store_test.go).
+	// non-base CIDR member (NATSrcIP and __be16 ports in native-endian form,
+	// as in session_store_test.go, #20646).
 	nat4 := netip.MustParseAddr("192.0.2.5").As4()
 	natIPU32 := binary.NativeEndian.Uint32(nat4[:])
 	store := dataPlaneSessionStore{dp: &persistentPoolDP14110{pnat: pnat}}
-	key := SessionKey{SrcIP: [4]byte{10, 0, 0, 9}, SrcPort: 12345}
-	val := SessionValue{Flags: SessFlagSNAT, NATSrcIP: natIPU32, NATSrcPort: 40001}
+	key := SessionKey{SrcIP: [4]byte{10, 0, 0, 9}, SrcPort: testNetworkOrderPort(12345)}
+	val := SessionValue{Flags: SessFlagSNAT, NATSrcIP: natIPU32, NATSrcPort: testNetworkOrderPort(40001)}
 	store.preservePersistentNATV4(key, val)
 	b := pnat.Lookup(netip.MustParseAddr("10.0.0.9"), 12345, "cidr-pool")
 	if b == nil {

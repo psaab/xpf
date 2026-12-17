@@ -290,17 +290,18 @@ const filePrefix = FilePrefix
 
 // InterfaceConfig describes a single interface for networkd generation.
 type InterfaceConfig struct {
-	Name               string   // interface name (trust0, untrust0, wan0, etc.)
-	MACAddress         string   // hardware MAC address (from kernel)
-	OriginalName       string   // kernel name before rename (for .link OriginalName= match)
-	Addresses          []string // CIDR addresses (10.0.1.10/24, 2001:db8::1/64, etc.)
-	PrimaryAddress     string   // IPv4 primary (listed first for source selection)
-	PrimaryAddressV6   string   // IPv6 primary (#15653)
-	PreferredAddress   string   // IPv4 preferred (first within its subnet)
-	PreferredAddressV6 string   // IPv6 preferred (#15653)
-	IsVLANParent       bool     // true = don't assign addresses (they go on sub-interface)
-	DHCPv4             bool     // true = daemon runs DHCPv4 client (don't set static addr)
-	DHCPv6             bool     // true = daemon runs DHCPv6 client
+	Name                string   // interface name (trust0, untrust0, wan0, etc.)
+	MACAddress          string   // running hardware MAC address (from kernel)
+	PermanentMACAddress string   // factory/permanent MAC address (IFLA_PERM_ADDRESS, #20693)
+	OriginalName        string   // kernel name before rename (for .link OriginalName= match)
+	Addresses           []string // CIDR addresses (10.0.1.10/24, 2001:db8::1/64, etc.)
+	PrimaryAddress      string   // IPv4 primary (listed first for source selection)
+	PrimaryAddressV6    string   // IPv6 primary (#15653)
+	PreferredAddress    string   // IPv4 preferred (first within its subnet)
+	PreferredAddressV6  string   // IPv6 preferred (#15653)
+	IsVLANParent        bool     // true = don't assign addresses (they go on sub-interface)
+	DHCPv4              bool     // true = daemon runs DHCPv4 client (don't set static addr)
+	DHCPv6              bool     // true = daemon runs DHCPv6 client
 	// DHCPv6Stateless / DHCPv6IATypes refine DHCPv6 for the #14594 keep
 	// decision: only a stateful client that owns an IA_NA address on THIS
 	// interface has a lease address for networkd to preserve. A stateless
@@ -676,7 +677,7 @@ func (m *Manager) ApplyWithPreserved(interfaces []InterfaceConfig, preserved map
 
 	var filtered []InterfaceConfig
 	for _, ifc := range interfaces {
-		if ifc.Unmanaged && external.MatchesForApply(ifc.Name, ifc.MACAddress) {
+		if ifc.Unmanaged && external.MatchesForApplyWithPermMAC(ifc.Name, ifc.MACAddress, ifc.PermanentMACAddress) {
 			slog.Debug("skipping externally managed interface", "name", ifc.Name)
 			if external.Incomplete() {
 				if preserveOnIncomplete == nil {

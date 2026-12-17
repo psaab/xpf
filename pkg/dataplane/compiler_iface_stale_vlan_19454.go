@@ -255,7 +255,7 @@ func handleDottedUnmanagedCandidate(
 	}
 
 	parentMAC := parentLink.Attrs().HardwareAddr.String()
-	parentExternal := externalNetwork.MatchesForApply(parentName, parentMAC)
+	parentExternal := externalNetwork.MatchesForApplyWithPermMAC(parentName, parentMAC, linkPermMAC(parentLink))
 	parentOwned := configured[parentName] ||
 		(!parentExternal && (!leaveAloneUnmapped || mappedLinuxNames[parentName]))
 	if !parentOwned {
@@ -269,7 +269,7 @@ func handleDottedUnmanagedCandidate(
 	// by Name= (e.g., Name=ge-0-0-1.999, with or without MACAddress=/Type=/
 	// Driver=) while ignoring inherited parent-MAC-only rules (#12135 parity).
 	mac := iface.HardwareAddr.String()
-	if externalNetwork.MatchesChildByName(name, parentName, mac) {
+	if externalNetwork.MatchesChildByNameWithPermMAC(name, parentName, mac, linkPermMAC(nl)) {
 		slog.Debug("leaving externally managed VLAN sub-interface untouched",
 			"name", name, "parent", parentName, "vlan_id", vlan.VlanId)
 		return true

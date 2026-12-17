@@ -112,24 +112,35 @@ func TestExternalMatchRetainsValidUnknownAndTypeOnlyRules20516(t *testing.T) {
 		}
 	})
 
-	// PermanentMACAddress= honors parsed MAC matching: matching MAC returns true,
-	// non-matching MAC returns false (does not wildcard-exempt unrelated NICs),
-	// and empty MAC falls back conservatively to true for MatchesForApply.
-	t.Run("PermanentMACAddress filters non-matching MAC", func(t *testing.T) {
+	// PermanentMACAddress= evaluates against the factory permanent MAC rather
+	// than the running MAC (#20693): matching permanent MAC returns true even
+	// when running MAC differs, a confirmed different permanent MAC returns
+	// false, and an unavailable permanent MAC falls back conservatively to true
+	// for MatchesForApply* while remaining false for strict Matches*.
+	t.Run("PermanentMACAddress evaluates distinct permanent MAC", func(t *testing.T) {
 		dir := t.TempDir()
 		writeExternalNetwork12135(t, dir, "20-permmac.network", "[Match]\nPermanentMACAddress=52:54:00:aa:bb:cc\n")
 		matches := FindExternallyManaged(dir)
 		if matches.Matches("eth0", "52:54:00:aa:bb:cc") {
-			t.Fatalf("Matches must remain false for PermanentMACAddress=")
+			t.Fatalf("Matches without permanent MAC must remain false for PermanentMACAddress=")
 		}
-		if !matches.MatchesForApply("eth0", "52:54:00:aa:bb:cc") {
-			t.Fatalf("MatchesForApply must match identical PermanentMACAddress")
+		if !matches.MatchesWithPermMAC("eth0", "52:54:00:11:22:33", "52:54:00:aa:bb:cc") {
+			t.Fatalf("MatchesWithPermMAC must match factory permanent MAC even when running MAC differs")
 		}
-		if matches.MatchesForApply("eth1", "52:54:00:11:22:33") {
-			t.Fatalf("MatchesForApply must NOT match unrelated MAC under PermanentMACAddress")
+		if matches.MatchesWithPermMAC("eth1", "52:54:00:aa:bb:cc", "52:54:00:11:22:33") {
+			t.Fatalf("MatchesWithPermMAC must NOT match confirmed different permanent MAC")
 		}
-		if !matches.MatchesForApply("eth1", "") {
-			t.Fatalf("MatchesForApply must fall back conservatively when interface MAC is unknown")
+		if !matches.MatchesForApplyWithPermMAC("eth0", "52:54:00:11:22:33", "52:54:00:aa:bb:cc") {
+			t.Fatalf("MatchesForApplyWithPermMAC must match identical permanent MAC when running MAC differs")
+		}
+		if matches.MatchesForApplyWithPermMAC("eth1", "52:54:00:aa:bb:cc", "52:54:00:11:22:33") {
+			t.Fatalf("MatchesForApplyWithPermMAC must NOT match confirmed different permanent MAC")
+		}
+		if !matches.MatchesForApplyWithPermMAC("eth1", "52:54:00:11:22:33", "") {
+			t.Fatalf("MatchesForApplyWithPermMAC must fall back conservatively when permanent MAC is unavailable")
+		}
+		if !matches.MatchesForApply("eth1", "52:54:00:11:22:33") {
+			t.Fatalf("MatchesForApply without permanent MAC must fall back conservatively")
 		}
 	})
 }

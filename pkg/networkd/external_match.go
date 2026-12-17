@@ -161,13 +161,24 @@ func isValidSystemdMatchKey(key string) bool {
 }
 
 // Matches reports whether a rule can be proven to match using only Name= and
-// MACAddress=. Rules with unknown predicates are not treated as matches.
+// MACAddress=. Rules with unknown predicates or PermanentMACAddress= (when no
+// permanent MAC is supplied) are not treated as matches.
 // Returns true (fail-closed) when discovery was incomplete (#19908).
 func (m ExternalMatchSet) Matches(name, mac string) bool {
+	return m.MatchesWithPermMAC(name, mac, "")
+}
+
+// MatchesWithPermMAC reports whether a rule can be proven to match using
+// Name=, MACAddress= (evaluated against running mac), and
+// PermanentMACAddress= (evaluated against factory permMAC, #20693). Rules with
+// unknown predicates, or PermanentMACAddress= when permMAC is empty, are not
+// treated as strict matches. Returns true (fail-closed) when discovery was
+// incomplete (#19908).
+func (m ExternalMatchSet) MatchesWithPermMAC(name, mac, permMAC string) bool {
 	if m.incomplete {
 		return true
 	}
-	return m.matches(name, mac, false)
+	return m.matches(name, mac, permMAC, false)
 }
 
 // MatchesForApply conservatively preserves the durable protection Apply had
@@ -179,10 +190,19 @@ func (m ExternalMatchSet) Matches(name, mac string) bool {
 // preserved conservatively (#20516).
 // Returns true (fail-closed) when discovery was incomplete (#19908).
 func (m ExternalMatchSet) MatchesForApply(name, mac string) bool {
+	return m.MatchesForApplyWithPermMAC(name, mac, "")
+}
+
+// MatchesForApplyWithPermMAC is MatchesForApply with distinct running (mac)
+// and factory permanent (permMAC) identities (#20693). MACAddress= is evaluated
+// against mac and PermanentMACAddress= against permMAC; when permMAC is empty
+// (unavailable), PermanentMACAddress= falls back conservatively to true rather
+// than comparing against the running MAC.
+func (m ExternalMatchSet) MatchesForApplyWithPermMAC(name, mac, permMAC string) bool {
 	if m.incomplete {
 		return true
 	}
-	return m.matches(name, mac, true)
+	return m.matches(name, mac, permMAC, true)
 }
 
 // MatchesChildByName reports whether any external rule matches VLAN childName
@@ -197,6 +217,12 @@ func (m ExternalMatchSet) MatchesForApply(name, mac string) bool {
 // (Name=!ge-0-0-1, Name=* !ge-0-0-1) and parent-MAC-only rules.
 // Returns true (fail-closed) when discovery was incomplete (#19908).
 func (m ExternalMatchSet) MatchesChildByName(childName, parentName, mac string) bool {
+	return m.MatchesChildByNameWithPermMAC(childName, parentName, mac, "")
+}
+
+// MatchesChildByNameWithPermMAC is MatchesChildByName with an explicit
+// permanent MAC operand for PermanentMACAddress= predicates (#20693).
+func (m ExternalMatchSet) MatchesChildByNameWithPermMAC(childName, parentName, mac, permMAC string) bool {
 	if m.incomplete {
 		return true
 	}
@@ -216,6 +242,9 @@ func (m ExternalMatchSet) MatchesChildByName(childName, parentName, mac string) 
 		if rule.hasMAC && !externalMACAddressListMatches(rule.macPatterns, mac) {
 			continue
 		}
+		if rule.hasPermMAC && permMAC != "" && !externalMACAddressListMatches(rule.permMACPatterns, permMAC) {
+			continue
+		}
 		return true
 	}
 	return false
@@ -233,7 +262,7 @@ func externalPatternListHasChildSpecificPositive(patterns []string, childName, p
 	return false
 }
 
-func (m ExternalMatchSet) matches(name, mac string, allowUnknown bool) bool {
+func (m ExternalMatchSet) matches(name, mac, permMAC string, allowUnknown bool) bool {
 	for _, rule := range m.rules {
 		if (rule.unsupported || rule.hasType) && !allowUnknown {
 			continue
@@ -255,8 +284,16 @@ func (m ExternalMatchSet) matches(name, mac string, allowUnknown bool) bool {
 		if rule.hasMAC && !externalMACAddressListMatches(rule.macPatterns, mac) {
 			continue
 		}
-		if rule.hasPermMAC && mac != "" && !externalMACAddressListMatches(rule.permMACPatterns, mac) {
-			continue
+		if rule.hasPermMAC {
+			if permMAC == "" {
+				// Permanent MAC unavailable: strict Matches cannot prove a
+				// match, while MatchesForApply stays conservative (#20693).
+				if !allowUnknown {
+					continue
+				}
+			} else if !externalMACAddressListMatches(rule.permMACPatterns, permMAC) {
+				continue
+			}
 		}
 		return true
 	}
@@ -439,7 +476,7 @@ func FindExternallyManagedErr(dir string) (ExternalMatchSet, error) {
 			}
 		}
 		rule.hasValidUnknown = len(unknownKeys) > 0
-		rule.unsupported = invalidMACUnsupported || rule.hasValidUnknown || rule.hasPermMAC
+		rule.unsupported = invalidMACUnsupported || rule.hasValidUnknown
 		// Drop only rules whose effective [Match] has zero valid predicates
 		// (#14593). Rules using Type=, PermanentMACAddress=, or recognized
 		// unparsed systemd [Match] keys (Driver=, Path=, Kind=, Property=,

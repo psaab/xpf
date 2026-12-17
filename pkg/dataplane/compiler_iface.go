@@ -2814,16 +2814,18 @@ func stripUnmanagedInterfaces(
 			}
 			continue
 		}
-		if externalNetwork.Matches(name, mac) {
+		permMAC := linkPermMAC(nl)
+		if externalNetwork.MatchesWithPermMAC(name, mac, permMAC) {
 			slog.Debug("leaving externally managed interface untouched", "name", name)
 			continue
 		}
 
 		seen[name] = true
 		result.ManagedInterfaces = append(result.ManagedInterfaces, networkd.InterfaceConfig{
-			Name:       name,
-			MACAddress: mac,
-			Unmanaged:  true,
+			Name:                name,
+			MACAddress:          mac,
+			PermanentMACAddress: permMAC,
+			Unmanaged:           true,
 		})
 
 		// Bring down and remove all non-link-local addresses immediately.
@@ -2843,6 +2845,15 @@ func stripUnmanagedInterfaces(
 			slog.Info("brought down unmanaged interface", "name", name)
 		}
 	}
+}
+
+// linkPermMAC returns the netlink-reported permanent (factory) MAC address for
+// nl, or "" when unavailable (virtual devices or older kernels, #20693).
+func linkPermMAC(nl netlink.Link) string {
+	if nl == nil || nl.Attrs() == nil || len(nl.Attrs().PermHWAddr) == 0 {
+		return ""
+	}
+	return nl.Attrs().PermHWAddr.String()
 }
 
 // applyTunnelHostInbound auto-adds HOST_INBOUND_GRE to any security zone
