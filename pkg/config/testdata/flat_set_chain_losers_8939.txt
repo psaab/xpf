@@ -1,5 +1,8 @@
-# counts: losers=13 walked=139 vacuous=51 unmeasured=136 pre-rejected=2
-# collector reach: 474 containers walked, 202 reached the census (163 dropped: no eligible leaf, 109 dropped: only one)
+# counts: losers=16 walked=162 vacuous=74 unmeasured=200 pre-rejected=2
+# collector reach: 591 containers walked, 272 reached the census (187 dropped: no eligible leaf, 132 dropped: only one)
+bridge-domains wname bridge-options  [mac-table-aging-time | mac-table-size]  total  OPERATOR
+interfaces wname aggregated-ether-options lacp  [active | passive | periodic]  total  OPERATOR
+interfaces wname aggregated-ether-options lacp  [active | passive]  total  OPERATOR
 security  [authentication-source | device-information]  total  OPERATOR
 security alg dns  [disable | doctoring | maximum-message-length]  partial(descent-shaped)  OPERATOR
 security alg sip  [application-screen | bulk-call-mode | c-timeout]  total  OPERATOR

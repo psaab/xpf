@@ -267,87 +267,105 @@ type flatSetCollectorReach struct {
 var flatSetReach flatSetCollectorReach
 
 func flatSetChainPairs() []flatSetChainRow {
-	flatSetReach = flatSetCollectorReach{}
+	rows, reach := collectFlatSetChainPairs(setSchema)
+	flatSetReach = reach
+	return rows
+}
+
+// collectFlatSetChainPairs walks a schema tree up to depth 6, excluding the
+// root `groups` container while traversing wildcard children independently of
+// whether a parent also declares direct children (#20759).
+func collectFlatSetChainPairs(root *schemaNode) ([]flatSetChainRow, flatSetCollectorReach) {
+	var reach flatSetCollectorReach
 	var out []flatSetChainRow
 	seen := map[string]bool{}
 	var walk func(path []string, n *schemaNode, depth int)
 	walk = func(path []string, n *schemaNode, depth int) {
-		if depth > 6 || n == nil || n.children == nil {
+		if depth > 6 || n == nil || (n.children == nil && n.wildcard == nil) {
 			return
 		}
-		var leaves []flatSetLeaf
-		for k, c := range n.children {
-			if c != nil && c.children == nil && c.wildcard == nil && !c.multi {
-				lf := flatSetLeaf{name: k, args: c.args, placeholder: c.placeholder}
-				if len(c.valueExamples) > 0 {
-					lf.example = c.valueExamples[0]
-				}
-				leaves = append(leaves, lf)
-			}
-		}
-		sort.Slice(leaves, func(i, j int) bool { return leaves[i].name < leaves[j].name })
-		if key := strings.Join(path, " "); !seen["reach:"+key] {
-			seen["reach:"+key] = true
-			flatSetReach.visited++
-			switch len(leaves) {
-			case 0:
-				flatSetReach.zeroLeaf++
-			case 1:
-				flatSetReach.oneLeaf++
-			default:
-				flatSetReach.reached++
-			}
-		}
-		if len(leaves) >= 2 {
-			if key := strings.Join(path, " "); !seen[key] {
-				seen[key] = true
-				// BOTH WIDTHS, and the reason is a measured coverage loss.
-				//
-				// Two leaves cannot discriminate the correct fix from a
-				// recursive descent (a descent passes at two and drops the
-				// third), so #9078 widened this to three. But widening MOVED
-				// containers out of the measured population: `security ike
-				// gateway` and `security ipsec gateway` were two-leaf losers,
-				// and at three leaves they fall into the unmeasured/vacuous
-				// buckets -- so a real fix to both changed the loser list by
-				// exactly nothing. Verified by taking that fix onto this
-				// ratchet: the fixture came back byte-identical, 34 before and
-				// 34 after, while `vacuous` moved 42->44.
-				//
-				// So neither width alone is the instrument. Two leaves has the
-				// coverage; three leaves has the discrimination. Emitting both
-				// keeps each container's total-loss row AND, where a third
-				// eligible leaf exists, the row that a descent-shaped fix
-				// cannot clear.
-				cp := append([]string{}, path...)
-				out = append(out, flatSetChainRow{cp, append([]flatSetLeaf{}, leaves[:2]...)})
-				if len(leaves) >= 3 {
-					out = append(out, flatSetChainRow{cp, append([]flatSetLeaf{}, leaves[:3]...)})
+		if n.children != nil {
+			var leaves []flatSetLeaf
+			for k, c := range n.children {
+				if c != nil && c.children == nil && c.wildcard == nil && !c.multi {
+					lf := flatSetLeaf{name: k, args: c.args, placeholder: c.placeholder}
+					if len(c.valueExamples) > 0 {
+						lf.example = c.valueExamples[0]
+					}
+					leaves = append(leaves, lf)
 				}
 			}
-		}
-		var keys []string
-		for k := range n.children {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			c := n.children[k]
-			if c == nil || c.children == nil {
-				continue
+			sort.Slice(leaves, func(i, j int) bool { return leaves[i].name < leaves[j].name })
+			if key := strings.Join(path, " "); !seen["reach:"+key] {
+				seen["reach:"+key] = true
+				reach.visited++
+				switch len(leaves) {
+				case 0:
+					reach.zeroLeaf++
+				case 1:
+					reach.oneLeaf++
+				default:
+					reach.reached++
+				}
 			}
-			np := append(append([]string{}, path...), k)
-			for i := 0; i < c.args; i++ {
-				np = append(np, "arg1")
+			if len(leaves) >= 2 {
+				if key := strings.Join(path, " "); !seen[key] {
+					seen[key] = true
+					// BOTH WIDTHS, and the reason is a measured coverage loss.
+					//
+					// Two leaves cannot discriminate the correct fix from a
+					// recursive descent (a descent passes at two and drops the
+					// third), so #9078 widened this to three. But widening MOVED
+					// containers out of the measured population: `security ike
+					// gateway` and `security ipsec gateway` were two-leaf losers,
+					// and at three leaves they fall into the unmeasured/vacuous
+					// buckets -- so a real fix to both changed the loser list by
+					// exactly nothing. Verified by taking that fix onto this
+					// ratchet: the fixture came back byte-identical, 34 before and
+					// 34 after, while `vacuous` moved 42->44.
+					//
+					// So neither width alone is the instrument. Two leaves has the
+					// coverage; three leaves has the discrimination. Emitting both
+					// keeps each container's total-loss row AND, where a third
+					// eligible leaf exists, the row that a descent-shaped fix
+					// cannot clear.
+					cp := append([]string{}, path...)
+					out = append(out, flatSetChainRow{cp, append([]flatSetLeaf{}, leaves[:2]...)})
+					if len(leaves) >= 3 {
+						out = append(out, flatSetChainRow{cp, append([]flatSetLeaf{}, leaves[:3]...)})
+					}
+				}
 			}
-			walk(np, c, depth+1)
-			if c.wildcard != nil {
-				walk(append(append([]string{}, np...), "wname"), c.wildcard, depth+1)
+			var keys []string
+			for k := range n.children {
+				keys = append(keys, k)
 			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				if depth == 0 && k == "groups" {
+					continue
+				}
+				c := n.children[k]
+				if c == nil || (c.children == nil && c.wildcard == nil) {
+					continue
+				}
+				np := append(append([]string{}, path...), k)
+				for i := 0; i < c.args; i++ {
+					np = append(np, "arg1")
+				}
+				if c.children != nil {
+					walk(np, c, depth+1)
+				}
+				if c.wildcard != nil {
+					walk(append(append([]string{}, np...), "wname"), c.wildcard, depth+1)
+				}
+			}
+		} else if n.wildcard != nil {
+			walk(append(append([]string{}, path...), "wname"), n.wildcard, depth+1)
 		}
 	}
-	walk(nil, setSchema, 0)
-	return out
+	walk(nil, root, 0)
+	return out, reach
 }
 
 // flatSetAdmitted reports whether the CLOSED-WORLD typed-leaf gate accepts
@@ -572,9 +590,16 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 	empty, _ := flatSetCompile(nil)
 	var losers []string
 	var preRejected []string
+	var manifestRows []flatSetManifestRow
 	var walked, vacuous, unmeasured int
 	for _, p := range flatSetChainPairs() {
 		cont, leaves := p.container, p.leaves
+		leafNames := make([]string, 0, len(leaves))
+		for _, lf := range leaves {
+			leafNames = append(leafNames, lf.name)
+		}
+		rowPath := strings.Join(cont, " ")
+		rowLeaves := strings.Join(leafNames, " | ")
 		// #11445: the inet6 output source-address candidate needs an IPv6 value;
 		// generic address synthesis defaults to IPv4 and the strict family gate
 		// would otherwise make this valid chain-walk probe unmeasured.
@@ -721,6 +746,33 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 				contextPrefixLen += len(ctxLines)
 			}
 		}
+		// #20759: strict VXLAN compilation requires a valid VNI and a local
+		// source-address/source-interface. Supply missing required context
+		// outside the measured leaf window so `bridge-domains wname vxlan`
+		// probes measure chain-walk behavior rather than failing VNI validation.
+		if len(cont) == 3 && cont[0] == "bridge-domains" && cont[2] == "vxlan" {
+			hasVNI, hasSrc := false, false
+			for _, lf := range leaves {
+				switch lf.name {
+				case "vni":
+					hasVNI = true
+				case "source-address", "source-interface":
+					hasSrc = true
+				}
+			}
+			var ctxLines []string
+			if !hasVNI {
+				ctxLines = append(ctxLines, base+" vni 100")
+			}
+			if !hasSrc {
+				ctxLines = append(ctxLines, base+" source-address 192.0.2.1")
+			}
+			if len(ctxLines) > 0 {
+				packedLines = append(append([]string(nil), ctxLines...), packedLines...)
+				splitLines = append(append([]string(nil), ctxLines...), splitLines...)
+				contextPrefixLen += len(ctxLines)
+			}
+		}
 		packed, ep := flatSetCompile(packedLines)
 		split, es := flatSetCompile(splitLines)
 		if ep != nil || es != nil || packed == nil || split == nil {
@@ -746,21 +798,20 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 					t.Fatalf("reject flag chain %q lacks a tolerant warning for %q: %v",
 						strings.Join(cont, " "), leaves[1].name, lenient.Warnings)
 				}
-				names := make([]string, 0, len(leaves))
-				for _, leaf := range leaves {
-					names = append(names, leaf.name)
-				}
-				preRejected = append(preRejected, strings.Join(cont, " ")+"  ["+
-					strings.Join(names, " | ")+"]  strict-rejected by #11355, tolerant-warned")
+				preRejected = append(preRejected, rowPath+"  ["+
+					rowLeaves+"]  strict-rejected by #11355, tolerant-warned")
+				manifestRows = append(manifestRows, flatSetManifestRow{path: rowPath, leaves: rowLeaves, verdict: "pre-rejected"})
 				continue
 			}
 			unmeasured++
+			manifestRows = append(manifestRows, flatSetManifestRow{path: rowPath, leaves: rowLeaves, verdict: "unmeasured"})
 			continue
 		}
 		if reflect.DeepEqual(packed, split) {
 			// VACUITY CONTROL 1: both empty proves nothing about walking.
 			if empty != nil && reflect.DeepEqual(packed, empty) {
 				vacuous++
+				manifestRows = append(manifestRows, flatSetManifestRow{path: rowPath, leaves: rowLeaves, verdict: "vacuous"})
 				continue
 			}
 			// VACUITY CONTROL 2, and it is the one that matters at three
@@ -780,15 +831,13 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 			if prev, e := flatSetCompile(splitLines[:len(splitLines)-1]); e == nil &&
 				prev != nil && reflect.DeepEqual(split, prev) {
 				vacuous++
+				manifestRows = append(manifestRows, flatSetManifestRow{path: rowPath, leaves: rowLeaves, verdict: "vacuous"})
 				continue
 			}
 			walked++
+			manifestRows = append(manifestRows, flatSetManifestRow{path: rowPath, leaves: rowLeaves, verdict: "walked"})
 			if os.Getenv("SHOW_WALKED_8939") != "" {
-				wn := make([]string, 0, len(leaves))
-				for _, lf := range leaves {
-					wn = append(wn, lf.name)
-				}
-				fmt.Printf("WALKED %s [%s]\n", strings.Join(cont, " "), strings.Join(wn, " | "))
+				fmt.Printf("WALKED %s [%s]\n", rowPath, rowLeaves)
 			}
 			continue
 		}
@@ -805,18 +854,19 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 				kind = "partial(descent-shaped)"
 			}
 		}
-		names := make([]string, 0, len(leaves))
-		for _, lf := range leaves {
-			names = append(names, lf.name)
-		}
 		// #9088: the ADMISSION CHANNEL, because a row an operator can type is
 		// a different defect from one only boot and HA sync can reach.
 		channel := "lenient-only"
 		if flatSetAdmittedAnyOrder(base, leaves) {
 			channel = "OPERATOR"
 		}
-		losers = append(losers, strings.Join(cont, " ")+"  ["+
-			strings.Join(names, " | ")+"]  "+kind+"  "+channel)
+		losers = append(losers, rowPath+"  ["+
+			rowLeaves+"]  "+kind+"  "+channel)
+		manifestRows = append(manifestRows, flatSetManifestRow{
+			path:    rowPath,
+			leaves:  rowLeaves,
+			verdict: "loser:" + kind + ":" + channel,
+		})
 	}
 	sort.Strings(losers)
 	sort.Strings(preRejected)
@@ -873,12 +923,16 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 		flatSetReach.zeroLeaf, flatSetReach.oneLeaf) +
 		strings.Join(losers, "\n") + "\n# pre-rejected #11355 strict-error/tolerant-warning:\n" +
 		strings.Join(preRejected, "\n") + "\n"
+	gotManifest := formatFlatSetManifest8939(manifestRows)
 	if os.Getenv("UPDATE_8939") != "" {
 		if err := os.WriteFile(flatSetChainFixture, []byte(got), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("updated %s (%d losers, %d walked, %d vacuous, %d unmeasured)",
-			flatSetChainFixture, len(losers), walked, vacuous, unmeasured)
+		if err := os.WriteFile(flatSetChainManifestFixture, []byte(gotManifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("updated %s and %s (%d losers, %d walked, %d vacuous, %d unmeasured)",
+			flatSetChainFixture, flatSetChainManifestFixture, len(losers), walked, vacuous, unmeasured)
 		return
 	}
 	wantB, err := os.ReadFile(flatSetChainFixture)
@@ -894,6 +948,15 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 			"second leaf with no error, and `show configuration` still renders what\n"+
 			"the operator typed.\n\ndiff:\n%s",
 			len(losers), walked, vacuous, unmeasured, flatSetDiff(string(wantB), got))
+	}
+	wantManifestB, err := os.ReadFile(flatSetChainManifestFixture)
+	if err != nil {
+		t.Fatalf("read %s: %v (regenerate with UPDATE_8939=1)", flatSetChainManifestFixture, err)
+	}
+	if string(wantManifestB) != gotManifest {
+		t.Errorf("the #8939/#20929 per-row flat-set manifest MOVED (catches balanced walked<->unmeasured swaps).\n"+
+			"regenerate with UPDATE_8939=1 and name the change in the commit.\n\ndiff:\n%s",
+			flatSetManifestDiff(string(wantManifestB), gotManifest))
 	}
 	// THIS FLOOR WAS WRONG AND FIRING IT IS HOW I FOUND OUT. It read
 	// `walked < 20`, on the belief -- published in PR #8999 and on #8939 --

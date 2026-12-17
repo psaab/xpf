@@ -1,0 +1,454 @@
+applications application arg1  [alg | description]  walked
+applications application arg1  [alg | description | destination-port]  walked
+bridge-domains wname  [bvi-mac | domain-type]  unmeasured
+bridge-domains wname  [bvi-mac | domain-type | input-filter]  unmeasured
+bridge-domains wname bridge-options  [mac-table-aging-time | mac-table-size]  loser:total:OPERATOR
+bridge-domains wname bridge-options static-mac arg1  [interface | vlan-id]  unmeasured
+bridge-domains wname vxlan  [dst-port | ingress-node-replication]  walked
+bridge-domains wname vxlan  [dst-port | ingress-node-replication | source-address]  walked
+chassis cluster  [additional-authentication-key | authentication-key]  unmeasured
+chassis cluster  [additional-authentication-key | authentication-key | cluster-id]  unmeasured
+chassis cluster redundancy-group arg1  [allow-degraded-routing-takeover | gratuitous-arp-count]  unmeasured
+chassis cluster redundancy-group arg1  [allow-degraded-routing-takeover | gratuitous-arp-count | interface-monitor]  unmeasured
+chassis cluster redundancy-group arg1 ip-monitoring  [global-threshold | global-weight]  unmeasured
+chassis cluster redundancy-group arg1 ip-monitoring family inet wname  [interface | secondary-ip-address]  unmeasured
+chassis cluster redundancy-group arg1 ip-monitoring family inet wname  [interface | secondary-ip-address | weight]  unmeasured
+chassis device-map interface arg1  [key | mac]  walked
+chassis device-map interface arg1  [key | mac | pci]  walked
+class-of-service fairness rss-expectation interface arg1 queue arg1  [active-workers | any]  unmeasured
+class-of-service fairness rss-expectation interface arg1 queue arg1  [active-workers | any | at-least-active-workers]  unmeasured
+class-of-service interfaces arg1  [output-traffic-control-profile | priority-low-min-share]  unmeasured
+class-of-service interfaces arg1  [output-traffic-control-profile | priority-low-min-share | scheduler-map]  unmeasured
+class-of-service interfaces arg1 classifiers  [dscp | ieee-802.1]  unmeasured
+class-of-service interfaces arg1 classifiers  [dscp | ieee-802.1 | inet-precedence]  unmeasured
+class-of-service interfaces arg1 oversubscription-policy  [guarantee-rate | proportional]  vacuous
+class-of-service interfaces arg1 rewrite-rules  [dscp | ieee-802.1]  unmeasured
+class-of-service interfaces arg1 unit arg1  [output-traffic-control-profile | priority-low-min-share]  unmeasured
+class-of-service interfaces arg1 unit arg1  [output-traffic-control-profile | priority-low-min-share | scheduler-map]  unmeasured
+class-of-service interfaces arg1 unit arg1 classifiers  [dscp | ieee-802.1]  unmeasured
+class-of-service interfaces arg1 unit arg1 classifiers  [dscp | ieee-802.1 | inet-precedence]  unmeasured
+class-of-service interfaces arg1 unit arg1 oversubscription-policy  [guarantee-rate | proportional]  unmeasured
+class-of-service interfaces arg1 unit arg1 rewrite-rules  [dscp | ieee-802.1]  unmeasured
+class-of-service schedulers arg1  [codel-target | equal-flow-enforcement]  unmeasured
+class-of-service schedulers arg1  [codel-target | equal-flow-enforcement | equal-flow-target-policy]  unmeasured
+class-of-service schedulers arg1 transmit-rate arg1  [exact | percent]  vacuous
+class-of-service schedulers arg1 transmit-rate arg1  [exact | percent | remainder]  walked
+class-of-service traffic-control-profiles arg1  [delay-buffer-rate | guaranteed-rate]  walked
+class-of-service traffic-control-profiles arg1  [delay-buffer-rate | guaranteed-rate | scheduler-map]  walked
+event-options policy arg1  [attributes-match | events]  unmeasured
+event-options policy arg1  [attributes-match | events | plant-class]  unmeasured
+firewall family any filter arg1 term arg1 then  [accept | count]  walked
+firewall family any filter arg1 term arg1 then  [accept | count | discard]  unmeasured
+firewall family bridge filter arg1 term arg1 then  [accept | count]  walked
+firewall family bridge filter arg1 term arg1 then  [accept | count | discard]  unmeasured
+firewall family ethernet-switching filter arg1 term arg1 then  [accept | count]  walked
+firewall family ethernet-switching filter arg1 term arg1 then  [accept | count | discard]  unmeasured
+firewall family inet filter arg1 term arg1 then  [accept | count]  walked
+firewall family inet filter arg1 term arg1 then  [accept | count | discard]  unmeasured
+firewall family inet6 filter arg1 term arg1 then  [accept | count]  walked
+firewall family inet6 filter arg1 term arg1 then  [accept | count | discard]  unmeasured
+firewall filter arg1 term arg1 from flexible-match-range range arg1  [bit-length | byte-offset]  unmeasured
+firewall filter arg1 term arg1 from flexible-match-range range arg1  [bit-length | byte-offset | match-mask]  unmeasured
+firewall filter arg1 term arg1 then  [accept | count]  walked
+firewall filter arg1 term arg1 then  [accept | count | discard]  unmeasured
+firewall filter arg1 term arg1 then reject  [administratively-prohibited | bad-host-tos]  pre-rejected
+firewall filter arg1 term arg1 then reject  [administratively-prohibited | bad-host-tos | bad-network-tos]  pre-rejected
+firewall policer arg1 if-exceeding  [bandwidth-limit | burst-packets]  unmeasured
+firewall policer arg1 if-exceeding  [bandwidth-limit | burst-packets | burst-size-limit]  unmeasured
+firewall policer arg1 then  [discard | dscp]  unmeasured
+firewall policer arg1 then  [discard | dscp | forwarding-class]  unmeasured
+firewall three-color-policer arg1 single-rate  [color-aware | color-blind]  unmeasured
+firewall three-color-policer arg1 single-rate  [color-aware | color-blind | committed-burst-size]  unmeasured
+firewall three-color-policer arg1 then  [discard | forwarding-class]  unmeasured
+firewall three-color-policer arg1 then  [discard | forwarding-class | loss-priority]  unmeasured
+firewall three-color-policer arg1 two-rate  [color-aware | color-blind]  unmeasured
+firewall three-color-policer arg1 two-rate  [color-aware | color-blind | committed-burst-size]  unmeasured
+forwarding-options dhcp-relay  [active-server-group | server-group]  unmeasured
+forwarding-options dhcp-relay dhcpv6  [active-server-group | relay-agent-interface-id]  unmeasured
+forwarding-options dhcp-relay dhcpv6  [active-server-group | relay-agent-interface-id | server-group]  unmeasured
+forwarding-options dhcp-relay dhcpv6 group arg1  [active-server-group | relay-agent-interface-id]  unmeasured
+forwarding-options dhcp-relay group arg1 overrides  [always-broadcast | forward-only]  unmeasured
+forwarding-options dhcp-relay group arg1 overrides  [always-broadcast | forward-only | maximum-hop-count]  unmeasured
+forwarding-options forwarding-group arg1  [bgp-eligibility | degraded-weight]  walked
+forwarding-options forwarding-group arg1  [bgp-eligibility | degraded-weight | fallback]  walked
+forwarding-options forwarding-group arg1 member arg1  [bgp-neighbor | drain]  unmeasured
+forwarding-options forwarding-group arg1 member arg1  [bgp-neighbor | drain | interface]  unmeasured
+forwarding-options forwarding-policy arg1 term arg1 then  [fib | forwarding-group]  unmeasured
+forwarding-options sampling instance arg1 family inet output  [inline-jflow | source-address]  walked
+forwarding-options sampling instance arg1 family inet6 output  [inline-jflow | source-address]  walked
+interfaces wname  [bandwidth | description]  walked
+interfaces wname  [bandwidth | description | disable]  walked
+interfaces wname aggregated-ether-options  [link-speed | minimum-links]  walked
+interfaces wname aggregated-ether-options lacp  [active | passive]  loser:total:OPERATOR
+interfaces wname aggregated-ether-options lacp  [active | passive | periodic]  loser:total:OPERATOR
+interfaces wname gigether-options  [802.3ad | redundant-parent]  unmeasured
+interfaces wname tailscale  [accept-routes | advertise-exit-node]  walked
+interfaces wname tailscale  [accept-routes | advertise-exit-node | auth-key]  walked
+interfaces wname tunnel  [clear-dont-fragment-bit | destination]  walked
+interfaces wname tunnel  [clear-dont-fragment-bit | destination | keepalive]  vacuous
+interfaces wname tunnel wireguard  [listen-port | private-key]  walked
+interfaces wname tunnel wireguard  [listen-port | private-key | private-key-file]  unmeasured
+interfaces wname tunnel wireguard peer arg1  [endpoint | persistent-keepalive]  walked
+interfaces wname tunnel wireguard peer arg1  [endpoint | persistent-keepalive | preshared-key]  walked
+interfaces wname unit arg1  [description | disable]  unmeasured
+interfaces wname unit arg1  [description | disable | encapsulation]  unmeasured
+interfaces wname unit arg1 family bridge  [interface-mode | native-vlan-id]  unmeasured
+interfaces wname unit arg1 family bridge  [interface-mode | native-vlan-id | port-mode]  unmeasured
+interfaces wname unit arg1 family bridge filter  [input | output]  unmeasured
+interfaces wname unit arg1 family bridge vlan-rewrite  [pop | push]  unmeasured
+interfaces wname unit arg1 family bridge vlan-rewrite  [pop | push | swap]  unmeasured
+interfaces wname unit arg1 family ethernet-switching  [interface-mode | native-vlan-id]  unmeasured
+interfaces wname unit arg1 family ethernet-switching  [interface-mode | native-vlan-id | port-mode]  unmeasured
+interfaces wname unit arg1 family ethernet-switching filter  [input | output]  unmeasured
+interfaces wname unit arg1 family ethernet-switching vlan-rewrite  [pop | push]  unmeasured
+interfaces wname unit arg1 family ethernet-switching vlan-rewrite  [pop | push | swap]  unmeasured
+interfaces wname unit arg1 family inet  [mtu | targeted-broadcast]  unmeasured
+interfaces wname unit arg1 family inet  [mtu | targeted-broadcast | unnumbered-address]  unmeasured
+interfaces wname unit arg1 family inet address arg1  [preferred | primary]  unmeasured
+interfaces wname unit arg1 family inet address arg1 vrrp-group arg1  [accept-data | advertise-interval]  unmeasured
+interfaces wname unit arg1 family inet address arg1 vrrp-group arg1  [accept-data | advertise-interval | authentication-key]  unmeasured
+interfaces wname unit arg1 family inet dhcp  [force-discover | lease-time]  unmeasured
+interfaces wname unit arg1 family inet dhcp  [force-discover | lease-time | retransmission-attempt]  unmeasured
+interfaces wname unit arg1 family inet dynamic-dns  [address-source | hostname]  unmeasured
+interfaces wname unit arg1 family inet dynamic-dns  [address-source | hostname | provider]  unmeasured
+interfaces wname unit arg1 family inet filter  [input | output]  unmeasured
+interfaces wname unit arg1 family inet sampling  [input | output]  unmeasured
+interfaces wname unit arg1 family inet6  [dad-disable | dhcpv6]  unmeasured
+interfaces wname unit arg1 family inet6  [dad-disable | dhcpv6 | mtu]  unmeasured
+interfaces wname unit arg1 family inet6 address arg1  [preferred | primary]  unmeasured
+interfaces wname unit arg1 family inet6 address arg1 vrrp-group arg1  [accept-data | advertise-interval]  unmeasured
+interfaces wname unit arg1 family inet6 address arg1 vrrp-group arg1  [accept-data | advertise-interval | authentication-key]  unmeasured
+interfaces wname unit arg1 family inet6 address arg1 vrrp-inet6-group arg1  [accept-data | advertise-interval]  unmeasured
+interfaces wname unit arg1 family inet6 address arg1 vrrp-inet6-group arg1  [accept-data | advertise-interval | authentication-key]  unmeasured
+interfaces wname unit arg1 family inet6 dhcpv6-client prefix-delegating  [preferred-prefix-length | sub-prefix-length]  unmeasured
+interfaces wname unit arg1 family inet6 dynamic-dns  [address-source | hostname]  unmeasured
+interfaces wname unit arg1 family inet6 dynamic-dns  [address-source | hostname | provider]  unmeasured
+interfaces wname unit arg1 family inet6 filter  [input | output]  unmeasured
+interfaces wname unit arg1 family inet6 sampling  [input | output]  unmeasured
+interfaces wname unit arg1 tunnel  [clear-dont-fragment-bit | destination]  unmeasured
+interfaces wname unit arg1 tunnel  [clear-dont-fragment-bit | destination | keepalive]  unmeasured
+interfaces wname unit arg1 tunnel wireguard  [listen-port | private-key]  unmeasured
+interfaces wname unit arg1 tunnel wireguard  [listen-port | private-key | private-key-file]  unmeasured
+interfaces wname unit arg1 tunnel wireguard peer arg1  [endpoint | persistent-keepalive]  unmeasured
+interfaces wname unit arg1 tunnel wireguard peer arg1  [endpoint | persistent-keepalive | preshared-key]  unmeasured
+mpls label-route arg1  [exp | payload]  unmeasured
+mpls label-route arg1  [exp | payload | php]  unmeasured
+mpls label-switched-path arg1  [interface | next-hop]  walked
+mpls label-switched-path arg1  [interface | next-hop | to]  walked
+policy-options policy-statement arg1 term arg1 then  [accept | load-balance]  walked
+policy-options policy-statement arg1 term arg1 then  [accept | load-balance | local-preference]  walked
+policy-options policy-statement arg1 then  [accept | load-balance]  walked
+policy-options policy-statement arg1 then  [accept | load-balance | local-preference]  walked
+protocols bgp  [authentication-algorithm | authentication-key]  vacuous
+protocols bgp  [authentication-algorithm | authentication-key | authentication-key-chain]  walked
+protocols bgp damping  [half-life | max-suppress]  vacuous
+protocols bgp damping  [half-life | max-suppress | reuse]  vacuous
+protocols bgp group arg1  [authentication-algorithm | authentication-key]  vacuous
+protocols bgp group arg1  [authentication-algorithm | authentication-key | authentication-key-chain]  walked
+protocols bgp group arg1 bfd-liveness-detection  [minimum-interval | multiplier]  vacuous
+protocols bgp group arg1 multihop arg1  [no-nexthop-change | ttl]  vacuous
+protocols bgp group arg1 neighbor arg1  [authentication-algorithm | authentication-key]  unmeasured
+protocols bgp group arg1 neighbor arg1  [authentication-algorithm | authentication-key | authentication-key-chain]  unmeasured
+protocols bgp group arg1 neighbor arg1 bfd-liveness-detection  [minimum-interval | multiplier]  unmeasured
+protocols bgp group arg1 neighbor arg1 multihop arg1  [no-nexthop-change | ttl]  unmeasured
+protocols bgp multihop arg1  [no-nexthop-change | ttl]  vacuous
+protocols bgp multipath  [ibgp | multiple-as]  walked
+protocols evpn  [default-gateway | encapsulation]  unmeasured
+protocols evpn  [default-gateway | encapsulation | multicast-mode]  unmeasured
+protocols isis  [authentication-key | authentication-type]  walked
+protocols isis  [authentication-key | authentication-type | disable]  walked
+protocols isis interface arg1  [authentication-key | authentication-type]  unmeasured
+protocols isis interface arg1  [authentication-key | authentication-type | disable]  walked
+protocols isis interface arg1 bfd-liveness-detection  [minimum-interval | multiplier]  unmeasured
+protocols lldp  [disable | hold-multiplier]  vacuous
+protocols lldp  [disable | hold-multiplier | transmit-interval]  vacuous
+protocols mpls label-route arg1  [exp | payload]  unmeasured
+protocols mpls label-route arg1  [exp | payload | php]  unmeasured
+protocols mpls label-switched-path arg1  [interface | next-hop]  walked
+protocols mpls label-switched-path arg1  [interface | next-hop | to]  walked
+protocols ospf  [disable | passive]  walked
+protocols ospf  [disable | passive | reference-bandwidth]  walked
+protocols ospf area arg1 interface arg1  [authentication-key | authentication-type]  vacuous
+protocols ospf area arg1 interface arg1  [authentication-key | authentication-type | cost]  vacuous
+protocols ospf area arg1 interface arg1 bfd-liveness-detection  [minimum-interval | multiplier]  vacuous
+protocols ospf area arg1 virtual-link arg1  [authentication-key | authentication-type]  vacuous
+protocols ospf area arg1 virtual-link arg1  [authentication-key | authentication-type | ipsec-sa]  vacuous
+protocols ospf3  [disable | router-id]  unmeasured
+protocols ospf3 area arg1 interface arg1  [authentication-key | authentication-type]  vacuous
+protocols ospf3 area arg1 interface arg1  [authentication-key | authentication-type | cost]  vacuous
+protocols ospf3 area arg1 interface arg1 bfd-liveness-detection  [minimum-interval | multiplier]  vacuous
+protocols rip  [authentication-key | authentication-type]  walked
+protocols rip  [authentication-key | authentication-type | disable]  walked
+protocols router-advertisement interface arg1  [default-lifetime | link-mtu]  walked
+protocols router-advertisement interface arg1  [default-lifetime | link-mtu | managed-configuration]  walked
+protocols router-advertisement interface arg1 prefix arg1  [autonomous | no-autonomous]  walked
+protocols router-advertisement interface arg1 prefix arg1  [autonomous | no-autonomous | no-onlink]  walked
+routing-instances wname  [description | instance-type]  walked
+routing-instances wname  [description | instance-type | route-distinguisher]  walked
+routing-instances wname interface-routes rib-group  [inet | inet6]  unmeasured
+routing-instances wname protocols bgp  [authentication-algorithm | authentication-key]  vacuous
+routing-instances wname protocols bgp  [authentication-algorithm | authentication-key | authentication-key-chain]  walked
+routing-instances wname protocols bgp damping  [half-life | max-suppress]  vacuous
+routing-instances wname protocols bgp damping  [half-life | max-suppress | reuse]  vacuous
+routing-instances wname protocols bgp group arg1  [authentication-algorithm | authentication-key]  vacuous
+routing-instances wname protocols bgp group arg1  [authentication-algorithm | authentication-key | authentication-key-chain]  walked
+routing-instances wname protocols bgp group arg1 bfd-liveness-detection  [minimum-interval | multiplier]  vacuous
+routing-instances wname protocols bgp group arg1 multihop arg1  [no-nexthop-change | ttl]  vacuous
+routing-instances wname protocols bgp group arg1 neighbor arg1  [authentication-algorithm | authentication-key]  unmeasured
+routing-instances wname protocols bgp group arg1 neighbor arg1  [authentication-algorithm | authentication-key | authentication-key-chain]  unmeasured
+routing-instances wname protocols bgp group arg1 neighbor arg1 bfd-liveness-detection  [minimum-interval | multiplier]  unmeasured
+routing-instances wname protocols bgp group arg1 neighbor arg1 multihop arg1  [no-nexthop-change | ttl]  unmeasured
+routing-instances wname protocols bgp multihop arg1  [no-nexthop-change | ttl]  vacuous
+routing-instances wname protocols bgp multipath  [ibgp | multiple-as]  walked
+routing-instances wname protocols isis  [authentication-key | authentication-type]  walked
+routing-instances wname protocols isis  [authentication-key | authentication-type | disable]  walked
+routing-instances wname protocols isis interface arg1  [authentication-key | authentication-type]  unmeasured
+routing-instances wname protocols isis interface arg1  [authentication-key | authentication-type | disable]  walked
+routing-instances wname protocols isis interface arg1 bfd-liveness-detection  [minimum-interval | multiplier]  unmeasured
+routing-instances wname protocols ospf  [disable | passive]  walked
+routing-instances wname protocols ospf  [disable | passive | reference-bandwidth]  walked
+routing-instances wname protocols ospf area arg1 interface arg1  [authentication-key | authentication-type]  vacuous
+routing-instances wname protocols ospf area arg1 interface arg1  [authentication-key | authentication-type | cost]  vacuous
+routing-instances wname protocols ospf area arg1 interface arg1 bfd-liveness-detection  [minimum-interval | multiplier]  vacuous
+routing-instances wname protocols ospf area arg1 virtual-link arg1  [authentication-key | authentication-type]  vacuous
+routing-instances wname protocols ospf area arg1 virtual-link arg1  [authentication-key | authentication-type | ipsec-sa]  vacuous
+routing-instances wname protocols ospf3  [disable | router-id]  unmeasured
+routing-instances wname protocols ospf3 area arg1 interface arg1  [authentication-key | authentication-type]  vacuous
+routing-instances wname protocols ospf3 area arg1 interface arg1  [authentication-key | authentication-type | cost]  vacuous
+routing-instances wname protocols ospf3 area arg1 interface arg1 bfd-liveness-detection  [minimum-interval | multiplier]  vacuous
+routing-instances wname protocols rip  [authentication-key | authentication-type]  walked
+routing-instances wname protocols rip  [authentication-key | authentication-type | disable]  walked
+routing-instances wname routing-options generate route arg1  [discard | policy]  unmeasured
+routing-instances wname routing-options generate route arg1  [discard | policy | preference]  unmeasured
+routing-instances wname routing-options interface-routes rib-group  [inet | inet6]  unmeasured
+routing-instances wname routing-options rib arg1 static route arg1  [discard | next-table]  vacuous
+routing-instances wname routing-options rib arg1 static route arg1  [discard | next-table | no-install]  vacuous
+routing-instances wname routing-options rib arg1 static route arg1 next-hop arg1  [interface | weight]  vacuous
+routing-instances wname routing-options rib arg1 static route arg1 qualified-next-hop arg1  [interface | metric]  vacuous
+routing-instances wname routing-options rib arg1 static route arg1 qualified-next-hop arg1  [interface | metric | preference]  vacuous
+routing-instances wname routing-options static route arg1  [discard | next-table]  unmeasured
+routing-instances wname routing-options static route arg1  [discard | next-table | no-install]  unmeasured
+routing-instances wname routing-options static route arg1 next-hop arg1  [interface | weight]  unmeasured
+routing-instances wname routing-options static route arg1 qualified-next-hop arg1  [interface | metric]  unmeasured
+routing-instances wname routing-options static route arg1 qualified-next-hop arg1  [interface | metric | preference]  unmeasured
+routing-options  [autonomous-system | router-id]  unmeasured
+routing-options bmp  [expiry-seconds | idle-seconds]  unmeasured
+routing-options bmp  [expiry-seconds | idle-seconds | listen]  unmeasured
+routing-options generate route arg1  [discard | policy]  unmeasured
+routing-options generate route arg1  [discard | policy | preference]  unmeasured
+routing-options interface-routes rib-group  [inet | inet6]  unmeasured
+routing-options rib arg1 static route arg1  [discard | next-table]  vacuous
+routing-options rib arg1 static route arg1  [discard | next-table | no-install]  vacuous
+routing-options rib arg1 static route arg1 next-hop arg1  [interface | weight]  vacuous
+routing-options rib arg1 static route arg1 qualified-next-hop arg1  [interface | metric]  vacuous
+routing-options rib arg1 static route arg1 qualified-next-hop arg1  [interface | metric | preference]  vacuous
+routing-options static route arg1  [discard | next-table]  unmeasured
+routing-options static route arg1  [discard | next-table | no-install]  unmeasured
+routing-options static route arg1 next-hop arg1  [interface | weight]  unmeasured
+routing-options static route arg1 qualified-next-hop arg1  [interface | metric]  unmeasured
+routing-options static route arg1 qualified-next-hop arg1  [interface | metric | preference]  unmeasured
+schedulers scheduler arg1  [description | start-date]  walked
+schedulers scheduler arg1  [description | start-date | start-time]  walked
+schedulers scheduler arg1 daily  [all-day | exclude]  walked
+schedulers scheduler arg1 daily  [all-day | exclude | start-time]  walked
+schedulers scheduler arg1 friday  [all-day | exclude]  walked
+schedulers scheduler arg1 friday  [all-day | exclude | start-time]  walked
+schedulers scheduler arg1 monday  [all-day | exclude]  walked
+schedulers scheduler arg1 monday  [all-day | exclude | start-time]  walked
+schedulers scheduler arg1 saturday  [all-day | exclude]  walked
+schedulers scheduler arg1 saturday  [all-day | exclude | start-time]  walked
+schedulers scheduler arg1 sunday  [all-day | exclude]  walked
+schedulers scheduler arg1 sunday  [all-day | exclude | start-time]  walked
+schedulers scheduler arg1 thursday  [all-day | exclude]  walked
+schedulers scheduler arg1 thursday  [all-day | exclude | start-time]  walked
+schedulers scheduler arg1 tuesday  [all-day | exclude]  walked
+schedulers scheduler arg1 tuesday  [all-day | exclude | start-time]  walked
+schedulers scheduler arg1 wednesday  [all-day | exclude]  walked
+schedulers scheduler arg1 wednesday  [all-day | exclude | start-time]  walked
+security  [authentication-source | device-information]  loser:total:OPERATOR
+security alg dns  [disable | doctoring]  walked
+security alg dns  [disable | doctoring | maximum-message-length]  loser:partial(descent-shaped):OPERATOR
+security alg ftp  [allow-mismatch-ip-address | disable]  walked
+security alg ftp  [allow-mismatch-ip-address | disable | ftps-extension]  walked
+security alg pptp  [disable | traceoptions]  walked
+security alg sip  [application-screen | bulk-call-mode]  loser:total:OPERATOR
+security alg sip  [application-screen | bulk-call-mode | c-timeout]  loser:total:OPERATOR
+security alg tftp  [disable | traceoptions]  walked
+security dynamic-address address-name arg1 profile  [fail-mode | feed-name]  unmeasured
+security dynamic-address feed-server arg1  [hold-interval | hostname]  walked
+security dynamic-address feed-server arg1  [hold-interval | hostname | shrink-guard-min-drop]  walked
+security flow  [allow-dns-reply | allow-embedded-icmp]  walked
+security flow  [allow-dns-reply | allow-embedded-icmp | allow-unstamped-fabric-ingress]  walked
+security flow aging  [early-ageout | high-watermark]  walked
+security flow aging  [early-ageout | high-watermark | low-watermark]  walked
+security flow tcp-mss  [all-tcp | gre-in]  unmeasured
+security flow tcp-mss  [all-tcp | gre-in | gre-out]  unmeasured
+security flow tcp-session  [closing-timeout | established-timeout]  walked
+security flow tcp-session  [closing-timeout | established-timeout | fin-invalidate-session]  walked
+security flow tcp-session time-wait-state  [apply-to-half-close-state | apply-to-half-closed-state]  vacuous
+security flow tcp-session time-wait-state  [apply-to-half-close-state | apply-to-half-closed-state | session-ageout]  walked
+security flow traceoptions file arg1  [files | size]  walked
+security flow traceoptions packet-filter arg1  [destination-prefix | protocol]  unmeasured
+security flow traceoptions packet-filter arg1  [destination-prefix | protocol | source-prefix]  unmeasured
+security ike gateway arg1  [external-interface | ike-policy]  walked
+security ike gateway arg1  [external-interface | ike-policy | local-address]  walked
+security ike gateway arg1 dead-peer-detection  [always-send | interval]  walked
+security ike gateway arg1 dead-peer-detection  [always-send | interval | optimized]  walked
+security ike policy arg1  [local-certificate | mode]  walked
+security ike policy arg1  [local-certificate | mode | pre-shared-key]  walked
+security ike proposal arg1  [authentication-algorithm | authentication-method]  walked
+security ike proposal arg1  [authentication-algorithm | authentication-method | description]  vacuous
+security ipsec gateway arg1  [external-interface | ike-policy]  walked
+security ipsec gateway arg1  [external-interface | ike-policy | local-address]  walked
+security ipsec gateway arg1 dead-peer-detection  [always-send | interval]  walked
+security ipsec gateway arg1 dead-peer-detection  [always-send | interval | optimized]  walked
+security ipsec proposal arg1  [authentication-algorithm | description]  vacuous
+security ipsec proposal arg1  [authentication-algorithm | description | dh-group]  walked
+security ipsec vpn arg1  [bind-interface | df-bit]  unmeasured
+security ipsec vpn arg1  [bind-interface | df-bit | establish-tunnels]  unmeasured
+security ipsec vpn arg1 ike  [gateway | ipsec-policy]  unmeasured
+security ipsec vpn arg1 manual  [authentication | authentication-algorithm]  unmeasured
+security ipsec vpn arg1 manual  [authentication | authentication-algorithm | encryption]  unmeasured
+security ipsec vpn arg1 traffic-selector arg1  [local-ip | remote-ip]  unmeasured
+security ipsec vpn arg1 vpn-monitor  [destination-ip | optimized]  unmeasured
+security ipsec vpn arg1 vpn-monitor  [destination-ip | optimized | source-interface]  unmeasured
+security log  [format | mode]  walked
+security log  [format | mode | report]  walked
+security log profile arg1  [default-profile | stream-name]  unmeasured
+security log stream arg1  [category | facility]  vacuous
+security log stream arg1  [category | facility | format]  vacuous
+security log stream arg1 transport  [protocol | tls-profile]  unmeasured
+security nat destination pool arg1  [port | routing-instance]  unmeasured
+security nat nat64 rule-set arg1  [prefix | source-pool]  unmeasured
+security nat pcp  [allow-peer | allow-third-party]  loser:total:lenient-only
+security nat pcp  [allow-peer | allow-third-party | disable]  loser:total:lenient-only
+security nat source pool arg1  [port-overloading-factor | routing-instance]  unmeasured
+security nat source pool arg1 persistent-nat  [inactivity-timeout | permit]  walked
+security nat source pool arg1 port  [no-random-allocation | no-translation]  walked
+security nat source pool arg1 port  [no-random-allocation | no-translation | random-allocation]  walked
+security nat source pool arg1 port block-allocation  [active-block-timeout | block-hold-down]  loser:total:lenient-only
+security nat source pool arg1 port block-allocation  [active-block-timeout | block-hold-down | block-size]  loser:total:lenient-only
+security nat source pool-utilization-alarm  [clear-threshold | raise-threshold]  walked
+security pki ca-profile arg1 enrollment  [retry | retry-interval]  walked
+security pki ca-profile arg1 enrollment  [retry | retry-interval | url]  walked
+security pki ca-profile arg1 revocation-check  [disable | use-ocsp]  walked
+security pki ca-profile arg1 revocation-check crl  [disable-on-download-failure | refresh-interval]  vacuous
+security pki ca-profile arg1 revocation-check crl  [disable-on-download-failure | refresh-interval | url]  walked
+security policies from-zone arg1 arg1 arg1 policy arg1  [description | scheduler-name]  unmeasured
+security policies from-zone arg1 arg1 arg1 policy arg1 match  [application-excluded | destination-address-excluded]  unmeasured
+security policies from-zone arg1 arg1 arg1 policy arg1 match  [application-excluded | destination-address-excluded | destination-asn-excluded]  unmeasured
+security policies from-zone arg1 arg1 arg1 policy arg1 then  [count | forwarding-class]  unmeasured
+security policies from-zone arg1 arg1 arg1 policy arg1 then  [count | forwarding-class | permit]  unmeasured
+security policies global policy arg1  [description | scheduler-name]  unmeasured
+security policies global policy arg1 match  [application-excluded | destination-address-excluded]  unmeasured
+security policies global policy arg1 match  [application-excluded | destination-address-excluded | destination-asn-excluded]  unmeasured
+security policies global policy arg1 then  [count | forwarding-class]  unmeasured
+security policies global policy arg1 then  [count | forwarding-class | permit]  unmeasured
+security screen ids-option arg1 icmp  [fragment | ping-death]  unmeasured
+security screen ids-option arg1 ip  [source-route-option | tear-drop]  unmeasured
+security screen ids-option arg1 limit-session  [destination-ip-based | source-ip-based]  unmeasured
+security screen ids-option arg1 tcp  [fin-no-ack | land]  unmeasured
+security screen ids-option arg1 tcp  [fin-no-ack | land | no-flag]  unmeasured
+security screen ids-option arg1 tcp syn-flood  [alarm-threshold | attack-threshold]  unmeasured
+security screen ids-option arg1 tcp syn-flood  [alarm-threshold | attack-threshold | destination-threshold]  unmeasured
+security user-identification  [active-directory-access | authentication-source]  loser:total:OPERATOR
+security user-identification  [active-directory-access | authentication-source | device-information]  loser:total:OPERATOR
+security zones functional-zone management  [description | screen]  unmeasured
+security zones security-zone arg1  [advance-policy-based-routing-profile | application-tracking]  walked
+security zones security-zone arg1  [advance-policy-based-routing-profile | application-tracking | description]  walked
+security zones security-zone arg1 advanced-connection-tracking  [mode | timeout]  unmeasured
+security zones security-zone arg1 advanced-connection-tracking  [mode | timeout | track-all-policies-to-this-zone]  unmeasured
+services application-identification  [max-bytes | max-packets]  walked
+services application-identification  [max-bytes | max-packets | pending-action]  walked
+services application-identification application arg1  [category | destination-port]  walked
+services application-identification application arg1  [category | destination-port | payload-prefix]  unmeasured
+services flow-monitoring version-ipfix template arg1  [flow-active-timeout | flow-inactive-timeout]  walked
+services flow-monitoring version9 template arg1  [flow-active-timeout | flow-inactive-timeout]  walked
+services geoip  [asn-db | country-db]  walked
+services geoip auto-update  [api-token | asn-sha256]  unmeasured
+services geoip auto-update  [api-token | asn-sha256 | asn-url]  unmeasured
+services ip-monitoring policy arg1 then preferred-route route arg1  [next-hop | preferred-metric]  unmeasured
+services load-balancer vip arg1  [address | encap-source]  loser:total:lenient-only
+services load-balancer vip arg1  [address | encap-source | mode]  loser:total:lenient-only
+services load-balancer vip arg1 backend arg1  [drain | interface]  unmeasured
+services load-balancer vip arg1 backend arg1  [drain | interface | mac]  unmeasured
+services rpm probe arg1 test arg1  [destination-interface | destination-port]  unmeasured
+services rpm probe arg1 test arg1  [destination-interface | destination-port | next-hop]  unmeasured
+services rpm probe arg1 test arg1 target  [address | url]  loser:total:OPERATOR
+services tailscale  [accept-routes | advertise-exit-node]  walked
+services tailscale  [accept-routes | advertise-exit-node | auth-key]  walked
+snmp community arg1  [authorization | client-list-name]  unmeasured
+system  [dataplane-type | domain-name]  unmeasured
+system  [dataplane-type | domain-name | host-name]  unmeasured
+system archival configuration  [transfer-interval | transfer-on-commit]  walked
+system dataplane  [binary | claim-host-tunables]  walked
+system dataplane  [binary | claim-host-tunables | control-socket]  walked
+system dataplane coalescence  [adaptive | rx-usecs]  walked
+system dataplane coalescence  [adaptive | rx-usecs | tx-usecs]  walked
+system dataplane ports wname  [cores | interface]  vacuous
+system dataplane ports wname  [cores | interface | rx-mode]  vacuous
+system dataplane rx-mode  [idle-threshold | resume-threshold]  vacuous
+system dataplane rx-mode  [idle-threshold | resume-threshold | sleep-timeout]  vacuous
+system dataplane shared-umem  [artifact-file | mode]  walked
+system dataplane shared-umem  [artifact-file | mode | phase0-artifact-file]  vacuous
+system login class arg1  [allow-commands | allow-commands-regexps]  vacuous
+system login class arg1  [allow-commands | allow-commands-regexps | allow-configuration]  walked
+system login user arg1  [class | uid]  walked
+system login user arg1 authentication  [encrypted-password | plain-text-password]  vacuous
+system login user arg1 authentication  [encrypted-password | plain-text-password | plain-text-password-value]  vacuous
+system ntp  [boot-server | source-address]  walked
+system ntp authentication-key arg1  [type | value]  vacuous
+system ntp peer arg1  [key | prefer]  walked
+system ntp peer arg1  [key | prefer | routing-instance]  walked
+system ntp server arg1  [key | prefer]  walked
+system ntp server arg1  [key | prefer | routing-instance]  walked
+system root-authentication  [encrypted-password | plain-text-password]  vacuous
+system root-authentication  [encrypted-password | plain-text-password | plain-text-password-value]  vacuous
+system services dhcp-local-server dynamic-dns  [backend | conflict-policy]  walked
+system services dhcp-local-server dynamic-dns  [backend | conflict-policy | destination-interface]  walked
+system services dhcp-local-server expired-leases-processing  [enable | flush-timer]  walked
+system services dhcp-local-server expired-leases-processing  [enable | flush-timer | hold-time]  walked
+system services dhcp-local-server group arg1 interface arg1  [access-profile | client-discover-match]  vacuous
+system services dhcp-local-server group arg1 interface arg1  [access-profile | client-discover-match | dynamic-profile]  vacuous
+system services dhcp-local-server group arg1 pool arg1  [domain-name | lease-time]  unmeasured
+system services dhcp-local-server group arg1 pool arg1  [domain-name | lease-time | router]  unmeasured
+system services dhcp-local-server group arg1 pool arg1 address-range arg1 arg1 arg1 arg1  [high | low]  unmeasured
+system services dhcp-local-server group arg1 pool arg1 static-binding arg1  [fixed-address | host-name]  unmeasured
+system services dhcpv6-local-server dynamic-dns  [backend | conflict-policy]  walked
+system services dhcpv6-local-server dynamic-dns  [backend | conflict-policy | destination-interface]  walked
+system services dhcpv6-local-server expired-leases-processing  [enable | flush-timer]  walked
+system services dhcpv6-local-server expired-leases-processing  [enable | flush-timer | hold-time]  walked
+system services dhcpv6-local-server group arg1 interface arg1  [access-profile | client-discover-match]  vacuous
+system services dhcpv6-local-server group arg1 interface arg1  [access-profile | client-discover-match | dynamic-profile]  vacuous
+system services dhcpv6-local-server group arg1 pool arg1  [domain-name | lease-time]  unmeasured
+system services dhcpv6-local-server group arg1 pool arg1  [domain-name | lease-time | router]  unmeasured
+system services dhcpv6-local-server group arg1 pool arg1 address-range arg1 arg1 arg1 arg1  [high | low]  unmeasured
+system services dhcpv6-local-server group arg1 pool arg1 static-binding arg1  [fixed-address | host-name]  unmeasured
+system services dns dns-proxy  [cache-size | default-domain]  vacuous
+system services dynamic-dns  [error-backoff-max | forced-refresh]  unmeasured
+system services dynamic-dns provider arg1  [api-token | aws-access-key]  walked
+system services dynamic-dns provider arg1  [api-token | aws-access-key | aws-region]  walked
+system services ssh  [client-alive-count-max | client-alive-interval]  vacuous
+system services ssh  [client-alive-count-max | client-alive-interval | connection-limit]  walked
+system services web-management api-auth  [class | expires]  vacuous
+system services web-management api-auth  [class | expires | metrics-require-auth]  unmeasured
+system services web-management api-auth key arg1  [class | expires]  vacuous
+system services web-management api-auth key arg1  [class | expires | secret]  unmeasured
+system services web-management api-auth user arg1  [class | expires]  vacuous
+system services web-management api-auth user arg1  [class | expires | password]  unmeasured
+system services web-management https  [certificate | interface]  unmeasured
+system services web-management https  [certificate | interface | private-key]  unmeasured
+system syslog  [log-rotate-frequency | source-address]  walked
+system syslog archive  [files | no-world-readable]  vacuous
+system syslog archive  [files | no-world-readable | size]  vacuous
+system syslog console  [allow-duplicates | explicit-priority]  walked
+system syslog console  [allow-duplicates | explicit-priority | match]  walked
+system syslog file arg1  [allow-duplicates | explicit-priority]  walked
+system syslog file arg1  [allow-duplicates | explicit-priority | match]  walked
+system syslog file arg1 archive  [files | no-world-readable]  walked
+system syslog file arg1 archive  [files | no-world-readable | size]  walked
+system syslog host arg1  [allow-duplicates | exclude-hostname]  walked
+system syslog host arg1  [allow-duplicates | exclude-hostname | explicit-priority]  walked
+system syslog time-format arg1  [millisecond | year]  vacuous
+system syslog user arg1  [allow-duplicates | explicit-priority]  walked
+system syslog user arg1  [allow-duplicates | explicit-priority | match]  walked
