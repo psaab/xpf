@@ -371,7 +371,13 @@ func (vi *vrrpInstance) sendGARPReservedMode(vips []string, epoch, ownerGen uint
 			vi.vipMu.Unlock()
 			continue
 		}
-		target := l2announce.AnnounceTarget{Iface: vi.cfg.Interface, IP: ip, Kind: l2announce.AnnounceVIP, Burst: count}
+		target := l2announce.AnnounceTarget{
+			Iface:  vi.cfg.Interface,
+			IP:     ip,
+			SrcMAC: vi.virtualMACForFamily(ip.To4() == nil),
+			Kind:   l2announce.AnnounceVIP,
+			Burst:  count,
+		}
 		if ip.To4() != nil {
 			if gwIP, ok := GatewayProbeTarget(ipNet); ok && !gwIP.Equal(ip.To4()) {
 				target.ProbeIP = gwIP

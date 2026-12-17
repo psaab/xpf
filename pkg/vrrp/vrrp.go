@@ -54,13 +54,18 @@ type Instance struct {
 	Preempt           bool
 	PreemptHoldTime   int // seconds a higher-priority backup waits before preempting a live lower-priority master; 0 = immediate
 	AcceptData        bool
-	AdvertiseInterval int      // milliseconds (wire format is centiseconds)
+	AcceptDataSet     bool     // #20933: explicit accept-data / no-accept-data authored
+	Version           int      // #20933: 0/3 = VRRPv3, 2 = VRRPv2 (RFC 3768, IPv4-only)
+	ChecksumMode      string   // #20933: "", "pseudo-header", "rfc9568", or "auto"
+	UseVirtualMAC     bool     // #20933: emit RFC virtual MACs (00:00:5e:00:01/02:<vrid>) on standalone VRRP
+	AdvertiseInterval int      // milliseconds (wire format is centiseconds; v2 whole seconds)
 	VirtualAddresses  []string // CIDR notation
 	AuthType          string   // "" or "md5"
 	AuthKey           string
-	TrackInterface    string
-	TrackPriorityCost int
-	GARPCount         int // gratuitous ARP count per VIP on failover; 0 = default (3)
+	TrackInterface    string       // first tracked interface mirror
+	TrackPriorityCost int          // first tracked interface cost mirror
+	TrackInterfaces   []TrackEntry // #20933: multi-interface tracking (up to 16)
+	GARPCount         int          // gratuitous ARP count per VIP on failover; 0 = default (3)
 }
 
 // vrrpTunnelNameMapFn is the vrrp-side twin of pkg/config's tunnelNameMapFn
@@ -159,6 +164,22 @@ func CollectInstances(cfg *config.Config) []*Instance {
 			for _, vgKey := range groupKeys {
 				vg := unit.VRRPGroups[vgKey]
 				vips := config.DedupeVRRPVIPs(vg.VirtualAddresses)
+				var resolvedTracks []TrackEntry
+				if len(vg.TrackInterfaces) > 0 {
+					resolvedTracks = make([]TrackEntry, 0, len(vg.TrackInterfaces))
+					for _, tr := range vg.TrackInterfaces {
+						resolvedTracks = append(resolvedTracks, TrackEntry{
+							Interface:      resolveTrackInterface(cfg, tr.Interface, tm),
+							PriorityCost:   tr.PriorityCost,
+							WithdrawOnDown: tr.WithdrawOnDown,
+						})
+					}
+				} else if vg.TrackInterface != "" {
+					resolvedTracks = []TrackEntry{{
+						Interface:    resolveTrackInterface(cfg, vg.TrackInterface, tm),
+						PriorityCost: vg.TrackPriorityDelta,
+					}}
+				}
 				inst := &Instance{
 					Interface:         kernelIf,
 					Family:            vrrpGroupFamily(vips, vgKey),
@@ -167,28 +188,25 @@ func CollectInstances(cfg *config.Config) []*Instance {
 					Preempt:           vg.Preempt,
 					PreemptHoldTime:   vg.PreemptHoldTime,
 					AcceptData:        vg.AcceptData,
+					AcceptDataSet:     vg.AcceptDataSet,
+					Version:           vg.Version,
+					ChecksumMode:      vg.ChecksumMode,
+					UseVirtualMAC:     true, // standalone VRRP uses RFC virtual MACs (#20933)
 					AdvertiseInterval: vg.AdvertiseInterval,
 					VirtualAddresses:  vips,
 					AuthType:          vg.AuthType,
 					AuthKey:           vg.AuthKey.Reveal(),
-					// TrackInterface arrives as a Junos ref (ge-0/0/1,
-					// ge-0/0/1.0, a VLAN unit, a reth); resolve it through
-					// the SSOT ResolveKernelIfNameWith — the same resolver used
-					// for the instance interface above — so netlink lookups
-					// and link-watcher event matching see the real kernel
-					// device (#15048, #19901). The previous slash-to-dash-only
-					// LinuxIfName left `ge-0/0/1.0` as `ge-0-0-1.0`, a VLAN
-					// unit as its base device, and a reth unresolved, so
-					// the name matched no netdev and the group stayed
-					// demoted for the life of the config.
 					TrackInterface:    resolveTrackInterface(cfg, vg.TrackInterface, tm),
 					TrackPriorityCost: vg.TrackPriorityDelta,
+					TrackInterfaces:   resolvedTracks,
 				}
-				// #16558: Junos inet6-advertise-interval is already ms
-				// and takes precedence for the IPv6 cadence; the shared
-				// seconds AdvertiseInterval is the fallback.
+				// #16558 / #20933: Junos inet6-advertise-interval (IPv6) and
+				// fast-interval (IPv4 VRRPv3) are already milliseconds and take
+				// precedence over the whole-second AdvertiseInterval.
 				if vg.Inet6AdvertiseIntervalMS > 0 && inst.Family == "inet6" {
 					inst.AdvertiseInterval = vg.Inet6AdvertiseIntervalMS
+				} else if vg.FastIntervalMS > 0 && inst.Family != "inet6" && vg.Version != 2 {
+					inst.AdvertiseInterval = vg.FastIntervalMS
 				} else if inst.AdvertiseInterval == 0 {
 					inst.AdvertiseInterval = 1000 // default 1s
 				} else {

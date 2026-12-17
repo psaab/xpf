@@ -38,6 +38,7 @@ func (k AnnounceKind) String() string {
 type AnnounceTarget struct {
 	Iface   string
 	IP      net.IP
+	SrcMAC  net.HardwareAddr // optional explicit Ethernet/ARP/NDP source MAC (e.g., RFC VRRP vMAC, #20933)
 	Kind    AnnounceKind
 	Burst   int
 	ProbeIP net.IP // VIP v4 only: gateway probe target (network+1), nil to skip; derivation lives in pkg/vrrp
@@ -150,22 +151,36 @@ func sameFuncPtr(a, b any) bool {
 	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
 }
 
-func (s AnnounceSender) sendGARP(iface string, ip net.IP, count int, stillValid BurstStillValid) (bool, error) {
+func (s AnnounceSender) sendGARPWithMAC(iface string, ip net.IP, srcMAC net.HardwareAddr, count int, stillValid BurstStillValid) (bool, error) {
 	fn := s.garp()
 	if sameFuncPtr(fn, SendGratuitousARPBurstGated) {
+		if len(srcMAC) == 6 {
+			return sendGratuitousARPBurstGatedWithMACDetailed(iface, ip, srcMAC, count, stillValid)
+		}
 		return sendGratuitousARPBurstGatedDetailed(iface, ip, count, stillValid)
 	}
 	err := fn(iface, ip, count, stillValid)
 	return err == nil, err
 }
 
-func (s AnnounceSender) sendNA(iface string, ip net.IP, count int, stillValid BurstStillValid) (bool, error) {
+func (s AnnounceSender) sendNAWithMAC(iface string, ip net.IP, srcMAC net.HardwareAddr, count int, stillValid BurstStillValid) (bool, error) {
 	fn := s.na()
 	if sameFuncPtr(fn, SendGratuitousIPv6BurstGated) {
+		if len(srcMAC) == 6 {
+			return sendGratuitousIPv6BurstGatedWithMACDetailed(iface, ip, srcMAC, count, stillValid)
+		}
 		return sendGratuitousIPv6BurstGatedDetailed(iface, ip, count, stillValid)
 	}
 	err := fn(iface, ip, count, stillValid)
 	return err == nil, err
+}
+
+func (s AnnounceSender) sendGARP(iface string, ip net.IP, count int, stillValid BurstStillValid) (bool, error) {
+	return s.sendGARPWithMAC(iface, ip, nil, count, stillValid)
+}
+
+func (s AnnounceSender) sendNA(iface string, ip net.IP, count int, stillValid BurstStillValid) (bool, error) {
+	return s.sendNAWithMAC(iface, ip, nil, count, stillValid)
 }
 
 func (s AnnounceSender) sendProxyNA(iface string, ip net.IP, count int, stillValid BurstStillValid) (bool, error) {
@@ -257,7 +272,7 @@ func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, s
 				// historic engines did this): the probe is an
 				// independent rebind path for routers that ignore
 				// broadcast GARP. It does not count as announced.
-				sent, err := sender.sendGARP(t.Iface, t.IP, t.Burst, stillValid)
+				sent, err := sender.sendGARPWithMAC(t.Iface, t.IP, t.SrcMAC, t.Burst, stillValid)
 				if err != nil {
 					slog.Warn("announce: GARP failed", "iface", t.Iface, "ip", t.IP, "kind", t.Kind.String(), "err", err)
 					res.noteErr(err)
@@ -277,7 +292,7 @@ func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, s
 					}
 				}
 			} else {
-				sent, err := sender.sendNA(t.Iface, t.IP, t.Burst, stillValid)
+				sent, err := sender.sendNAWithMAC(t.Iface, t.IP, t.SrcMAC, t.Burst, stillValid)
 				if err != nil {
 					slog.Warn("announce: IPv6 NA failed", "iface", t.Iface, "ip", t.IP, "kind", t.Kind.String(), "err", err)
 					res.noteErr(err)

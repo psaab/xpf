@@ -20,6 +20,56 @@ pub(super) fn populate_parity_extensions(
     carry_over_gre_seq_states(state, previous);
     populate_qinq_maps(snapshot, state);
     populate_loopback_peers(snapshot, state);
+    populate_vrrp_parity(snapshot, state);
+}
+
+/// Populate per-ifindex RFC VRRP virtual MAC bitsets (`vrrp_vmacs_by_ifindex`)
+/// and non-owner `no-accept-data` VIP sets (`vrrp_no_accept_v4`/`v6`) from
+/// `InterfaceSnapshot` (#20933).
+fn populate_vrrp_parity(snapshot: &ConfigSnapshot, state: &mut ForwardingState) {
+    for iface in &snapshot.interfaces {
+        if iface.admin_disabled {
+            continue;
+        }
+        if iface.ifindex > 0 && !iface.vrrp_virtual_macs.is_empty() {
+            let mut set = crate::afxdp::types::VrrpVmacSet::default();
+            for raw in &iface.vrrp_virtual_macs {
+                if let Some(mac) = parse_mac(raw) {
+                    set.insert_mac(mac);
+                }
+            }
+            if !set.is_empty() {
+                state
+                    .parity
+                    .vrrp_vmacs_by_ifindex
+                    .entry(iface.ifindex)
+                    .and_modify(|existing| existing.union_with(&set))
+                    .or_insert(set);
+            }
+        }
+        if !iface.vrrp_no_accept_ips.is_empty() {
+            let rd = crate::afxdp::forwarding::ingress_routing_domain_with_logical(
+                state,
+                iface.ifindex,
+                None,
+            );
+            for raw_ip in &iface.vrrp_no_accept_ips {
+                let ip_opt = raw_ip
+                    .parse::<IpAddr>()
+                    .ok()
+                    .or_else(|| raw_ip.parse::<ipnet::IpNet>().ok().map(|n| n.addr()));
+                match ip_opt {
+                    Some(IpAddr::V4(v4)) => {
+                        state.parity.vrrp_no_accept_v4.insert((rd, v4));
+                    }
+                    Some(IpAddr::V6(v6)) => {
+                        state.parity.vrrp_no_accept_v6.insert((rd, v6));
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
 }
 
 /// Carry over `Arc<GreSequenceState>` across reloads, tunnel link flaps, and

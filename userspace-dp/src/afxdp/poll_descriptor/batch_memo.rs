@@ -95,24 +95,35 @@ pub(super) struct BatchIngressEntry {
     pub(super) logical_ifindex: i32,
     pub(super) fabric_link_ingress: bool,
     pub(super) expected_dst_mac: Option<[u8; 6]>,
+    pub(super) has_vrrp_vmacs: bool,
     pub(super) base_routing_domain: u32,
     pub(super) is_fabric_overlay: bool,
 }
 
+const _: () = assert!(std::mem::size_of::<BatchIngressEntry>() <= 32);
+
 impl BatchIngressEntry {
     /// Exact mirror of `ingress_destination_mac_accepted_with_logical`.
     #[inline]
-    pub(super) fn dst_mac_accepted(&self, frame: &[u8]) -> bool {
+    pub(super) fn dst_mac_accepted(&self, forwarding: &ForwardingState, frame: &[u8]) -> bool {
         let Some(dst_mac) = frame.get(..6) else {
             return false;
         };
         if dst_mac[0] & 1 != 0 {
             return true;
         }
-        match self.expected_dst_mac {
-            Some(expected) => dst_mac == expected,
-            None => false,
+        if let Some(expected) = self.expected_dst_mac
+            && dst_mac == expected
+        {
+            return true;
         }
+        if self.has_vrrp_vmacs
+            && let Some(vmacs) = forwarding.parity.vrrp_vmacs_for_logical(self.logical_ifindex)
+            && vmacs.contains(dst_mac)
+        {
+            return true;
+        }
+        false
     }
 }
 
@@ -169,6 +180,10 @@ impl BatchIngressMemo {
                     .map(|fabric| fabric.local_mac)
                     .filter(|mac| *mac != [0; 6])
             });
+        let has_vrrp_vmacs = forwarding
+            .parity
+            .vrrp_vmacs_for_logical(logical_ifindex)
+            .is_some();
         let base_routing_domain =
             ingress_routing_domain_with_logical(forwarding, logical_ifindex, None);
         let is_fabric_overlay = ingress_is_fabric_overlay(forwarding, ingress_ifindex);
@@ -177,6 +192,7 @@ impl BatchIngressMemo {
             logical_ifindex,
             fabric_link_ingress,
             expected_dst_mac,
+            has_vrrp_vmacs,
             base_routing_domain,
             is_fabric_overlay,
         };
@@ -184,5 +200,67 @@ impl BatchIngressMemo {
         self.valid = true;
         self.entry = entry;
         entry
+    }
+}
+
+#[cfg(test)]
+mod tests_vrrp_batch_memo_20933 {
+    use super::*;
+    use crate::afxdp::types::{EgressInterface, VrrpVmacSet};
+
+    #[test]
+    fn batch_ingress_memo_dst_mac_accepted_scoped_to_logical_ifindex_20933() {
+        assert!(std::mem::size_of::<BatchIngressEntry>() <= 32);
+        assert_eq!(std::mem::size_of::<VrrpVmacSet>(), 64);
+
+        let mut fwd = ForwardingState::default();
+        fwd.egress.insert(
+            10,
+            EgressInterface {
+                bind_ifindex: 10,
+                vlan_id: 100,
+                mtu: 1500,
+                src_mac: [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01],
+                zone_id: 1,
+                redundancy_group: 0,
+                primary_v4: None,
+                primary_v6: None,
+            },
+        );
+        fwd.egress.insert(
+            20,
+            EgressInterface {
+                bind_ifindex: 10,
+                vlan_id: 200,
+                mtu: 1500,
+                src_mac: [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02],
+                zone_id: 1,
+                redundancy_group: 0,
+                primary_v4: None,
+                primary_v6: None,
+            },
+        );
+        // Bind VLAN 100 -> logical 10, VLAN 200 -> logical 20 on trunk ifindex 10.
+        fwd.ingress_logical_ifindex.insert((10, 100), 10);
+        fwd.ingress_logical_ifindex.insert((10, 200), 20);
+
+        let vmac_v4 = [0x00, 0x00, 0x5e, 0x00, 0x01, 0x0a];
+        let mut set10 = VrrpVmacSet::default();
+        set10.insert_mac(vmac_v4);
+        fwd.parity.vrrp_vmacs_by_ifindex.insert(10, set10);
+
+        let mut memo = BatchIngressMemo::default();
+        let mut frame = [0u8; 64];
+        frame[0..6].copy_from_slice(&vmac_v4);
+
+        // VLAN 100 (logical 10) admits VRID 10 vMAC.
+        let e10 = memo.resolve_with_logical(&fwd, 10, 100, None);
+        assert!(e10.has_vrrp_vmacs);
+        assert!(e10.dst_mac_accepted(&fwd, &frame));
+
+        // VLAN 200 (logical 20, parent trunk 10) MUST NOT inherit parent's VRID 10 vMAC!
+        let e20 = memo.resolve_with_logical(&fwd, 10, 200, None);
+        assert!(!e20.has_vrrp_vmacs);
+        assert!(!e20.dst_mac_accepted(&fwd, &frame));
     }
 }

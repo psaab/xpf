@@ -359,6 +359,78 @@ impl GreSequenceState {
     }
 }
 
+/// Compact 64-byte (one cache line) lock-free, allocation-free bitset of active
+/// RFC VRRP virtual MACs (`00:00:5e:00:01:<vrid>` IPv4 / `00:00:5e:00:02:<vrid>`
+/// IPv6) accepted on a routed interface (#20933).
+/// 64-byte cache-line-aligned lock-free bitset of admitted RFC VRRP virtual
+/// MACs (`00:00:5e:00:01:<vrid>` IPv4 / `00:00:5e:00:02:<vrid>` IPv6) on one
+/// routed logical interface (#20933).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::afxdp) struct VrrpVmacSet {
+    v4: [u64; 4],
+    v6: [u64; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<VrrpVmacSet>() == 64);
+
+impl VrrpVmacSet {
+    /// Insert an RFC VRRP virtual MAC into the bitset. Returns `false` if `mac`
+    /// is not in `00:00:5e:00:01:01..ff` or `00:00:5e:00:02:01..ff`.
+    #[inline]
+    pub(in crate::afxdp) fn insert_mac(&mut self, mac: [u8; 6]) -> bool {
+        if mac[0] != 0x00 || mac[1] != 0x00 || mac[2] != 0x5e || mac[3] != 0x00 || mac[5] == 0 {
+            return false;
+        }
+        let word = (mac[5] >> 6) as usize;
+        let bit = 1u64 << (mac[5] & 63);
+        match mac[4] {
+            0x01 => {
+                self.v4[word] |= bit;
+                true
+            }
+            0x02 => {
+                self.v6[word] |= bit;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn is_empty(&self) -> bool {
+        self.v4 == [0; 4] && self.v6 == [0; 4]
+    }
+
+    /// O(1) bit-test whether `dst_mac` (6 bytes) is an admitted RFC VRRP vMAC.
+    #[inline]
+    pub(in crate::afxdp) fn contains(&self, dst_mac: &[u8]) -> bool {
+        if dst_mac.len() < 6
+            || dst_mac[0] != 0x00
+            || dst_mac[1] != 0x00
+            || dst_mac[2] != 0x5e
+            || dst_mac[3] != 0x00
+        {
+            return false;
+        }
+        let word = (dst_mac[5] >> 6) as usize;
+        let bit = 1u64 << (dst_mac[5] & 63);
+        match dst_mac[4] {
+            0x01 => (self.v4[word] & bit) != 0,
+            0x02 => (self.v6[word] & bit) != 0,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn union_with(&mut self, other: &Self) {
+        for i in 0..4 {
+            self.v4[i] |= other.v4[i];
+            self.v6[i] |= other.v6[i];
+        }
+    }
+}
+
 /// Consolidated #19587 parity extensions attached to `ForwardingState`.
 #[derive(Clone, Debug, Default)]
 pub(in crate::afxdp) struct ParityForwardingExt {
@@ -387,6 +459,12 @@ pub(in crate::afxdp) struct ParityForwardingExt {
     /// (#19587, #19229).
     pub(in crate::afxdp) wcmp_v4: FastMap<(u64, usize), WcmpBucketTable>,
     pub(in crate::afxdp) wcmp_v6: FastMap<(u64, usize), WcmpBucketTable>,
+    /// #20933: per-ifindex RFC VRRP virtual MAC bitsets admitted on routed ingress.
+    pub(in crate::afxdp) vrrp_vmacs_by_ifindex: FastMap<i32, VrrpVmacSet>,
+    /// #20933: non-owner VRRP VIPs with `no-accept-data` (`Accept_Mode=false`),
+    /// scoped by `(routing_domain, ip)` to prevent cross-VRF poisoning.
+    pub(in crate::afxdp) vrrp_no_accept_v4: FastSet<(u32, Ipv4Addr)>,
+    pub(in crate::afxdp) vrrp_no_accept_v6: FastSet<(u32, Ipv6Addr)>,
 }
 
 impl ParityForwardingExt {
@@ -401,6 +479,55 @@ impl ParityForwardingExt {
             return None;
         }
         self.qinq_egress.get(&egress_ifindex).copied()
+    }
+
+    /// Borrow the RFC VRRP virtual MAC bitset strictly for `logical_ifindex` (#20933).
+    /// Never unions with parent trunk `ingress_ifindex` so VLANs stay isolated.
+    #[inline]
+    pub(in crate::afxdp) fn vrrp_vmacs_for_logical(
+        &self,
+        logical_ifindex: i32,
+    ) -> Option<&VrrpVmacSet> {
+        if self.vrrp_vmacs_by_ifindex.is_empty() {
+            return None;
+        }
+        self.vrrp_vmacs_by_ifindex
+            .get(&logical_ifindex)
+            .filter(|set| !set.is_empty())
+    }
+
+    /// Returns true if `(routing_domain, dst_ip)` is a non-owner VRRP VIP with
+    /// `no-accept-data` (`Accept_Mode=false`) and this protocol/ICMP type must
+    /// be dropped (#20933). VRRP (proto 112) and IPv6 Neighbor Discovery
+    /// (ICMPv6 133..=136) remain allowed.
+    #[inline]
+    pub(in crate::afxdp) fn vrrp_no_accept_denies(
+        &self,
+        routing_domain: u32,
+        protocol: u8,
+        icmp_type: u8,
+        dst_ip: IpAddr,
+    ) -> bool {
+        match dst_ip {
+            IpAddr::V4(v4) => {
+                if self.vrrp_no_accept_v4.is_empty() {
+                    return false;
+                }
+                if protocol == 112 {
+                    return false;
+                }
+                self.vrrp_no_accept_v4.contains(&(routing_domain, v4))
+            }
+            IpAddr::V6(v6) => {
+                if self.vrrp_no_accept_v6.is_empty() {
+                    return false;
+                }
+                if protocol == 112 || (protocol == 58 && (133..=136).contains(&icmp_type)) {
+                    return false;
+                }
+                self.vrrp_no_accept_v6.contains(&(routing_domain, v6))
+            }
+        }
     }
 
     #[inline]

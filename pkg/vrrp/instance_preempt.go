@@ -46,8 +46,14 @@ type reconcileConfigSnapshot struct {
 	preemptHoldTime   int
 	advertiseInterval int
 	garpCount         int
+	version           int
+	checksumMode      string
+	acceptData        bool
+	acceptDataSet     bool
+	useVirtualMAC     bool
 	trackInterface    string
 	trackPriorityCost int
+	trackInterfaces   []TrackEntry
 }
 
 // configSnapshot captures all mutable scalar fields compared and logged by
@@ -57,6 +63,11 @@ type reconcileConfigSnapshot struct {
 func (vi *vrrpInstance) configSnapshot() reconcileConfigSnapshot {
 	vi.mu.RLock()
 	defer vi.mu.RUnlock()
+	var tracks []TrackEntry
+	if len(vi.cfg.TrackInterfaces) > 0 {
+		tracks = make([]TrackEntry, len(vi.cfg.TrackInterfaces))
+		copy(tracks, vi.cfg.TrackInterfaces)
+	}
 	return reconcileConfigSnapshot{
 		priority:          vi.cfg.Priority,
 		preempt:           vi.cfg.Preempt,
@@ -64,8 +75,14 @@ func (vi *vrrpInstance) configSnapshot() reconcileConfigSnapshot {
 		preemptHoldTime:   vi.cfg.PreemptHoldTime,
 		advertiseInterval: vi.cfg.AdvertiseInterval,
 		garpCount:         vi.cfg.GARPCount,
+		version:           vi.cfg.Version,
+		checksumMode:      vi.cfg.ChecksumMode,
+		acceptData:        vi.cfg.AcceptData,
+		acceptDataSet:     vi.cfg.AcceptDataSet,
+		useVirtualMAC:     vi.cfg.UseVirtualMAC,
 		trackInterface:    vi.cfg.TrackInterface,
 		trackPriorityCost: vi.cfg.TrackPriorityCost,
+		trackInterfaces:   tracks,
 	}
 }
 

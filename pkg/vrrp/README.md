@@ -180,6 +180,9 @@ never deletes an address this package installs, because those carry no stamp.
 - `vip_pending_removal.go` — retained failed VIP withdrawals from retired
   instances, ownership-checked reconciliation, and operator status/readiness
   reporting (#20692).
+- `vmac_20933.go` — RFC 3768/5798/9568 virtual MAC helpers, VRRPv2 timing,
+  RFC 9568 IPv4 v3 checksum TX mode selection, and multi-interface tracking
+  priority/withdrawal evaluation (#20933).
 - `instance.go` — per-instance state machine core: the `vrrpInstance`
   struct, `newInstance`, `updateConfigHeld`, the timer arms
   (`armAdvertTimer`/`armMasterDownTimer`), the `run` loop, `stepBackup`/

@@ -42,12 +42,9 @@ func (vi *vrrpInstance) getPriority() int {
 	vi.resignMu.Unlock()
 	if pending {
 		vi.mu.RLock()
-		p := vi.cfg.Priority
-		trackDown := vi.trackDown
-		trackIface := vi.cfg.TrackInterface
-		cost := vi.cfg.TrackPriorityCost
+		eff := vi.effectivePriorityLocked()
 		vi.mu.RUnlock()
-		return effectivePriority(p, cost, trackDown, trackIface)
+		return eff
 	}
 	_, effective, _ := vi.prioritySnapshot()
 	return effective
@@ -62,6 +59,10 @@ func (vi *vrrpInstance) prioritySnapshot() (configured, effective int, trackDown
 	vi.mu.RLock()
 	defer vi.mu.RUnlock()
 	configured = vi.cfg.Priority
+	if len(vi.cfg.TrackInterfaces) > 0 {
+		effective, trackDown, _ = effectivePriorityMulti(configured, vi.cfg.TrackInterfaces, vi.trackDownByIface)
+		return configured, effective, trackDown
+	}
 	effective = effectivePriority(configured, vi.cfg.TrackPriorityCost, vi.trackDown, vi.cfg.TrackInterface)
 	// trackDown names an ACTIVE demotion branch exactly as before
 	// (#17145 pure refactor): 0/255 pass through and a zero cost with
@@ -86,6 +87,12 @@ func (vi *vrrpInstance) setTrackDown(down bool) {
 	changed := vi.trackDown != down
 	vi.trackDown = down
 	trackIface := vi.cfg.TrackInterface
+	if trackIface != "" {
+		if vi.trackDownByIface == nil {
+			vi.trackDownByIface = make(map[string]bool)
+		}
+		vi.trackDownByIface[trackIface] = down
+	}
 	vi.mu.Unlock()
 	if changed && trackIface != "" {
 		slog.Info("vrrp: tracked interface state change",
@@ -103,6 +110,12 @@ func (vi *vrrpInstance) seedTrackDown(down bool) {
 	vi.trackDown = down
 	vi.trackGen++
 	trackIface := vi.cfg.TrackInterface
+	if trackIface != "" {
+		if vi.trackDownByIface == nil {
+			vi.trackDownByIface = make(map[string]bool)
+		}
+		vi.trackDownByIface[trackIface] = down
+	}
 	vi.mu.Unlock()
 	if changed && trackIface != "" {
 		slog.Info("vrrp: tracked interface state change",
@@ -111,47 +124,152 @@ func (vi *vrrpInstance) seedTrackDown(down bool) {
 	}
 }
 
+// seedTrackDownMap replaces per-interface down state across all tracked
+// interfaces and advances trackGen (#20933).
+func (vi *vrrpInstance) seedTrackDownMap(downByIface map[string]bool) {
+	vi.mu.Lock()
+	vi.trackGen++
+	if len(downByIface) == 0 {
+		vi.trackDownByIface = nil
+		vi.trackDown = false
+		vi.mu.Unlock()
+		return
+	}
+	m := make(map[string]bool, len(downByIface))
+	anyDown := false
+	for k, v := range downByIface {
+		m[k] = v
+		if v {
+			anyDown = true
+		}
+	}
+	vi.trackDownByIface = m
+	vi.trackDown = anyDown
+	_, _, withdrawn := effectivePriorityMulti(vi.cfg.Priority, vi.cfg.TrackInterfaces, vi.trackDownByIface)
+	vi.mu.Unlock()
+	if withdrawn {
+		select {
+		case vi.configUpdatedCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// tracksInterfaceLocked reports whether ifName is tracked by this instance.
+// Caller holds vi.mu.
+func (vi *vrrpInstance) tracksInterfaceLocked(ifName string) bool {
+	if vi.cfg.TrackInterface == ifName {
+		return true
+	}
+	for _, tr := range vi.cfg.TrackInterfaces {
+		if tr.Interface == ifName {
+			return true
+		}
+	}
+	return false
+}
+
+// syncAnyTrackDownLocked refreshes legacy vi.trackDown from trackDownByIface.
+// Caller holds vi.mu.
+func (vi *vrrpInstance) syncAnyTrackDownLocked() {
+	anyDown := false
+	for _, tr := range vi.cfg.TrackInterfaces {
+		if vi.trackDownByIface[tr.Interface] {
+			anyDown = true
+			break
+		}
+	}
+	if len(vi.cfg.TrackInterfaces) == 0 && vi.cfg.TrackInterface != "" {
+		anyDown = vi.trackDownByIface[vi.cfg.TrackInterface]
+	}
+	vi.trackDown = anyDown
+}
+
 // setTrackDownFor updates trackDown only if the instance still tracks ifName,
-// checked atomically under vi.mu (#19897).
+// checked atomically under vi.mu (#19897, #20933).
 func (vi *vrrpInstance) setTrackDownFor(ifName string, down bool) {
 	if ifName == "" {
 		return
 	}
 	vi.mu.Lock()
-	if vi.cfg.TrackInterface != ifName {
+	if !vi.tracksInterfaceLocked(ifName) {
 		vi.mu.Unlock()
 		return
 	}
-	changed := vi.trackDown != down
-	vi.trackDown = down
+	if vi.trackDownByIface == nil {
+		vi.trackDownByIface = make(map[string]bool)
+	}
+	prev := vi.trackDownByIface[ifName]
+	changed := prev != down
+	vi.trackDownByIface[ifName] = down
+	vi.syncAnyTrackDownLocked()
+	_, _, withdrawn := effectivePriorityMulti(vi.cfg.Priority, vi.cfg.TrackInterfaces, vi.trackDownByIface)
 	vi.mu.Unlock()
 	if changed {
 		slog.Info("vrrp: tracked interface state change",
 			"key", vi.key(), "track_interface", ifName,
 			"down", down, "effective_priority", vi.getPriority())
+	}
+	if changed && withdrawn {
+		select {
+		case vi.configUpdatedCh <- struct{}{}:
+		default:
+		}
 	}
 }
 
 // setTrackDownIfMatch commits a fallback-polled observation only when the
 // instance still tracks ifName at the same trackGen captured before linkState
-// I/O (#19897). Both an A->B edit and an A->B->A replacement are excluded.
+// I/O (#19897, #20933). Both an A->B edit and an A->B->A replacement are excluded.
 func (vi *vrrpInstance) setTrackDownIfMatch(ifName string, wantGen uint64, down bool) {
 	if ifName == "" {
 		return
 	}
 	vi.mu.Lock()
-	if vi.cfg.TrackInterface != ifName || vi.trackGen != wantGen {
+	if !vi.tracksInterfaceLocked(ifName) || vi.trackGen != wantGen {
 		vi.mu.Unlock()
 		return
 	}
-	changed := vi.trackDown != down
-	vi.trackDown = down
+	if vi.trackDownByIface == nil {
+		vi.trackDownByIface = make(map[string]bool)
+	}
+	prev := vi.trackDownByIface[ifName]
+	changed := prev != down
+	vi.trackDownByIface[ifName] = down
+	vi.syncAnyTrackDownLocked()
+	_, _, withdrawn := effectivePriorityMulti(vi.cfg.Priority, vi.cfg.TrackInterfaces, vi.trackDownByIface)
 	vi.mu.Unlock()
 	if changed {
 		slog.Info("vrrp: tracked interface state change",
 			"key", vi.key(), "track_interface", ifName,
 			"down", down, "effective_priority", vi.getPriority())
 	}
+	if changed && withdrawn {
+		select {
+		case vi.configUpdatedCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// trackedInterfacesSnapshot returns all tracked Linux interface names and the
+// current tracking generation under one vi.mu.RLock (#20933).
+func (vi *vrrpInstance) trackedInterfacesSnapshot() ([]string, uint64) {
+	vi.mu.RLock()
+	defer vi.mu.RUnlock()
+	if len(vi.cfg.TrackInterfaces) > 0 {
+		names := make([]string, 0, len(vi.cfg.TrackInterfaces))
+		for _, tr := range vi.cfg.TrackInterfaces {
+			if tr.Interface != "" {
+				names = append(names, tr.Interface)
+			}
+		}
+		return names, vi.trackGen
+	}
+	if vi.cfg.TrackInterface != "" {
+		return []string{vi.cfg.TrackInterface}, vi.trackGen
+	}
+	return nil, vi.trackGen
 }
 
 // trackedInterface returns the tracked Linux interface name, or "" when
@@ -304,7 +422,8 @@ func (m *Manager) pollTrackedLinks() {
 	m.mu.RLock()
 	tracked := make(map[string][]trackedPollTarget)
 	for key, vi := range m.instances {
-		if name, gen := vi.trackedSnapshot(); name != "" {
+		names, gen := vi.trackedInterfacesSnapshot()
+		for _, name := range names {
 			tracked[name] = append(tracked[name], trackedPollTarget{
 				key:      key,
 				vi:       vi,
@@ -379,8 +498,11 @@ func (m *Manager) isInterfaceTracked(ifName string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, vi := range m.instances {
-		if name, _ := vi.trackedSnapshot(); name == ifName {
-			return true
+		names, _ := vi.trackedInterfacesSnapshot()
+		for _, name := range names {
+			if name == ifName {
+				return true
+			}
 		}
 	}
 	return false
@@ -406,6 +528,30 @@ func (m *Manager) applyTrackedLinkState(ifName string, up bool) {
 	for _, vi := range m.instances {
 		vi.setTrackDownFor(ifName, !up)
 	}
+}
+
+// seedTrackStateMulti initializes per-interface down state across all tracked
+// interfaces in tracks (#20933).
+func (m *Manager) seedTrackStateMulti(vi *vrrpInstance, tracks []TrackEntry) {
+	if len(tracks) == 0 {
+		vi.seedTrackDownMap(nil)
+		return
+	}
+	downByIface := make(map[string]bool, len(tracks))
+	for _, tr := range tracks {
+		if tr.Interface == "" {
+			continue
+		}
+		up, err := m.linkState(tr.Interface)
+		if err != nil {
+			slog.Warn("vrrp: tracked interface lookup failed, treating as down",
+				"key", vi.key(), "track_interface", tr.Interface, "err", err)
+			downByIface[tr.Interface] = true
+			continue
+		}
+		downByIface[tr.Interface] = !up
+	}
+	vi.seedTrackDownMap(downByIface)
 }
 
 // seedTrackState initializes an instance's trackDown from current

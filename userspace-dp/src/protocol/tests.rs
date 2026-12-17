@@ -5014,6 +5014,8 @@ fn wire_invariant_default_specimens() {
             secure_tunnel: true,
             link_up: Some(true),
             family_mpls: true,
+            vrrp_virtual_macs: vec!["00:00:5e:00:01:0a".into()],
+            vrrp_no_accept_ips: vec!["192.0.2.1".into()],
             ..Default::default()
         }),
     );

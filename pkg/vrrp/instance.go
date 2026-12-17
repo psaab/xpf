@@ -203,6 +203,7 @@ type vrrpInstance struct {
 
 	trackDown bool   // tracked interface (cfg.TrackInterface) is down (#1814); guarded by mu
 	trackGen  uint64 // monotonic generation bumped on tracked-interface changes/seeds (#19897); guarded by mu
+	vrrpParityState20933
 
 	// Last-seen accepted master advertisement (#2082). Recorded by
 	// handleBackupRx / handleMasterRx only for an advert accepted as the
@@ -544,6 +545,10 @@ type configChange15689 struct {
 // vi.mu (read or write); it never takes the lock itself (mirrors
 // advertIntervalLocked, #6230).
 func (vi *vrrpInstance) effectivePriorityLocked() int {
+	if len(vi.cfg.TrackInterfaces) > 0 {
+		eff, _, _ := effectivePriorityMulti(vi.cfg.Priority, vi.cfg.TrackInterfaces, vi.trackDownByIface)
+		return eff
+	}
 	return effectivePriority(vi.cfg.Priority, vi.cfg.TrackPriorityCost, vi.trackDown, vi.cfg.TrackInterface)
 }
 
@@ -834,11 +839,7 @@ func (vi *vrrpInstance) updateConfigHeld(cfg Instance, heldRETH bool) {
 	vi.cfg.PreemptHoldTime = cfg.PreemptHoldTime
 	vi.cfg.AdvertiseInterval = cfg.AdvertiseInterval
 	vi.cfg.GARPCount = cfg.GARPCount
-	if vi.cfg.TrackInterface != cfg.TrackInterface {
-		vi.trackGen++
-	}
-	vi.cfg.TrackInterface = cfg.TrackInterface
-	vi.cfg.TrackPriorityCost = cfg.TrackPriorityCost
+	vi.applyParityConfigLocked(cfg)
 	vi.desiredPreempt = cfg.Preempt
 	// Record the change BEFORE signalling (#15689): the run loop takes
 	// this snapshot when it consumes configUpdatedCh to decide whether
@@ -1297,6 +1298,9 @@ func (vi *vrrpInstance) stepMaster(masterDownTimer, advertTimer *time.Timer) (st
 		vi.reconcileDemotedMasterTimers(masterDownTimer, advertTimer)
 	case <-vi.configUpdatedCh:
 		if vi.reconcileDemotedMasterTimers(masterDownTimer, advertTimer) {
+			return false
+		}
+		if vi.stepDownIfTrackWithdrawn(masterDownTimer, advertTimer) {
 			return false
 		}
 		// Day-2 in-place update while MASTER (#15689). Consuming the

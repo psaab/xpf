@@ -268,6 +268,16 @@ type StaticNeighborEntry struct {
 	MAC    string // canonical 6-octet unicast MAC address
 }
 
+// VRRPTrackInterface configures one tracked interface for a VRRP group (#20933).
+// When WithdrawOnDown is true (authored via `decrement 0`), a down link drops
+// the virtual router's effective priority to 0 (link-down withdrawal) instead
+// of subtracting a partial PriorityCost.
+type VRRPTrackInterface struct {
+	Interface      string
+	PriorityCost   int  // 1..254 priority reduction while down
+	WithdrawOnDown bool // true when `decrement 0` is configured (#20933)
+}
+
 // VRRPGroup defines a VRRP (Virtual Router Redundancy Protocol) group.
 type VRRPGroup struct {
 	ID               int
@@ -280,7 +290,19 @@ type VRRPGroup struct {
 	PreemptSet        bool
 	PreemptHoldTime   int // seconds a higher-priority backup waits before preempting a live lower-priority master; 0 = immediate (Junos `preempt hold-time`)
 	AcceptData        bool
-	AdvertiseInterval int // seconds, default 1
+	AcceptDataSet     bool // #20933: records explicit `accept-data` or `no-accept-data`
+	AdvertiseInterval int  // seconds, default 1
+	// FastIntervalMS is the sub-second IPv4 VRRPv3 `fast-interval` in
+	// milliseconds (10..40000, quantized to 10ms centiseconds on wire, #20933).
+	// 0 = unset (falls back to AdvertiseInterval).
+	FastIntervalMS int
+	// Version selects VRRP protocol version: 0/3 = VRRPv3 (RFC 5798/9568),
+	// 2 = VRRPv2 (RFC 3768, IPv4-only) (#20933).
+	Version int
+	// ChecksumMode selects IPv4 VRRPv3 TX checksum form (#20933):
+	// "" or "pseudo-header" (RFC 5798/keepalived/FRR default),
+	// "rfc9568" (RFC 9568 no-pseudo-header), or "auto" (adapt to peer).
+	ChecksumMode string
 	// Inet6AdvertiseIntervalMS is the Junos `inet6-advertise-interval`
 	// in milliseconds (100..40000, #16558), kept distinct from the
 	// seconds AdvertiseInterval so sub-second IPv6 cadence survives to
@@ -293,8 +315,11 @@ type VRRPGroup struct {
 	VirtualLinkLocalAddress string
 	AuthType                string // "md5" or ""
 	AuthKey                 Secret // VRRP auth key; redacted on JSON/YAML marshal (#2053)
-	TrackInterface          string // lower priority if interface is down
-	TrackPriorityDelta      int    // how much to lower priority
+	TrackInterface          string // lower priority if interface is down (first entry mirror)
+	TrackPriorityDelta      int    // how much to lower priority (first entry mirror)
+	// TrackInterfaces holds all tracked interfaces in configured order (#20933).
+	// TrackInterface / TrackPriorityDelta mirror entry 0 for backward compatibility.
+	TrackInterfaces []VRRPTrackInterface
 }
 
 // DHCPv6ClientConfig holds DHCPv6 client options (dhcpv6-client stanza).

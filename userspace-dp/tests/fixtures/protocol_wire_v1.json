@@ -3968,6 +3968,12 @@
     "tunnel_mode": "",
     "unit_count": 0,
     "vlan_id": 0,
+    "vrrp_no_accept_ips": [
+      "192.0.2.1"
+    ],
+    "vrrp_virtual_macs": [
+      "00:00:5e:00:01:0a"
+    ],
     "zone": ""
   },
   "ipsec_bindless_selector_snapshot": {

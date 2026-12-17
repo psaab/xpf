@@ -455,7 +455,7 @@ func gateLeafChangesWarnings(g gateLeaf, pre string, epath []string) bool {
 // table export`/`generate route policy`/`rib-groups import-rib` compare; the
 // `generate route discard` flag and `rib-groups import-policy` advisory/blind
 // rows are recorded in testdata/spelling_gate_members_7484.txt).
-const gateCoverageFloor = 1105 // #19581 (1085) + #19587 (+2 -> 1087) + #19576 (+10 VXLAN/EVPN -> 1097) + #19811 (+2 tailscale control-protocol -> 1099) + #19812 (+1 appid protocols-file -> 1100) + #20004 (+5 BGP authentication-key-file advisory -> COMPARED via AuthPasswordUnresolved -> 1105).
+const gateCoverageFloor = 1110 // #19581 (1085) + #19587 (+2 -> 1087) + #19576 (+10 VXLAN/EVPN -> 1097) + #19811 (+2 tailscale control-protocol -> 1099) + #19812 (+1 appid protocols-file -> 1100) + #20004 (+5 -> 1105) + #20933 (+5 VRRP parity leaves: version x3, fast-interval, checksum-mode -> 1110).
 
 var gateBlindCeiling = map[gateBlindClass]int{
 	// #7492 moved leaves out of `unreachable` in two rounds. The parent
@@ -714,7 +714,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// #12825 adds `security policy-stats system-wide` to this class after its
 	// accepted value began warning as ignored; the member registry records it.
 	// #12937 measures this population at 45.
-	gateBlindAdvisory: 112, // #20004: -5 BGP authentication-key-file leaves moved to COMPARED via AuthPasswordUnresolved; previously 117 (#19589).
+	gateBlindAdvisory: 118, // #20004 (112) + #20933 (+6: `track interface <*> decrement` and `track-interface <*> decrement` across vrrp-group v4/v6 & vrrp-inet6-group, mirroring sibling `priority-cost` -> 118).
 	// #7132 raised this 175 -> 176 for `system ntp server ... prefer`.
 	//
 	// Raised deliberately, and it is the one kind of raise that is not a
@@ -806,7 +806,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// named in the members registry diff, not just counted.
 	// #10078's four modeled ALG `disable` leaves are value-less flags, raising
 	// the measured ceiling 239 -> 243; their kind roots leave `unreachable`.
-	gateBlindFlag: 307, // #19587 (306) + #19576 (+1: `bridge-domains <*> vxlan ingress-node-replication` value-less flag -> 307).
+	gateBlindFlag: 310, // #19587 (306) + #19576 (+1 -> 307) + #20933 (+3: `no-accept-data` value-less flag under vrrp-group v4/v6 & vrrp-inet6-group -> 310).
 	// #9882 raises it 43 -> 44. The three-color twin,
 	// `firewall three-color-policer <*> then forwarding-class`, lands here
 	// because the differential's three-color parent stanza does not compile

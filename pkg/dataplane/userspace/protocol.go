@@ -1903,7 +1903,9 @@ type InterfaceSnapshot struct {
 	// carries a non-nil value.
 	LinkUp *bool `json:"link_up,omitempty"`
 	// FamilyMPLS marks logical units with `family mpls` enabled (#19577).
-	FamilyMPLS bool `json:"family_mpls,omitempty"`
+	FamilyMPLS      bool     `json:"family_mpls,omitempty"`
+	VRRPVirtualMACs []string `json:"vrrp_virtual_macs,omitempty"`  // RFC VRRP vMACs admitted on this interface (#20933)
+	VRRPNoAcceptIPs []string `json:"vrrp_no_accept_ips,omitempty"` // non-owner no-accept-data VIPs (#20933)
 }
 
 type FabricSnapshot struct {

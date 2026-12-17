@@ -518,8 +518,19 @@ func vrrpGroupSchemaNode(v6 bool) *schemaNode {
 				children:      nil,
 			},
 		}},
-		"no-preempt":  {desc: "Disable preemption (preempt is on by default)", children: nil},
-		"accept-data": {desc: "Accept packets sent to the virtual address", children: nil},
+		"no-preempt":     {desc: "Disable preemption (preempt is on by default)", children: nil},
+		"accept-data":    {desc: "Accept packets sent to the virtual address", children: nil},
+		"no-accept-data": {desc: "Drop host-inbound packets sent to the virtual address unless owner (RFC 5798/9568 Accept_Mode=false)", children: nil},
+		"version": {
+			desc:          "VRRP protocol version (2 = RFC 3768 IPv4-only, 3 = RFC 5798/9568 default)",
+			args:          1,
+			placeholder:   "<2|3>",
+			valueType:     ValueEnumOf,
+			valueDesc:     "VRRP protocol version (2 | 3)",
+			valueExamples: []string{"2", "3"},
+			validator:     ValidateEnum([]string{"2", "3"}),
+			children:      nil,
+		},
 		"advertise-interval": {
 			desc:          "Advertisement interval",
 			args:          1,
@@ -534,10 +545,30 @@ func vrrpGroupSchemaNode(v6 bool) *schemaNode {
 		"authentication-key":  {desc: "Authentication key", args: 1, placeholder: "<key>", children: nil},
 		"track-interface": {desc: "Interface to track", args: 1, placeholder: "<interface>", closedWorld: true, children: map[string]*schemaNode{
 			"priority-cost": {desc: "Priority cost subtracted while the tracked interface is down", args: 1, placeholder: "<1..254>", children: nil},
+			"decrement": {
+				desc:          "Priority decrement while tracked interface is down (0 = link-down withdrawal, 1..254 = priority drop)",
+				args:          1,
+				placeholder:   "<0..254>",
+				valueType:     ValueInteger,
+				valueDesc:     "Priority decrement while tracked interface is down (0 = link-down withdrawal, 1..254 = priority drop)",
+				valueExamples: []string{"0", "10", "50"},
+				validator:     ValidateInteger(0, 254),
+				children:      nil,
+			},
 		}},
 		"track": {desc: "Interface tracking (Junos track container)", children: map[string]*schemaNode{
 			"interface": {desc: "Interface to track", args: 1, placeholder: "<interface>", closedWorld: true, children: map[string]*schemaNode{
 				"priority-cost": {desc: "Priority cost subtracted while the tracked interface is down", args: 1, placeholder: "<1..254>", children: nil},
+				"decrement": {
+					desc:          "Priority decrement while tracked interface is down (0 = link-down withdrawal, 1..254 = priority drop)",
+					args:          1,
+					placeholder:   "<0..254>",
+					valueType:     ValueInteger,
+					valueDesc:     "Priority decrement while tracked interface is down (0 = link-down withdrawal, 1..254 = priority drop)",
+					valueExamples: []string{"0", "10", "50"},
+					validator:     ValidateInteger(0, 254),
+					children:      nil,
+				},
 			}},
 		}},
 		"track-priority-cost": {desc: "Priority cost when tracked interface fails", args: 1, placeholder: "<cost>", children: nil},
@@ -545,7 +576,39 @@ func vrrpGroupSchemaNode(v6 bool) *schemaNode {
 		// `virtual-inet6-address` inside `vrrp-inet6-group`. Declared only
 		// on the v6 node so the v4 group keeps rejecting it as unknown.
 	}
+	if !v6 {
+		children["fast-interval"] = &schemaNode{
+			desc:          "Sub-second IPv4 VRRPv3 advertisement interval (milliseconds, 10ms centisecond quantum)",
+			args:          1,
+			placeholder:   "<milliseconds>",
+			valueType:     ValueInteger,
+			valueDesc:     "IPv4 VRRPv3 fast advertisement interval in milliseconds (10..40000)",
+			valueExamples: []string{"100", "500", "1000"},
+			validator:     ValidateInteger(10, 40000),
+			children:      nil,
+		}
+		children["checksum-mode"] = &schemaNode{
+			desc:          "IPv4 VRRPv3 TX checksum mode (RFC 9568 vs RFC 5798 pseudo-header vs auto-adapt)",
+			args:          1,
+			placeholder:   "<mode>",
+			valueType:     ValueEnumOf,
+			valueDesc:     "IPv4 VRRPv3 TX checksum mode (rfc9568 | pseudo-header | auto)",
+			valueExamples: []string{"rfc9568", "pseudo-header", "auto"},
+			validator:     ValidateEnum([]string{"rfc9568", "pseudo-header", "auto"}),
+			children:      nil,
+		}
+	}
 	if v6 {
+		children["version"] = &schemaNode{
+			desc:          "VRRP protocol version (IPv6 requires version 3)",
+			args:          1,
+			placeholder:   "<3>",
+			valueType:     ValueEnumOf,
+			valueDesc:     "VRRP protocol version (3)",
+			valueExamples: []string{"3"},
+			validator:     ValidateEnum([]string{"3"}),
+			children:      nil,
+		}
 		// #16558: Junos `inet6-advertise-interval` is MILLISECONDS
 		// (100..40000) for the IPv6 group; it maps to
 		// VRRPGroup.Inet6AdvertiseIntervalMS and then directly to the

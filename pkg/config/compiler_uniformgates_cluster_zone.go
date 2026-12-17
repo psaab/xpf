@@ -179,6 +179,17 @@ func runUniformGatesClusterZone(tree *ConfigTree, cfg *Config, opts compileOpts)
 		}
 	}
 
+	// #20933: VRRP parity semantic gate (version, fast-interval, checksum-mode,
+	// multi-interface tracking bounds). Lenient on load / peer-sync (#1960).
+	if err := validateVRRPParityStrict20933(cfg); err != nil {
+		if opts.lenientVRRPGroupTimers {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("vrrp-group parity (downgraded to warning on tolerant path): %v", err))
+		} else {
+			return err
+		}
+	}
+
 	// #9039 reth-advertise-interval wire-width gate, the MILLISECONDS sibling
 	// of the #8483 seconds gate immediately above. Same 12-bit centisecond
 	// field, same silent-aliasing consequence, and it had no compiled-Config

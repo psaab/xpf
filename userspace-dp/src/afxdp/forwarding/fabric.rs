@@ -275,10 +275,17 @@ pub(in crate::afxdp) fn ingress_destination_mac_accepted_with_logical(
                 .filter(|mac| *mac != [0; 6])
         });
 
-    match expected_mac {
-        Some(expected) => dst_mac == expected,
-        None => false,
+    if let Some(expected) = expected_mac
+        && dst_mac == expected
+    {
+        return true;
     }
+    if let Some(vmacs) = forwarding.parity.vrrp_vmacs_for_logical(logical_ifindex)
+        && vmacs.contains(dst_mac)
+    {
+        return true;
+    }
+    false
 }
 /// Whether an ingress frame is an L2 group delivery carrying a unicast IP
 /// destination. This is distinct from `ingress_destination_mac_accepted`:

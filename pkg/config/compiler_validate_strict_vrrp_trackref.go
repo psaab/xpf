@@ -66,15 +66,27 @@ func validateVRRPTrackInterfaceRefStrict(cfg *Config) error {
 			sort.Strings(gkeys)
 			for _, gk := range gkeys {
 				vg := unit.VRRPGroups[gk]
-				if vg == nil || vg.TrackInterface == "" {
+				if vg == nil {
 					continue
 				}
-				if reason := unresolvedInterfaceRef(declared, vg.TrackInterface); reason != "" {
-					return fmt.Errorf("interfaces %s unit %d vrrp-group %d: track-interface %s %s — "+
-						"it resolves to no configured device, so the tracked link state is never "+
-						"seen and the group advertises its priority minus the track cost for the "+
-						"life of the config; name a configured interface or unit (#15048)",
-						ifName, un, vg.ID, vg.TrackInterface, reason)
+				var refs []string
+				if len(vg.TrackInterfaces) > 0 {
+					for _, tr := range vg.TrackInterfaces {
+						if tr.Interface != "" {
+							refs = append(refs, tr.Interface)
+						}
+					}
+				} else if vg.TrackInterface != "" {
+					refs = append(refs, vg.TrackInterface)
+				}
+				for _, ref := range refs {
+					if reason := unresolvedInterfaceRef(declared, ref); reason != "" {
+						return fmt.Errorf("interfaces %s unit %d vrrp-group %d: track-interface %s %s — "+
+							"it resolves to no configured device, so the tracked link state is never "+
+							"seen and the group advertises its priority minus the track cost for the "+
+							"life of the config; name a configured interface or unit (#15048)",
+							ifName, un, vg.ID, ref, reason)
+					}
 				}
 			}
 		}

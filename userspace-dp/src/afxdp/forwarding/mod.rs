@@ -774,3 +774,7 @@ mod tests_linkdown_static_fallback_19229;
 #[cfg(test)]
 #[path = "tests_fabric_pin_19489.rs"]
 mod tests_fabric_pin_19489;
+// #20933: VRRP virtual MAC bitset + Accept_Mode=false host-inbound parity.
+#[cfg(test)]
+#[path = "vrrp_parity_20933_tests.rs"]
+mod vrrp_parity_20933_tests;

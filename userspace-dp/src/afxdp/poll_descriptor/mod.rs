@@ -1626,7 +1626,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 };
                 let fabric_link_ingress = native_ingress_memo.is_some_and(|m| m.fabric_link_ingress);
                 if let Some(memo) = native_ingress_memo
-                    && !memo.dst_mac_accepted(pre_decap_frame)
+                    && !memo.dst_mac_accepted(worker_ctx.forwarding, pre_decap_frame)
                 {
                     telemetry.counters.cold().dst_mac_dropped += 1;
                     binding.scratch.scratch_recycle.push(desc.addr);

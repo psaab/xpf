@@ -310,6 +310,24 @@ pub(crate) struct InterfaceSnapshot {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub family_mpls: bool,
+    /// #20933: RFC VRRP virtual MACs (`00:00:5e:00:01:<vrid>` / `02:<vrid>`)
+    /// accepted for unicast ingress on this routed interface.
+    #[serde(
+        rename = "vrrp_virtual_macs",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protocol::null_tolerant_vec"
+    )]
+    pub vrrp_virtual_macs: Vec<String>,
+    /// #20933: non-owner VRRP VIPs configured with `no-accept-data`
+    /// (`Accept_Mode=false`) whose host-inbound IP traffic is dropped.
+    #[serde(
+        rename = "vrrp_no_accept_ips",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protocol::null_tolerant_vec"
+    )]
+    pub vrrp_no_accept_ips: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

@@ -172,15 +172,24 @@ const vrrpInet6DupTrackHier15762 = `interfaces {
     }
 }`
 
-// Strict: duplicate track-interface under vrrp-inet6-group rejects.
+// Strict: duplicate same-interface track-interface under vrrp-inet6-group rejects;
+// multiple distinct tracked interfaces compile cleanly (#20933).
 // Lenient: first track-interface wins with a warning, as for vrrp-group.
 func TestVRRPInet6DuplicateTrack15762(t *testing.T) {
-	if _, err := CompileConfig(parseHierText(t, vrrpInet6DupTrackHier15762)); err == nil {
-		t.Fatal("strict: duplicate track-interface under vrrp-inet6-group must reject")
+	cfgMulti, err := CompileConfig(parseHierText(t, vrrpInet6DupTrackHier15762))
+	if err != nil {
+		t.Fatalf("distinct multi-track under vrrp-inet6-group must compile (#20933): %v", err)
+	}
+	if vg := firstVRRPGroupWithVIP(t, cfgMulti, vrrpInet6VIP15762); vg == nil || len(vg.TrackInterfaces) != 2 {
+		t.Fatalf("distinct multi-track TrackInterfaces wrong: %+v", vg)
+	}
+	sameIfaceDup := strings.Replace(vrrpInet6DupTrackHier15762, "track-interface ge-0/0/2", "track-interface ge-0/0/1", 1)
+	if _, err := CompileConfig(parseHierText(t, sameIfaceDup)); err == nil {
+		t.Fatal("strict: duplicate same-interface track-interface under vrrp-inet6-group must reject")
 	} else if !strings.Contains(err.Error(), "track-interface") {
 		t.Fatalf("strict: error must mention track-interface, got: %v", err)
 	}
-	cfg, err := CompileConfigLenient(parseHierText(t, vrrpInet6DupTrackHier15762))
+	cfg, err := CompileConfigLenient(parseHierText(t, sameIfaceDup))
 	if err != nil {
 		t.Fatalf("CompileConfigLenient: %v", err)
 	}

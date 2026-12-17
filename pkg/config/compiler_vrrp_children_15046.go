@@ -177,13 +177,19 @@ func validateVRRPGroupChildrenAST15046(nodes []*Node, prefix string, lenient boo
 			}
 			if n.Name() == "vrrp-group" {
 				idPath := joinNodePath(prefix, vrrpGroupIDKeys(n))
-				if err := checkVRRPGroupChildren15046(n, idPath, family, permitted, declared, trackPermitted, trackDeclared, report, reportMissingValue); err != nil {
-					return err
+				if family == "inet6" {
+					if err := checkVRRPGroupChildren15046(n, idPath, family, true, permitted6, declared6, trackPermitted, trackDeclared, report, reportMissingValue); err != nil {
+						return err
+					}
+				} else {
+					if err := checkVRRPGroupChildren15046(n, idPath, family, false, permitted, declared, trackPermitted, trackDeclared, report, reportMissingValue); err != nil {
+						return err
+					}
 				}
 			}
 			if n.Name() == "vrrp-inet6-group" {
 				idPath := joinNodePath(prefix, vrrpGroupIDKeys(n))
-				if err := checkVRRPGroupChildren15046(n, idPath, family, permitted6, declared6, trackPermitted, trackDeclared, report, reportMissingValue); err != nil {
+				if err := checkVRRPGroupChildren15046(n, idPath, family, true, permitted6, declared6, trackPermitted, trackDeclared, report, reportMissingValue); err != nil {
 					return err
 				}
 			}
@@ -199,13 +205,8 @@ func validateVRRPGroupChildrenAST15046(nodes []*Node, prefix string, lenient boo
 	return warnings, nil
 }
 
-func checkVRRPGroupChildren15046(vg *Node, idPath, family string, permitted map[string]bool, declared []string, trackPermitted map[string]bool, trackDeclared []string, report func(string, string, []string) error, reportMissingValue func(string, string) error) error {
-	// Keys-packed run on the group node itself: tokens past the
-	// identity (`vrrp-group <id>`) are property spellings. A token
-	// that is not a declared property and not a declared property's
-	// value position is unknown. Value positions are skipped using
-	// the schema arity of the preceding property (mirroring how
-	// parseVRRPGroups' Keys walk consumes values).
+func checkVRRPGroupChildren15046(vg *Node, idPath, family string, isV6 bool, permitted map[string]bool, declared []string, trackPermitted map[string]bool, trackDeclared []string, report func(string, string, []string) error, reportMissingValue func(string, string) error) error {
+	schemaNode := vrrpGroupSchemaNode(isV6)
 	keys := vg.Keys
 	for i := 2; i < len(keys); i++ {
 		tok := keys[i]
@@ -218,9 +219,7 @@ func checkVRRPGroupChildren15046(vg *Node, idPath, family string, permitted map[
 		if !permitted[tok] {
 			return report(idPath, tok, declared)
 		}
-		// Skip this property's value span. The v6 node is a superset of
-		// the v4 leaf set, so one lookup covers both group spellings.
-		if child := vrrpGroupSchemaNode(true).children[tok]; child != nil {
+		if child := schemaNode.children[tok]; child != nil {
 			// A multi-value VIP leaf (`virtual-address` /
 			// `virtual-inet6-address`, args=1, multi, ValueCIDR) packs
 			// either a bracketed list (`[ A B ]`) or a bare multi-value
@@ -274,7 +273,7 @@ func checkVRRPGroupChildren15046(vg *Node, idPath, family string, permitted map[
 	// reads (flat-set chains become one node per property). The v6 node
 	// is a superset of the v4 leaf set (#15199), so one expansion covers
 	// both group spellings.
-	props := expandFlatRun(vg.Children, vrrpGroupSchemaNode(true))
+	props := expandFlatRun(vg.Children, schemaNode)
 	for _, prop := range props {
 		if prop == nil || len(prop.Keys) == 0 {
 			continue

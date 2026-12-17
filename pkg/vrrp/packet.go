@@ -55,13 +55,24 @@ const (
 	MaxAdvertAddrCount = 255
 )
 
-// VRRPPacket represents a VRRPv3 advertisement packet (RFC 5798).
+// VRRPPacket represents a VRRPv3 (RFC 5798/9568) or VRRPv2 (RFC 3768)
+// advertisement packet (#20933).
 type VRRPPacket struct {
+	Version      uint8 // 0 or 3 = VRRPv3; 2 = VRRPv2 (IPv4 only)
 	VRID         uint8
 	Priority     uint8
-	MaxAdvertInt uint16 // centiseconds (default 100 = 1s)
+	MaxAdvertInt uint16 // centiseconds (default 100 = 1s; v2 wire is whole seconds * 100)
 	IPAddresses  []net.IP
 	SrcIP        net.IP // source IP of the sender (for RFC 5798 §6.4.3 tie-breaking)
+	// NoPseudoHeader controls IPv4 VRRPv3 TX checksum form (#20933):
+	// false (default) emits the RFC 5798 pseudo-header checksum; true emits
+	// the RFC 9568 no-pseudo-header checksum. Ignored for VRRPv2 (never uses
+	// pseudo-header) and IPv6 (always uses pseudo-header).
+	NoPseudoHeader bool
+	// SawPseudoHeader / SawNoPseudoHeader are populated by ParseVRRPPacket
+	// on IPv4 VRRPv3 RX so auto-adapt checksum mode can match the peer.
+	SawPseudoHeader   bool
+	SawNoPseudoHeader bool
 }
 
 // Marshal serializes a VRRPv3 advertisement packet.
@@ -72,31 +83,55 @@ type VRRPPacket struct {
 // which for IPv4 checksummed the VRRP message only (no pseudo-header).
 // Both srcIP and dstIP are therefore required for IPv4 as well as IPv6.
 func (p *VRRPPacket) Marshal(isIPv6 bool, srcIP, dstIP net.IP) ([]byte, error) {
+	ver := p.Version
+	if ver == 0 {
+		ver = vrrpVersion
+	}
+	if ver != vrrpVersion && ver != vrrpVersion2 {
+		return nil, fmt.Errorf("unsupported VRRP version: %d", ver)
+	}
+	if ver == vrrpVersion2 && isIPv6 {
+		return nil, fmt.Errorf("VRRPv2 (RFC 3768) does not support IPv6")
+	}
+
 	addrSize := 4
 	if isIPv6 {
 		addrSize = 16
 	}
 
 	count := len(p.IPAddresses)
-	// Reject before serializing: the count is written to a single u8 wire byte
-	// (buf[3]), so >255 addresses would narrow lossily (256→Count 0) and a
-	// 0-address advert is meaningless per RFC 5798 §5.2.4. Surface the
-	// misconfiguration instead of emitting an advert with a wrong Count.
 	if count < MinAdvertAddrCount || count > MaxAdvertAddrCount {
 		return nil, fmt.Errorf("VRRP advert address count %d out of range %d..%d",
 			count, MinAdvertAddrCount, MaxAdvertAddrCount)
 	}
 	pktLen := vrrpHeaderLen + count*addrSize
+	if ver == vrrpVersion2 {
+		pktLen += vrrpV2AuthLen
+	}
 	buf := make([]byte, pktLen)
 
 	// Byte 0: version(4 bits) | type(4 bits)
-	buf[0] = (vrrpVersion << 4) | vrrpTypeAdvert
+	buf[0] = (ver << 4) | vrrpTypeAdvert
 	buf[1] = p.VRID
 	buf[2] = p.Priority
 	buf[3] = uint8(count)
 
-	// MaxAdvertInt: top 4 bits reserved (0), bottom 12 bits = interval
-	binary.BigEndian.PutUint16(buf[4:6], p.MaxAdvertInt&0x0FFF)
+	if ver == vrrpVersion2 {
+		// RFC 3768 §5.3: byte 4 = Auth Type (0 = No Authentication),
+		// byte 5 = Adver Int in whole seconds (1..255).
+		sec := p.MaxAdvertInt / 100
+		if sec == 0 {
+			sec = 1
+		}
+		if sec > 255 {
+			sec = 255
+		}
+		buf[4] = 0
+		buf[5] = uint8(sec)
+	} else {
+		// MaxAdvertInt: top 4 bits reserved (0), bottom 12 bits = centiseconds
+		binary.BigEndian.PutUint16(buf[4:6], p.MaxAdvertInt&0x0FFF)
+	}
 
 	// Checksum placeholder
 	buf[6] = 0
@@ -121,13 +156,23 @@ func (p *VRRPPacket) Marshal(isIPv6 bool, srcIP, dstIP net.IP) ([]byte, error) {
 		off += addrSize
 	}
 
-	// Compute checksum over the RFC 5798 §5.2.8 pseudo-header + VRRP message.
-	if isIPv6 {
+	// Compute checksum:
+	//   - VRRPv2 (RFC 3768 §5.3.8): ones-complement over VRRP message only (including 8B zero auth trailer).
+	//   - VRRPv3 IPv6 (RFC 5798/9568 §5.2.8): IPv6 pseudo-header + VRRP message.
+	//   - VRRPv3 IPv4: RFC 9568 no-pseudo-header when p.NoPseudoHeader is true,
+	//     otherwise RFC 5798 pseudo-header + VRRP message.
+	if ver == vrrpVersion2 {
+		csum := onesComplementChecksum(buf)
+		binary.BigEndian.PutUint16(buf[6:8], csum)
+	} else if isIPv6 {
 		src16, dst16 := srcIP.To16(), dstIP.To16()
 		if src16 == nil || dst16 == nil {
 			return nil, fmt.Errorf("IPv6 src/dst required for checksum")
 		}
 		csum := vrrpIPv6Checksum(src16, dst16, buf)
+		binary.BigEndian.PutUint16(buf[6:8], csum)
+	} else if p.NoPseudoHeader {
+		csum := onesComplementChecksum(buf)
 		binary.BigEndian.PutUint16(buf[6:8], csum)
 	} else {
 		src4, dst4 := srcIP.To4(), dstIP.To4()
@@ -150,8 +195,11 @@ func ParseVRRPPacket(data []byte, isIPv6 bool, srcIP, dstIP net.IP) (*VRRPPacket
 	version := data[0] >> 4
 	pktType := data[0] & 0x0F
 
-	if version != vrrpVersion {
+	if version != vrrpVersion && version != vrrpVersion2 {
 		return nil, fmt.Errorf("unsupported VRRP version: %d", version)
+	}
+	if version == vrrpVersion2 && isIPv6 {
+		return nil, fmt.Errorf("VRRPv2 (RFC 3768) does not support IPv6")
 	}
 	if pktType != vrrpTypeAdvert {
 		return nil, fmt.Errorf("unsupported VRRP type: %d", pktType)
@@ -160,7 +208,15 @@ func ParseVRRPPacket(data []byte, isIPv6 bool, srcIP, dstIP net.IP) (*VRRPPacket
 	vrid := data[1]
 	priority := data[2]
 	count := int(data[3])
-	maxAdvertInt := binary.BigEndian.Uint16(data[4:6]) & 0x0FFF
+	var maxAdvertInt uint16
+	if version == vrrpVersion2 {
+		if authType := data[4]; authType != 0 {
+			return nil, fmt.Errorf("unsupported VRRPv2 authentication type: %d", authType)
+		}
+		maxAdvertInt = uint16(data[5]) * 100 // whole seconds -> centiseconds
+	} else {
+		maxAdvertInt = binary.BigEndian.Uint16(data[4:6]) & 0x0FFF
+	}
 
 	// #8321 finding 18, RECORDED DECISION — do NOT add the RFC 5798 §5.1.1.4
 	// discard rule here without re-reading this.
@@ -198,17 +254,26 @@ func ParseVRRPPacket(data []byte, isIPv6 bool, srcIP, dstIP net.IP) (*VRRPPacket
 	}
 
 	expectedLen := vrrpHeaderLen + count*addrSize
+	if version == vrrpVersion2 {
+		expectedLen += vrrpV2AuthLen
+	}
 	if len(data) < expectedLen {
 		return nil, fmt.Errorf("packet too short for %d addresses: have %d, need %d",
 			count, len(data), expectedLen)
 	}
 
+	var sawPseudo, sawNoPseudo bool
 	// Verify checksum
-	if isIPv6 {
+	if version == vrrpVersion2 {
+		// RFC 3768 §5.3.8: ones-complement over VRRP message only (no pseudo-header).
+		if onesComplementChecksum(data[:expectedLen]) != 0 {
+			return nil, fmt.Errorf("VRRPv2 checksum verification failed")
+		}
+		sawNoPseudo = true
+	} else if isIPv6 {
 		if srcIP == nil || dstIP == nil {
 			return nil, fmt.Errorf("IPv6 src/dst required for checksum")
 		}
-		// Zero out checksum field, compute, compare
 		saved := binary.BigEndian.Uint16(data[6:8])
 		data[6] = 0
 		data[7] = 0
@@ -218,24 +283,10 @@ func ParseVRRPPacket(data []byte, isIPv6 bool, srcIP, dstIP net.IP) (*VRRPPacket
 		if saved != expected {
 			return nil, fmt.Errorf("IPv6 checksum mismatch: got 0x%04x, want 0x%04x", saved, expected)
 		}
+		sawPseudo = true
 	} else {
-		// RFC 5798 §5.2.8 checksums IPv4 adverts over a pseudo-header +
-		// the VRRP message (a change from VRRPv2, which had no
-		// pseudo-header). Accept the conformant pseudo-header checksum
-		// OR the legacy no-pseudo-header checksum: this lets a new node
-		// interoperate with a conformant vSRX/Cisco/keepalived-v3 peer
-		// AND with an old xpf node during a rolling upgrade. Emit only
-		// the conformant form (Marshal). The legacy accept is a
-		// migration aid that can be tightened to pseudo-header-only in a
-		// future release once all peers are upgraded.
 		saved := binary.BigEndian.Uint16(data[6:8])
-
-		// Legacy check needs the stored checksum field in place: over the
-		// VRRP message only, a correct checksum makes the sum fold to 0.
 		legacyOK := onesComplementChecksum(data[:expectedLen]) == 0
-
-		// Pseudo-header check: zero the field, recompute over the
-		// pseudo-header + message, compare against the stored value.
 		data[6] = 0
 		data[7] = 0
 		pseudoOK := false
@@ -248,6 +299,8 @@ func ParseVRRPPacket(data []byte, isIPv6 bool, srcIP, dstIP net.IP) (*VRRPPacket
 		if !pseudoOK && !legacyOK {
 			return nil, fmt.Errorf("IPv4 checksum verification failed")
 		}
+		sawPseudo = pseudoOK
+		sawNoPseudo = legacyOK
 	}
 
 	// Parse addresses
@@ -261,11 +314,14 @@ func ParseVRRPPacket(data []byte, isIPv6 bool, srcIP, dstIP net.IP) (*VRRPPacket
 	}
 
 	return &VRRPPacket{
-		VRID:         vrid,
-		Priority:     priority,
-		MaxAdvertInt: maxAdvertInt,
-		IPAddresses:  addrs,
-		SrcIP:        srcIP,
+		Version:           version,
+		VRID:              vrid,
+		Priority:          priority,
+		MaxAdvertInt:      maxAdvertInt,
+		IPAddresses:       addrs,
+		SrcIP:             srcIP,
+		SawPseudoHeader:   sawPseudo,
+		SawNoPseudoHeader: sawNoPseudo,
 	}, nil
 }
 

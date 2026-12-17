@@ -99,6 +99,11 @@ func (vi *vrrpInstance) becomeMaster() bool {
 		}
 		return false
 	}
+	if vi.isTrackWithdrawn() {
+		slog.Debug("vrrp: refusing MASTER while withdraw-tracked interface is down (#20933)",
+			"key", vi.key())
+		return false
+	}
 	// #6779: refuse ownership we cannot advertise — #5082's "do not claim what
 	// you cannot back" applied to the advert. Before setState/addVIPs so there
 	// is nothing to roll back. Rationale + log-rate note: advert_capacity.go.

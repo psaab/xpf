@@ -26,7 +26,7 @@ const trackDupWithSecretKeysPacked = `interfaces {
         unit 0 {
             family inet {
                 address 10.0.61.10/24 {
-                    vrrp-group 1 authentication-key ` + vrrpTrackSecret + ` track-interface ge-0/0/1 track-interface ge-0/0/2;
+                    vrrp-group 1 authentication-key ` + vrrpTrackSecret + ` track-interface ge-0/0/1 track-interface ge-0/0/1;
                 }
             }
         }

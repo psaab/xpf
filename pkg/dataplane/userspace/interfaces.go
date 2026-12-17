@@ -547,8 +547,10 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 		// NOT overlaid here: that unit's own row carries the marker
 		// and the helper's designated-wins merge honours it without
 		// rewriting a foreign interface's row.
+		var baseVRRPUnit *config.InterfaceUnit
 		if u0, ok := iface.Units[0]; ok && u0 != nil && !ifaceDisabled && !u0.Disable &&
 			snapshotLinuxName(cfg, name, iface, u0) == linuxName {
+			baseVRRPUnit = u0
 			for _, primary := range []string{u0.PrimaryAddressForFamily(false), u0.PrimaryAddressForFamily(true)} {
 				if primary == "" {
 					continue
@@ -590,6 +592,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 			HardwareAddr:    hardwareAddr,
 			Addresses:       addresses,
 		})
+		applyUnitVRRPSnapshot20933(&out[len(out)-1], baseVRRPUnit)
 		idents = append(idents, egressRowIdentity{owner: name, identity: name})
 		if len(iface.Units) == 0 {
 			continue
@@ -737,6 +740,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 				CoSOversubscriptionGuaranteeFraction: coSUnitOversubscriptionFraction(cosUnit),
 				CoSPriorityLowMinShareBytes:          coSUnitPriorityLowMinShare(cosUnit),
 			})
+			applyUnitVRRPSnapshot20933(&out[len(out)-1], unit)
 			// UNIT 0 that lands on its base's netdev is not a separate egress
 			// identity: it IS the interface. Junos treats unit 0 of an untagged
 			// interface as the interface, and `snapshotLinuxName` collapses it

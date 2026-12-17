@@ -979,6 +979,16 @@ pub(in crate::afxdp) fn host_inbound_admits_for_destination(
     icmp_type: u8,
     dst_ip: IpAddr,
 ) -> bool {
+    // #20933: RFC 5798/9568 Accept_Mode=false (`no-accept-data`) drops
+    // host-inbound IP traffic addressed to non-owner VRRP VIPs in the default
+    // routing domain (VRRP proto 112 and IPv6 ND remain exempt).
+    if (!state.parity.vrrp_no_accept_v4.is_empty() || !state.parity.vrrp_no_accept_v6.is_empty())
+        && state
+            .parity
+            .vrrp_no_accept_denies(0, protocol, icmp_type, dst_ip)
+    {
+        return false;
+    }
     // #17192: single decision body; this entry point only selects the
     // zone view and carries the real destination.
     host_inbound_decide(
@@ -1007,6 +1017,18 @@ pub(in crate::afxdp) fn host_inbound_admits_iface_for_destination(
     icmp_type: u8,
     dst_ip: IpAddr,
 ) -> bool {
+    // #20933: RFC 5798/9568 Accept_Mode=false (`no-accept-data`) drops
+    // host-inbound IP traffic addressed to non-owner VRRP VIPs scoped strictly
+    // to the ingress interface's routing domain (no cross-VRF poisoning).
+    if !state.parity.vrrp_no_accept_v4.is_empty() || !state.parity.vrrp_no_accept_v6.is_empty() {
+        let rd = ingress_routing_domain_with_logical(state, ingress_ifindex, None);
+        if state
+            .parity
+            .vrrp_no_accept_denies(rd, protocol, icmp_type, dst_ip)
+        {
+            return false;
+        }
+    }
     // #17192: the production local-delivery entry point. It selects the
     // view — the per-interface override when present (#3362, the interface
     // stanza REPLACES the zone one, #6515), else the zone view — and the

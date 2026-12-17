@@ -646,7 +646,7 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 		domains.add(inst.Family)
 		desiredMap[key] = inst
 		desiredIfaces[inst.Interface] = struct{}{}
-		if inst.TrackInterface != "" {
+		if inst.TrackInterface != "" || len(inst.TrackInterfaces) > 0 {
 			needsLinkWatcher = true
 		}
 	}
@@ -826,8 +826,14 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 				snap.preemptHoldTime == inst.PreemptHoldTime &&
 				snap.advertiseInterval == inst.AdvertiseInterval &&
 				snap.garpCount == inst.GARPCount &&
+				snap.version == inst.Version &&
+				snap.checksumMode == inst.ChecksumMode &&
+				snap.acceptData == inst.AcceptData &&
+				snap.acceptDataSet == inst.AcceptDataSet &&
+				snap.useVirtualMAC == inst.UseVirtualMAC &&
 				snap.trackInterface == inst.TrackInterface &&
 				snap.trackPriorityCost == inst.TrackPriorityCost &&
+				trackEntriesEqual(snap.trackInterfaces, inst.TrackInterfaces) &&
 				(!vipSetChanged || vipUpdateBlocked || sourceWithdrawErr != "") {
 				if transferBlocked {
 					if !existing.vipUpdateDiverged.Swap(true) {
@@ -868,7 +874,8 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 				}
 				slog.Info("vrrp: in-place config update", "key", existing.key(),
 					"old_pri", snap.priority, "new_pri", inst.Priority)
-				trackIfaceChanged := snap.trackInterface != inst.TrackInterface
+				trackIfaceChanged := snap.trackInterface != inst.TrackInterface ||
+					!trackEntriesEqual(snap.trackInterfaces, inst.TrackInterfaces)
 				instCfg := *inst
 				if m.syncHold {
 					instCfg.Preempt = false
@@ -879,7 +886,11 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 					existing.setDesiredPreempt(inst.Preempt)
 				}
 				if trackIfaceChanged {
-					m.seedTrackState(existing, inst.TrackInterface)
+					if len(inst.TrackInterfaces) > 0 {
+						m.seedTrackStateMulti(existing, inst.TrackInterfaces)
+					} else {
+						m.seedTrackState(existing, inst.TrackInterface)
+					}
 				}
 				if sourceWithdrawErr == "" && vipSetChanged && !vipUpdateBlocked && vipSocketsReady {
 					if err := existing.updateVIPsWithMTU(targetVIPs, probeMTU); err != nil {
@@ -1002,7 +1013,9 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 
 		// Seed tracked-link state before the state machine starts so the
 		// first advert already carries the effective priority (#1814).
-		if inst.TrackInterface != "" {
+		if len(inst.TrackInterfaces) > 0 {
+			m.seedTrackStateMulti(vi, inst.TrackInterfaces)
+		} else if inst.TrackInterface != "" {
 			m.seedTrackState(vi, inst.TrackInterface)
 		}
 

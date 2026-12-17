@@ -1604,6 +1604,7 @@ func (d *Daemon) watchVRRPEvents(ctx context.Context) {
 					"family", ev.Family,
 					"group", ev.GroupID,
 					"state", ev.State.String())
+				d.onStandaloneVRRPEvent20933(ev)
 				continue
 			}
 			rgID := rgIDFromVRID(ev.GroupID)

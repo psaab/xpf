@@ -260,6 +260,9 @@ func (vi *vrrpInstance) masterAdverFloor() time.Duration {
 // vrrp-groups arm Skew_Time from the local effective priority and the
 // learned (or local-fallback) Master_Adver_Interval.
 func (vi *vrrpInstance) handleBackupRx(pkt *VRRPPacket, masterDownTimer, preemptHoldTimer *time.Timer) {
+	if !vi.acceptPacketVersionAndChecksum(pkt) {
+		return
+	}
 	if vi.admitAndRecord(pkt) {
 		// #16018: forged resignation/owner claim from a non-master source
 		// while the learned master is fresh — dropped atomically with the
@@ -335,6 +338,9 @@ func (vi *vrrpInstance) handleBackupRx(pkt *VRRPPacket, masterDownTimer, preempt
 // Per RFC 5798 §6.4.3: if priority is higher, step down. If equal,
 // the node with the higher source IP stays Master (tie-breaking).
 func (vi *vrrpInstance) handleMasterRx(pkt *VRRPPacket, masterDownTimer, advertTimer *time.Timer) {
+	if !vi.acceptPacketVersionAndChecksum(pkt) {
+		return
+	}
 	if vi.admitAndRecord(pkt) {
 		// #16018: forged priority-0/255 from a non-master source while
 		// the learned master is fresh — do not demote, re-advertise, or

@@ -128,8 +128,15 @@ func masterDownFor(advert time.Duration, effPrio int) time.Duration {
 // master (learned, §6.4.2), falling back to the local interval before any
 // advert has been heard.
 func (vi *vrrpInstance) masterDownLocked() time.Duration {
-	advert := effectiveAdvertInterval(vi.cfg.AdvertiseInterval, vi.masterAdverInterval)
-	return masterDownFor(advert, vi.effectivePriorityLocked())
+	ver := effectiveVRRPVersion(vi.cfg.Version)
+	var advert time.Duration
+	if ver == vrrpVersion2 {
+		// RFC 3768 §6.1: VRRPv2 uses the locally configured Advertisement_Interval.
+		advert = advertIntervalFromMS(vi.cfg.AdvertiseInterval)
+	} else {
+		advert = effectiveAdvertInterval(vi.cfg.AdvertiseInterval, vi.masterAdverInterval)
+	}
+	return masterDownForVersion(ver, advert, vi.effectivePriorityLocked())
 }
 
 // effectiveAdvertInterval picks the advertisement interval that drives the
@@ -178,20 +185,29 @@ func (vi *vrrpInstance) masterDownInterval() time.Duration {
 	vi.mu.RLock()
 	localMS := vi.cfg.AdvertiseInterval
 	learned := vi.masterAdverInterval
+	ver := effectiveVRRPVersion(vi.cfg.Version)
 	vi.mu.RUnlock()
-	advert := effectiveAdvertInterval(localMS, learned)
-	return masterDownFor(advert, vi.getPriority())
+	var advert time.Duration
+	if ver == vrrpVersion2 {
+		advert = advertIntervalFromMS(localMS)
+	} else {
+		advert = effectiveAdvertInterval(localMS, learned)
+	}
+	return masterDownForVersion(ver, advert, vi.getPriority())
 }
 
-// skewTimeLocked returns RFC 5798 §6.1 Skew_Time for the local effective
+// skewTimeLocked returns RFC 5798/3768 §6.1 Skew_Time for the local effective
 // priority and the effective (learned-or-local) advertisement interval.
 // Caller MUST hold vi.mu (read or write); it never takes the lock itself.
-// The effective priority comes from effectivePriorityLocked (#17145), so
-// the priority-0 resign arm in handleBackupRx agrees with
-// masterDownInterval's skew leg.
 func (vi *vrrpInstance) skewTimeLocked() time.Duration {
-	advert := effectiveAdvertInterval(vi.cfg.AdvertiseInterval, vi.masterAdverInterval)
-	return skewFor(advert, vi.effectivePriorityLocked())
+	ver := effectiveVRRPVersion(vi.cfg.Version)
+	var advert time.Duration
+	if ver == vrrpVersion2 {
+		advert = advertIntervalFromMS(vi.cfg.AdvertiseInterval)
+	} else {
+		advert = effectiveAdvertInterval(vi.cfg.AdvertiseInterval, vi.masterAdverInterval)
+	}
+	return skewTimeForVersion(ver, advert, vi.effectivePriorityLocked())
 }
 
 // stopAndDrainTimer stops t and drains a pending fire from its channel so a

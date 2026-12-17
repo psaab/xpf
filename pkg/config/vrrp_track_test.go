@@ -339,17 +339,29 @@ const trackDuplicateHier = `interfaces {
 }`
 
 func TestVRRPTrackInterface_MultipleStrictError(t *testing.T) {
-	_, err := CompileConfig(parseHierText(t, trackDuplicateHier))
-	if err == nil {
-		t.Fatal("expected strict compile error for duplicate track-interface")
+	// #20933: multiple DISTINCT tracked interfaces now compile into TrackInterfaces.
+	cfg, err := CompileConfig(parseHierText(t, trackDuplicateHier))
+	if err != nil {
+		t.Fatalf("multi-interface tracking must compile (#20933): %v", err)
 	}
-	if !strings.Contains(err.Error(), "track-interface") {
+	vg := trackTestVRRPGroup(t, cfg)
+	if len(vg.TrackInterfaces) != 2 || vg.TrackInterfaces[0].Interface != "ge-0/0/1" || vg.TrackInterfaces[0].PriorityCost != 20 ||
+		vg.TrackInterfaces[1].Interface != "ge-0/0/2" || vg.TrackInterfaces[1].PriorityCost != 40 {
+		t.Fatalf("TrackInterfaces = %+v, want [ge-0/0/1:20, ge-0/0/2:40]", vg.TrackInterfaces)
+	}
+	// Duplicate tracking of the SAME interface must still strict-reject.
+	sameIfaceDup := strings.Replace(trackDuplicateHier, "track-interface ge-0/0/2", "track-interface ge-0/0/1", 1)
+	if _, err := CompileConfig(parseHierText(t, sameIfaceDup)); err == nil {
+		t.Fatal("expected strict compile error for duplicate same-interface track-interface")
+	} else if !strings.Contains(err.Error(), "track-interface") {
 		t.Errorf("error %q does not mention track-interface", err)
 	}
 }
 
 func TestVRRPTrackInterface_MultipleLenientFirstWins(t *testing.T) {
-	cfg, err := CompileConfigLenient(parseHierText(t, trackDuplicateHier))
+	// #20933: duplicate tracking of the SAME interface keeps first-wins + warning on lenient path.
+	sameIfaceDup := strings.Replace(trackDuplicateHier, "track-interface ge-0/0/2", "track-interface ge-0/0/1", 1)
+	cfg, err := CompileConfigLenient(parseHierText(t, sameIfaceDup))
 	if err != nil {
 		t.Fatalf("CompileConfigLenient: %v", err)
 	}
@@ -542,6 +554,8 @@ func TestVRRPTrackInterface_FormatSetRoundTrip(t *testing.T) {
 // Keys, bypassing a child-node-only count. Strict commit must reject;
 // lenient must first-wins.
 func TestVRRPTrackInterface_KeysPackedDuplicateStrictReject(t *testing.T) {
+	// #20933: Keys-packed duplicate of the SAME interface strict-rejects;
+	// lenient first-wins. Distinct interfaces compile into TrackInterfaces.
 	const text = `interfaces {
     ge-0/0/1 {
         unit 0 {
@@ -568,7 +582,7 @@ func TestVRRPTrackInterface_KeysPackedDuplicateStrictReject(t *testing.T) {
         unit 0 {
             family inet {
                 address 10.0.61.1/24 {
-                    vrrp-group 1 virtual-address 10.0.61.3/24 track-interface ge-0/0/2 track-interface ge-0/0/3;
+                    vrrp-group 1 virtual-address 10.0.61.3/24 track-interface ge-0/0/2 track-interface ge-0/0/2;
                 }
             }
         }

@@ -149,9 +149,12 @@ func (vi *vrrpInstance) sendAdvert(priority int) {
 	// routine advert cannot name an address after it has left the interface.
 	vi.vipMu.Lock()
 	defer vi.vipMu.Unlock()
-	// Snapshot once so both family adverts describe the same VIP set.
+	// Snapshot once so both family adverts describe the same VIP set, version,
+	// and IPv4 v3 checksum mode (#20933).
 	vi.mu.RLock()
 	v4Addrs, v6Addrs := splitVIPsByFamily(vi.cfg.VirtualAddresses)
+	ver := effectiveVRRPVersion(vi.cfg.Version)
+	noPseudo := vi.txNoPseudoHeaderLocked()
 	vi.mu.RUnlock()
 
 	// #8597 (muse-004 K20): snapshot the mu-guarded advertise interval ONCE,
@@ -190,10 +193,12 @@ func (vi *vrrpInstance) sendAdvert(priority int) {
 	if len(v4Addrs) > 0 {
 		maxAdvert := uint16(advertCS) // milliseconds → centiseconds
 		pkt := &VRRPPacket{
-			VRID:         uint8(vi.cfg.GroupID),
-			Priority:     uint8(priority),
-			MaxAdvertInt: maxAdvert,
-			IPAddresses:  v4Addrs,
+			Version:        ver,
+			VRID:           uint8(vi.cfg.GroupID),
+			Priority:       uint8(priority),
+			MaxAdvertInt:   maxAdvert,
+			IPAddresses:    v4Addrs,
+			NoPseudoHeader: noPseudo,
 		}
 		if err := sendPacketFn(vi, pkt, false); err != nil {
 			vi.recordAdvertTXError(false, err)
@@ -207,6 +212,7 @@ func (vi *vrrpInstance) sendAdvert(priority int) {
 	if len(v6Addrs) > 0 {
 		maxAdvert := uint16(advertCS) // ms → centiseconds
 		pkt := &VRRPPacket{
+			Version:      vrrpVersion,
 			VRID:         uint8(vi.cfg.GroupID),
 			Priority:     uint8(priority),
 			MaxAdvertInt: maxAdvert,

@@ -53,7 +53,11 @@ var vrrpGroupPropertyKeywords = map[string]bool{
 	"preempt":                    true,
 	"no-preempt":                 true,
 	"accept-data":                true,
+	"no-accept-data":             true,
+	"version":                    true,
 	"advertise-interval":         true,
+	"fast-interval":              true,
+	"checksum-mode":              true,
 	"inet6-advertise-interval":   true,
 	"virtual-link-local-address": true,
 	"authentication-type":        true,
@@ -98,12 +102,16 @@ var vrrpGroupStatementArity = map[string]int{
 	"priority":                   1,
 	"no-preempt":                 0,
 	"accept-data":                0,
+	"no-accept-data":             0,
+	"version":                    1,
 	"advertise-interval":         1,
+	"fast-interval":              1,
+	"checksum-mode":              1,
 	"inet6-advertise-interval":   1,
 	"virtual-link-local-address": 1,
 	"authentication-type":        1,
 	"authentication-key":         1,
-	"track-interface":            1, // nested priority-cost rides as a child, not Keys
+	"track-interface":            1, // nested priority-cost/decrement rides as a child, not Keys
 	"track-priority-cost":        1,
 }
 
@@ -163,11 +171,11 @@ func vrrpTrackPending(keys []string) int {
 		return 1
 	case len(keys) == 2 && keys[1] == "interface": // [track interface]
 		return 1
-	case len(keys) == 4 && keys[1] == "interface" && keys[3] == "priority-cost":
+	case len(keys) == 4 && keys[1] == "interface" && (keys[3] == "priority-cost" || keys[3] == "decrement"):
 		return 1
 	default:
-		// [track interface <if>] with no priority-cost yet, a completed
-		// [track interface <if> priority-cost <n>], or a malformed tail:
+		// [track interface <if>] with no priority-cost/decrement yet, a completed
+		// [track interface <if> priority-cost|decrement <n>], or a malformed tail:
 		// nothing more is reserved.
 		return 0
 	}
@@ -219,10 +227,10 @@ func vrrpGroupStatements(inst *Node) []*Node {
 		for i := skip; i < len(inst.Keys); i++ {
 			tok := inst.Keys[i]
 			// A packed `track interface <if>` whose next token is NOT
-			// `priority-cost` is complete: let that token open the next
-			// statement instead of absorbing it as a would-be cost slot.
+			// `priority-cost` or `decrement` is complete: let that token open
+			// the next statement instead of absorbing it as a would-be cost slot.
 			if cur != nil && len(cur.Keys) == 3 && cur.Keys[0] == "track" &&
-				cur.Keys[1] == "interface" && tok != "priority-cost" && pending == 0 {
+				cur.Keys[1] == "interface" && tok != "priority-cost" && tok != "decrement" && pending == 0 {
 				cur = &Node{Keys: []string{tok}, Line: inst.Line, Column: inst.Column}
 				props = append(props, cur)
 				pending, multi = vrrpPendingAfter(tok)
@@ -1752,34 +1760,32 @@ func parseVRRPGroups(unit *InterfaceUnit, addrName string, addrNode *Node) {
 		// swallowed parse (#4573): siblingTrackCost is only set on a
 		// clean parseTrackCost, and nested is applied last.
 		var (
-			trackIface          string
-			trackIfaceSet       bool
-			nestedTrackCost     int
-			nestedTrackCostSet  bool
+			trackedList         []VRRPTrackInterface
+			trackedSeen         = make(map[string]int) // iface -> index in trackedList
+			firstHasNestedCost  bool
 			siblingTrackCost    int
 			siblingTrackCostSet bool
 		)
+		addTracked := func(entry VRRPTrackInterface, hasExplicitCost bool) {
+			if entry.Interface == "" {
+				return
+			}
+			if _, dup := trackedSeen[entry.Interface]; dup {
+				// First-wins per interface name (#1814 / #20933).
+				return
+			}
+			if len(trackedList) == 0 && hasExplicitCost {
+				firstHasNestedCost = true
+			}
+			trackedSeen[entry.Interface] = len(trackedList)
+			trackedList = append(trackedList, entry)
+		}
 		for _, prop := range vrrpGroupStatements(vrrpInst.node) {
 			switch prop.Name() {
 			case "virtual-address", "virtual-inet6-address":
-				// Multi-value spellings (#1813, #17241): read through
-				// the single-source firewallMatchValues (#6714) — every
-				// key of the leaf itself (bracketed
-				// `virtual-address [ a b ];`, packed flat runs) plus
-				// EVERY key of each child (braced
-				// `virtual-address { a; b; }`). The former hand-rolled
-				// copy read only child.Name() (Keys[0]), so
-				// `virtual-address { a b; }` silently dropped every
-				// address after the first. Both leaves are args:1,
-				// multi:true, children:nil, so the SSOT's no-descend
-				// contract applies exactly; DedupeVRRPVIPs below still
-				// collapses the collected list to a set.
 				vg.VirtualAddresses = append(vg.VirtualAddresses, firewallMatchValues(prop)...)
 			case "priority":
 				if v := nodeVal(prop); v != "" {
-					// #4573: only overwrite on a clean parse (a
-					// swallowed Atoi would resign the group at
-					// priority 0 on the lenient path).
 					if n, err := strconv.Atoi(v); err == nil {
 						vg.Priority = n
 					}
@@ -1787,15 +1793,8 @@ func parseVRRPGroups(unit *InterfaceUnit, addrName string, addrNode *Node) {
 			case "preempt":
 				vg.Preempt = true
 				vg.PreemptSet = true
-				// Junos `preempt { hold-time <seconds>; }`. The
-				// hierarchical / braced shape carries hold-time as a
-				// child node; the structured flat-set replay may pack
-				// it onto Keys[1:] (preempt, hold-time, <n>). Handle
-				// both. Bare `preempt` leaves PreemptHoldTime 0
-				// (immediate).
 				if ht := prop.FindChild("hold-time"); ht != nil {
 					if v := nodeVal(ht); v != "" {
-						// #4573: keep the prior value on a bad parse (`_ =`).
 						if n, err := strconv.Atoi(v); err == nil {
 							vg.PreemptHoldTime = n
 						}
@@ -1806,19 +1805,35 @@ func parseVRRPGroups(unit *InterfaceUnit, addrName string, addrNode *Node) {
 					}
 				}
 			case "no-preempt":
-				// Junos explicit opt-out (#15046). Last statement
-				// wins against `preempt`, matching statement-order
-				// semantics; PreemptSet records authorship.
 				vg.Preempt = false
 				vg.PreemptSet = true
 			case "accept-data":
 				vg.AcceptData = true
+				vg.AcceptDataSet = true
+			case "no-accept-data":
+				vg.AcceptData = false
+				vg.AcceptDataSet = true
+			case "version":
+				if v := nodeVal(prop); v != "" {
+					if n, err := strconv.Atoi(v); err == nil {
+						vg.Version = n
+					}
+				}
 			case "advertise-interval":
 				if v := nodeVal(prop); v != "" {
-					// #4573: keep the prior value on a bad parse (`_ =`).
 					if n, err := strconv.Atoi(v); err == nil {
 						vg.AdvertiseInterval = n
 					}
+				}
+			case "fast-interval":
+				if v := nodeVal(prop); v != "" {
+					if n, err := strconv.Atoi(v); err == nil {
+						vg.FastIntervalMS = n
+					}
+				}
+			case "checksum-mode":
+				if v := nodeVal(prop); v != "" {
+					vg.ChecksumMode = v
 				}
 			case "inet6-advertise-interval":
 				// #16558: Junos milliseconds (100..40000 schema-gated).
@@ -1828,9 +1843,6 @@ func parseVRRPGroups(unit *InterfaceUnit, addrName string, addrNode *Node) {
 					}
 				}
 			case "virtual-link-local-address":
-				// #16558: recorded for the name-refusal gate; never actuated.
-				// An empty value (bare packed keyword, no token after it —
-				// the former Keys arm required one) stays unset.
 				if v := nodeVal(prop); v != "" {
 					vg.VirtualLinkLocalAddress = v
 				}
@@ -1843,68 +1855,49 @@ func parseVRRPGroups(unit *InterfaceUnit, addrName string, addrNode *Node) {
 					vg.AuthKey = NewSecret(v)
 				}
 			case "track-interface":
-				// The interface name lives in Keys[1]
-				// (NOT nodeVal — its Children[0]
-				// fallback would misread the nested
-				// priority-cost child as the name).
-				// First-wins within one instance (#1814/#17227):
-				// duplicates are rejected/warned and pruned by the
-				// AST pre-walk, but the packed one-liner carries its
-				// duplicates on THIS list (no child prune reaches
-				// them), so the reader itself keeps the first —
-				// the former Keys arm did, and the lenient
-				// first-wins contract depends on it.
-				firstTrack := !trackIfaceSet
-				if len(prop.Keys) >= 2 {
-					if firstTrack {
-						trackIface = prop.Keys[1]
-						trackIfaceSet = true
-					}
-				} else {
-					firstTrack = false
+				if len(prop.Keys) < 2 {
+					continue
 				}
-				// Nested form (#1814): standard Junos
-				// `track-interface <if> { priority-cost <n>; }`.
-				// Only the winning (first) statement contributes
-				// its nested cost.
-				if firstTrack {
-					if pc := prop.FindChild("priority-cost"); pc != nil {
-						if v := nodeVal(pc); v != "" {
-							if n, ok := parseTrackCost(v); ok {
-								nestedTrackCost = n
-								nestedTrackCostSet = true
-							}
-						}
-					}
-					// Packed nested cost (#17227): the packed
-					// spelling `track-interface <if> priority-cost
-					// <n>` rides on this node's own Keys.
-					for i := 2; i+1 < len(prop.Keys); i++ {
-						if prop.Keys[i] == "priority-cost" {
-							if n, ok := parseTrackCost(prop.Keys[i+1]); ok {
-								nestedTrackCost = n
-								nestedTrackCostSet = true
-							}
+				entry := VRRPTrackInterface{Interface: prop.Keys[1]}
+				explicitCost := false
+				if pc := prop.FindChild("priority-cost"); pc != nil {
+					if v := nodeVal(pc); v != "" {
+						if n, ok := parseTrackCost(v); ok {
+							entry.PriorityCost = n
+							entry.WithdrawOnDown = false
+							explicitCost = true
 						}
 					}
 				}
+				if dec := prop.FindChild("decrement"); dec != nil {
+					if v := nodeVal(dec); v != "" {
+						if n, ok := parseTrackDecrement(v); ok {
+							entry.PriorityCost = n
+							entry.WithdrawOnDown = (n == 0)
+							explicitCost = true
+						}
+					}
+				}
+				for i := 2; i+1 < len(prop.Keys); i++ {
+					switch prop.Keys[i] {
+					case "priority-cost":
+						if n, ok := parseTrackCost(prop.Keys[i+1]); ok {
+							entry.PriorityCost = n
+							entry.WithdrawOnDown = false
+							explicitCost = true
+						}
+					case "decrement":
+						if n, ok := parseTrackDecrement(prop.Keys[i+1]); ok {
+							entry.PriorityCost = n
+							entry.WithdrawOnDown = (n == 0)
+							explicitCost = true
+						}
+					}
+				}
+				addTracked(entry, explicitCost)
 			case "track":
-				// Junos container (#15046):
-				// `track { interface <if> { priority-cost <n>; } }`,
-				// braced, or the flat-set chain
-				// `track interface <if> priority-cost <n>` packed
-				// onto Keys / nested as children. Feeds the same
-				// single-track slot as track-interface. First-wins
-				// like track-interface above (#17227).
-				if !trackIfaceSet {
-					if iface, cost, ok := parseJunosTrackContainer15046(prop); ok {
-						trackIface = iface
-						trackIfaceSet = true
-						if cost > 0 {
-							nestedTrackCost = cost
-							nestedTrackCostSet = true
-						}
-					}
+				for _, entry := range parseJunosTrackContainerAll20933(prop) {
+					addTracked(entry, entry.PriorityCost > 0 || entry.WithdrawOnDown)
 				}
 			case "track-priority-cost":
 				if v := nodeVal(prop); v != "" {
@@ -1915,16 +1908,27 @@ func parseVRRPGroups(unit *InterfaceUnit, addrName string, addrNode *Node) {
 				}
 			}
 		}
-		if trackIfaceSet {
-			vg.TrackInterface = trackIface
-		}
-		if siblingTrackCostSet {
+		if len(trackedList) > 0 {
+			if siblingTrackCostSet && !firstHasNestedCost && !trackedList[0].WithdrawOnDown {
+				trackedList[0].PriorityCost = siblingTrackCost
+			}
+			// Merge into existing vg.TrackInterfaces for repeated vrrp-group stanzas.
+			existing := make(map[string]int, len(vg.TrackInterfaces))
+			for idx, tr := range vg.TrackInterfaces {
+				existing[tr.Interface] = idx
+			}
+			for _, tr := range trackedList {
+				if idx, ok := existing[tr.Interface]; ok {
+					vg.TrackInterfaces[idx] = tr
+				} else {
+					existing[tr.Interface] = len(vg.TrackInterfaces)
+					vg.TrackInterfaces = append(vg.TrackInterfaces, tr)
+				}
+			}
+			vg.TrackInterface = vg.TrackInterfaces[0].Interface
+			vg.TrackPriorityDelta = vg.TrackInterfaces[0].PriorityCost
+		} else if siblingTrackCostSet {
 			vg.TrackPriorityDelta = siblingTrackCost
-		}
-		if nestedTrackCostSet {
-			// Nested wins over the legacy sibling,
-			// independent of node order.
-			vg.TrackPriorityDelta = nestedTrackCost
 		}
 		// The virtual-address list is a set: aliases of the same CIDR must not
 		// survive collection as separate runtime VIPs.
@@ -2663,111 +2667,71 @@ func parseJunosTrackContainer15046(track *Node) (string, int, bool) {
 	return "", 0, false
 }
 
-// checkVRRPGroupTrackShape applies the #1814 track-interface shape
-// checks to a single vrrp-group node. See validateVRRPTrackInterfaceAST.
+// checkVRRPGroupTrackShape applies the #1814/#20933 track-interface shape
+// checks to a single vrrp-group node. Multi-interface tracking up to
+// MaxVRRPTrackInterfaces (16) distinct interfaces is allowed (#20933);
+// duplicate tracking of the SAME interface or exceeding 16 entries is
+// rejected strict / warned+pruned lenient.
 func checkVRRPGroupTrackShape(vg *Node, nodePath string, lenient bool) ([]string, error) {
 	var warnings []string
-	// Keys-packed compact spelling (Codex review on PR #1821): a
-	// hierarchical leaf like `vrrp-group 1 track-interface ge-0/0/1
-	// track-interface ge-0/0/2;` packs duplicates into the node's own
-	// Keys, bypassing the child-node count below. Count those too; the
-	// compiler's keys walk is first-wins, so lenient semantics match.
-	keysPacked := 0
-	for _, k := range vg.Keys {
-		if k == "track-interface" {
-			keysPacked++
-		}
-	}
-	// Junos container spellings (#15046) feed the same single-track
-	// slot: count `track` children and Keys-packed `track interface`
-	// pairs alongside track-interface.
 	junosTracks := vg.FindChildren("track")
-	for _, k := range vg.Keys {
-		if k == "track" {
-			keysPacked++
+	tracks := vg.FindChildren("track-interface")
+
+	// Collect all tracked interface names (across Keys-packed, track-interface,
+	// and Junos track containers) to detect duplicate same-interface tracking
+	// and >MaxVRRPTrackInterfaces entries (#20933).
+	var allNames []string
+	for i := 0; i < len(vg.Keys); i++ {
+		if vg.Keys[i] == "track-interface" && i+1 < len(vg.Keys) {
+			allNames = append(allNames, vg.Keys[i+1])
+		} else if vg.Keys[i] == "track" && i+2 < len(vg.Keys) && vg.Keys[i+1] == "interface" {
+			allNames = append(allNames, vg.Keys[i+2])
 		}
 	}
-	tracks := vg.FindChildren("track-interface")
-	// Effective tracked-interface nodes for cost validation: the
-	// interface child of each Junos track container.
+	for _, tr := range tracks {
+		if len(tr.Keys) >= 2 && tr.Keys[1] != "" {
+			allNames = append(allNames, tr.Keys[1])
+		}
+	}
 	var junosIfaceNodes []*Node
 	for _, tr := range junosTracks {
 		for _, iface := range tr.FindChildren("interface") {
 			junosIfaceNodes = append(junosIfaceNodes, iface)
+			if len(iface.Keys) >= 2 && iface.Keys[1] != "" {
+				allNames = append(allNames, iface.Keys[1])
+			}
 		}
-		// Keys-packed `track interface <if> priority-cost <n>;`
 		if len(tr.Keys) >= 3 && tr.Keys[1] == "interface" {
 			junosIfaceNodes = append(junosIfaceNodes, tr)
+			allNames = append(allNames, tr.Keys[2])
 		}
 	}
-	totalTracks := keysPacked + len(tracks) + len(junosTracks)
-	if totalTracks > 1 {
+	seenName := make(map[string]bool, len(allNames))
+	var dupNames []string
+	for _, name := range allNames {
+		if seenName[name] {
+			dupNames = append(dupNames, name)
+		}
+		seenName[name] = true
+	}
+	if len(dupNames) > 0 {
 		if !lenient {
-			return nil, fmt.Errorf("%s: %d track-interface statements; only one tracked interface is supported per vrrp-group", nodePath, totalTracks)
+			return nil, fmt.Errorf("%s: duplicate track-interface statements for %q; each interface may only be tracked once per vrrp-group", nodePath, dupNames[0])
 		}
-		if keysPacked > 0 || len(junosTracks) > 0 {
-			warnings = append(warnings, fmt.Sprintf("%s: %d track-interface statements; keeping the first and ignoring the rest (#1814)", nodePath, totalTracks))
-		}
+		warnings = append(warnings, fmt.Sprintf("%s: duplicate track-interface statements for %q; keeping the first and ignoring the rest (#1814)", nodePath, dupNames[0]))
 	}
-	if len(tracks) > 1 {
+	if len(seenName) > MaxVRRPTrackInterfaces {
 		if !lenient {
-			return nil, fmt.Errorf("%s: %d track-interface statements; only one tracked interface is supported per vrrp-group", nodePath, len(tracks))
+			return nil, fmt.Errorf("%s: %d track-interface statements exceeds maximum %d per vrrp-group", nodePath, len(seenName), MaxVRRPTrackInterfaces)
 		}
-		// First-wins: prune every track-interface child after the first.
-		kept := false
-		pruned := vg.Children[:0]
-		for _, c := range vg.Children {
-			if c.Name() == "track-interface" {
-				if kept {
-					continue
-				}
-				kept = true
-			}
-			pruned = append(pruned, c)
-		}
-		vg.Children = pruned
-		warnings = append(warnings, fmt.Sprintf("%s: %d track-interface statements; keeping the first (%s) and ignoring the rest (#1814)", nodePath, len(tracks), nodeVal(tracks[0])))
-		tracks = tracks[:1]
+		warnings = append(warnings, fmt.Sprintf("%s: %d track-interface statements exceeds maximum %d; keeping the first %d and ignoring the rest (#20933)", nodePath, len(seenName), MaxVRRPTrackInterfaces, MaxVRRPTrackInterfaces))
 	}
-	// Lenient cross-spelling duplicate: prune Junos track containers
-	// when a track-interface (or an earlier track) already won, so the
-	// compiler's last-wins child walk cannot resurrect the loser.
-	if lenient && totalTracks > 1 {
-		seenTrack := len(tracks) > 0
-		pruned := vg.Children[:0]
-		changed := false
-		for _, c := range vg.Children {
-			if c.Name() == "track" {
-				if seenTrack {
-					changed = true
-					continue
-				}
-				seenTrack = true
-			}
-			if c.Name() == "track-interface" && len(tracks) == 0 && totalTracks > 1 && seenTrack {
-				// A Junos track kept above wins over a later
-				// track-interface child.
-				changed = true
-				continue
-			}
-			pruned = append(pruned, c)
-		}
-		if changed {
-			vg.Children = pruned
-		}
-	}
-	if len(tracks) == 1 && tracks[0].FindChild("priority-cost") != nil && vg.FindChild("track-priority-cost") != nil {
+	if len(tracks) >= 1 && (tracks[0].FindChild("priority-cost") != nil || tracks[0].FindChild("decrement") != nil) && vg.FindChild("track-priority-cost") != nil {
 		warnings = append(warnings, fmt.Sprintf("%s: both nested track-interface priority-cost and legacy track-priority-cost are configured; the nested priority-cost wins", nodePath))
 	}
 	if vg.FindChild("priority-cost") != nil {
 		warnings = append(warnings, fmt.Sprintf("%s: priority-cost is only valid nested under track-interface; this statement has no effect", nodePath))
 	}
-	// Range-validate every cost spelling (Codex review on PR #1821):
-	// the schema advertises <1..254> but nothing enforced it, and a
-	// negative cost would RAISE priority on link-down. Strict commit
-	// rejects; lenient load warns (the compiler clamp keeps runtime
-	// safe either way via getPriority's [1,254] clamp, but a raised
-	// priority is a semantic inversion worth refusing).
 	costCheck := func(val, spelling string) error {
 		n, err := strconv.Atoi(val)
 		if err != nil || n < 1 || n > 254 {
@@ -2778,9 +2742,16 @@ func checkVRRPGroupTrackShape(vg *Node, nodePath string, lenient bool) ([]string
 		}
 		return nil
 	}
-	// Validate EVERY occurrence, not just the first (Codex confirm
-	// round on PR #1821): a duplicate invalid child after a valid one
-	// must not bypass the strict reject.
+	decrementCheck := func(val, spelling string) error {
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 0 || n > 254 {
+			if !lenient {
+				return fmt.Errorf("%s: %s %q out of range; must be 0..254", nodePath, spelling, val)
+			}
+			warnings = append(warnings, fmt.Sprintf("%s: %s %q out of range (0..254); ignoring tracking decrement", nodePath, spelling, val))
+		}
+		return nil
+	}
 	for _, tr := range tracks {
 		for _, pc := range tr.FindChildren("priority-cost") {
 			if len(pc.Keys) > 1 {
@@ -2789,12 +2760,20 @@ func checkVRRPGroupTrackShape(vg *Node, nodePath string, lenient bool) ([]string
 				}
 			}
 		}
-		// #20534: mirror parseVRRPGroups' #17227 packed reader on `tr.Keys`
-		// so one-line `track-interface <if> priority-cost <n>;` cannot bypass
-		// the strict 1..254 range check.
+		for _, dec := range tr.FindChildren("decrement") {
+			if len(dec.Keys) > 1 {
+				if err := decrementCheck(dec.Keys[1], "decrement"); err != nil {
+					return nil, err
+				}
+			}
+		}
 		for i := 2; i+1 < len(tr.Keys); i++ {
 			if tr.Keys[i] == "priority-cost" {
 				if err := costCheck(tr.Keys[i+1], "priority-cost"); err != nil {
+					return nil, err
+				}
+			} else if tr.Keys[i] == "decrement" {
+				if err := decrementCheck(tr.Keys[i+1], "decrement"); err != nil {
 					return nil, err
 				}
 			}
@@ -2812,11 +2791,12 @@ func checkVRRPGroupTrackShape(vg *Node, nodePath string, lenient bool) ([]string
 			if err := costCheck(vg.Keys[i+1], k); err != nil {
 				return nil, err
 			}
+		} else if k == "decrement" && i+1 < len(vg.Keys) {
+			if err := decrementCheck(vg.Keys[i+1], k); err != nil {
+				return nil, err
+			}
 		}
 	}
-	// Junos spelling costs (#15046): validate every priority-cost
-	// under a track container's interface child, plus the Keys-packed
-	// `track interface <if> priority-cost <n>` tail.
 	for _, iface := range junosIfaceNodes {
 		for _, pc := range iface.FindChildren("priority-cost") {
 			if len(pc.Keys) > 1 {
@@ -2825,9 +2805,20 @@ func checkVRRPGroupTrackShape(vg *Node, nodePath string, lenient bool) ([]string
 				}
 			}
 		}
+		for _, dec := range iface.FindChildren("decrement") {
+			if len(dec.Keys) > 1 {
+				if err := decrementCheck(dec.Keys[1], "decrement"); err != nil {
+					return nil, err
+				}
+			}
+		}
 		for i, k := range iface.Keys {
 			if k == "priority-cost" && i+1 < len(iface.Keys) {
 				if err := costCheck(iface.Keys[i+1], "priority-cost"); err != nil {
+					return nil, err
+				}
+			} else if k == "decrement" && i+1 < len(iface.Keys) {
+				if err := decrementCheck(iface.Keys[i+1], "decrement"); err != nil {
 					return nil, err
 				}
 			}
@@ -2872,13 +2863,24 @@ func vrrpTrackConfigWarnings(cfg *Config) []string {
 			for _, gk := range groupKeys {
 				vg := unit.VRRPGroups[gk]
 				loc := fmt.Sprintf("interfaces %s unit %d vrrp-group %d", ifName, un, vg.ID)
-				switch {
-				case vg.TrackInterface != "" && vg.TrackPriorityDelta == 0:
-					warnings = append(warnings, fmt.Sprintf("%s: track-interface %s without priority-cost has no effect", loc, vg.TrackInterface))
-				case vg.TrackInterface == "" && vg.TrackPriorityDelta != 0:
-					warnings = append(warnings, fmt.Sprintf("%s: track-priority-cost without track-interface has no effect", loc))
-				case vg.TrackInterface != "" && vg.Priority == 255:
-					warnings = append(warnings, fmt.Sprintf("%s: interface tracking is ignored for the address owner (priority 255)", loc))
+				if len(vg.TrackInterfaces) > 0 {
+					for _, tr := range vg.TrackInterfaces {
+						if tr.PriorityCost == 0 && !tr.WithdrawOnDown {
+							warnings = append(warnings, fmt.Sprintf("%s: track-interface %s without priority-cost has no effect", loc, tr.Interface))
+						}
+					}
+					if vg.Priority == 255 {
+						warnings = append(warnings, fmt.Sprintf("%s: interface tracking is ignored for the address owner (priority 255)", loc))
+					}
+				} else {
+					switch {
+					case vg.TrackInterface != "" && vg.TrackPriorityDelta == 0:
+						warnings = append(warnings, fmt.Sprintf("%s: track-interface %s without priority-cost has no effect", loc, vg.TrackInterface))
+					case vg.TrackInterface == "" && vg.TrackPriorityDelta != 0:
+						warnings = append(warnings, fmt.Sprintf("%s: track-priority-cost without track-interface has no effect", loc))
+					case vg.TrackInterface != "" && vg.Priority == 255:
+						warnings = append(warnings, fmt.Sprintf("%s: interface tracking is ignored for the address owner (priority 255)", loc))
+					}
 				}
 			}
 		}
