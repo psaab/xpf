@@ -6,11 +6,11 @@ import (
 	"io"
 	"os"
 	"strconv"
-	"sync"
 
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/psaab/xpf/pkg/cliterm"
 	"github.com/psaab/xpf/pkg/cmdtree"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/monitoriface"
@@ -61,59 +61,15 @@ func restoreMonitorTermMode(fd int, old *unix.Termios) {
 }
 
 // keyReader reads single bytes from r and forwards them on keyCh until done is
-// closed, then returns. r must be a poll-mode reader (a raw tty configured with
-// VMIN=0/VTIME>0 via setMonitorRawMode) so Read returns periodically with n==0
-// when idle, letting the loop observe done and return. Without this the
-// goroutine would remain blocked in Read after the monitor exits and consume
-// the operator's next keystroke (#3985 / #4694). A byte read after done is
-// closed is discarded rather than forwarded, so no stale monitor input reaches
-// a caller.
+// closed or r fails/hangs up, delegating to the shared cliterm reader (#4694/#20613).
 func keyReader(r io.Reader, keyCh chan<- byte, done <-chan struct{}) {
-	buf := make([]byte, 1)
-	for {
-		select {
-		case <-done:
-			return
-		default:
-		}
-		n, err := r.Read(buf)
-		if err != nil {
-			return
-		}
-		if n == 0 {
-			// VTIME poll timeout with no data — loop and re-check done.
-			continue
-		}
-		select {
-		case keyCh <- buf[0]:
-		case <-done:
-			return
-		}
-	}
+	cliterm.MonitorKeyReader(r, keyCh, done)
 }
 
-// startKeyReader launches a keyReader goroutine reading from r and returns the
-// key channel plus a stop function. The stop function closes the done channel
-// and blocks until the goroutine has returned, guaranteeing no reader is left
-// competing for stdin once the monitor exits (#3985 / #4694). Callers defer
-// stop so it runs before the terminal is restored and control returns to the
-// CLI.
+// startKeyReader launches a MonitorKeyReader goroutine reading from r and
+// returns the key channel (closed on exit/hangup) plus a stop function (#4694/#20613).
 func startKeyReader(r io.Reader) (<-chan byte, func()) {
-	keyCh := make(chan byte, 8)
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		keyReader(r, keyCh, done)
-	}()
-	var once sync.Once
-	return keyCh, func() {
-		once.Do(func() {
-			close(done)
-			wg.Wait()
-		})
-	}
+	return cliterm.StartMonitorKeyReader(r)
 }
 
 func monitorInputIsTTY(fd int) bool {
@@ -271,7 +227,10 @@ func (c *ctl) handleInteractiveMonitorInterfaceSummary(req *pb.MonitorInterfaceR
 			}
 			fmt.Print(monitorClearAndHome)
 			fmt.Print(frame.frame)
-		case key := <-keyCh:
+		case key, ok := <-keyCh:
+			if !ok {
+				return nil
+			}
 			if isMonitorQuitKey(key) {
 				return nil
 			}

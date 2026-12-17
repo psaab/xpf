@@ -1,10 +1,8 @@
 package monitoriface
 
 import (
-	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"sort"
 	"strings"
@@ -96,6 +94,12 @@ type Snapshot struct {
 	// the renderer distinguishes by the reader being absent).
 	DataplaneCountersNote string
 	KernelStatsNote       string
+
+	// KernelName records the resolved Linux netdev backing this snapshot
+	// (#20634). When a display alias (such as fab0) rebinds to a different
+	// physical member between summary polls, comparing KernelName prevents
+	// subtracting cumulative counters across unrelated devices.
+	KernelName string
 
 	// DataplaneCountersIncludeUserspace records that RxBytes/TxBytes/RxPkts/TxPkts
 	// already came from userspace helper binding sums via CounterReader
@@ -196,12 +200,19 @@ func rebaselineInterfaceTrafficCounters(snap, prev, baseline *Snapshot, deltas *
 	if snap == nil || baseline == nil || deltas == nil {
 		return
 	}
-	// A counter-domain switch (kernel/BPF <-> userspace-backed helper bindings)
-	// restarts the cumulative series even when the new value exceeds the old
-	// baseline, so mark all four deltas invalid and rebaseline to the new source
-	// without touching baseline.Userspace (#19373, #10839).
-	if snap.DataplaneCountersIncludeUserspace != baseline.DataplaneCountersIncludeUserspace ||
-		(prev != nil && snap.DataplaneCountersIncludeUserspace != prev.DataplaneCountersIncludeUserspace) {
+	prevValid := prev != nil && prev.DataplaneCountersNote == ""
+	kernelChanged := (snap.KernelName != "" && baseline.KernelName != "" && snap.KernelName != baseline.KernelName) ||
+		(prevValid && snap.KernelName != "" && prev.KernelName != "" && snap.KernelName != prev.KernelName)
+	// A counter-domain switch (kernel/BPF <-> userspace-backed helper bindings),
+	// a backing kernel-device rebind (#20634), or recovery from a baseline
+	// captured during a dataplane read failure (#20640) restarts the cumulative
+	// series even when the new value exceeds the old baseline, so mark all four
+	// deltas invalid and rebaseline to the new source without touching
+	// baseline.Userspace (#19373, #10839).
+	if baseline.DataplaneCountersNote != "" ||
+		kernelChanged ||
+		snap.DataplaneCountersIncludeUserspace != baseline.DataplaneCountersIncludeUserspace ||
+		(prevValid && snap.DataplaneCountersIncludeUserspace != prev.DataplaneCountersIncludeUserspace) {
 		deltas.rxPktsReset = true
 		deltas.txPktsReset = true
 		deltas.rxBytesReset = true
@@ -211,24 +222,27 @@ func rebaselineInterfaceTrafficCounters(snap, prev, baseline *Snapshot, deltas *
 		baseline.RxBytes = snap.RxBytes
 		baseline.TxBytes = snap.TxBytes
 		baseline.DataplaneCountersIncludeUserspace = snap.DataplaneCountersIncludeUserspace
+		baseline.DataplaneCountersNote = ""
+		baseline.KernelName = snap.KernelName
 		return
 	}
 	// Per-counter kernel fields; the matching prev field selects the
-	// window-poison arm. No closures over struct fields: four explicit
-	// blocks beat a reflection-free accessor table nobody can grep.
-	if prev != nil && snap.RxPkts < prev.RxPkts || snap.RxPkts < baseline.RxPkts {
+	// window-poison arm (ignoring failed fallback prev samples). No closures
+	// over struct fields: four explicit blocks beat a reflection-free accessor
+	// table nobody can grep.
+	if prevValid && snap.RxPkts < prev.RxPkts || snap.RxPkts < baseline.RxPkts {
 		deltas.rxPktsReset = true
 		baseline.RxPkts = snap.RxPkts
 	}
-	if prev != nil && snap.TxPkts < prev.TxPkts || snap.TxPkts < baseline.TxPkts {
+	if prevValid && snap.TxPkts < prev.TxPkts || snap.TxPkts < baseline.TxPkts {
 		deltas.txPktsReset = true
 		baseline.TxPkts = snap.TxPkts
 	}
-	if prev != nil && snap.RxBytes < prev.RxBytes || snap.RxBytes < baseline.RxBytes {
+	if prevValid && snap.RxBytes < prev.RxBytes || snap.RxBytes < baseline.RxBytes {
 		deltas.rxBytesReset = true
 		baseline.RxBytes = snap.RxBytes
 	}
-	if prev != nil && snap.TxBytes < prev.TxBytes || snap.TxBytes < baseline.TxBytes {
+	if prevValid && snap.TxBytes < prev.TxBytes || snap.TxBytes < baseline.TxBytes {
 		deltas.txBytesReset = true
 		baseline.TxBytes = snap.TxBytes
 	}
@@ -360,6 +374,26 @@ func displayTrafficCounters(snap *Snapshot) trafficCounters {
 func snapshotTrafficDeltas(curr, prev *Snapshot) trafficDeltas {
 	var deltas trafficDeltas
 	if curr == nil || prev == nil {
+		return deltas
+	}
+	if curr.DataplaneCountersNote != "" || prev.DataplaneCountersNote != "" {
+		// #20640: a failed dataplane counter read falls back to kernel link
+		// stats, which omits helper traffic on bound interfaces. Never
+		// subtract across endpoints carrying a dataplane read failure.
+		deltas.rxPktsReset = true
+		deltas.txPktsReset = true
+		deltas.rxBytesReset = true
+		deltas.txBytesReset = true
+		return deltas
+	}
+	if curr.KernelName != "" && prev.KernelName != "" && curr.KernelName != prev.KernelName {
+		// #20634: display alias moved to a different backing kernel device;
+		// subtracting across unrelated cumulative series would fabricate
+		// cross-device rate spikes or false zeros.
+		deltas.rxPktsReset = true
+		deltas.txPktsReset = true
+		deltas.rxBytesReset = true
+		deltas.txBytesReset = true
 		return deltas
 	}
 	if curr.DataplaneCountersIncludeUserspace != prev.DataplaneCountersIncludeUserspace {
@@ -763,72 +797,16 @@ func counterReaderIncludesUserspace(counterReader CounterReader, userspace *User
 }
 
 func ReadSnapshot(counterReader CounterReader, statusReader StatusReader, kernelName string) (Snapshot, error) {
-	iface, err := net.InterfaceByName(kernelName)
-	if err != nil {
-		return Snapshot{}, fmt.Errorf("interface %s: %w", kernelName, err)
-	}
-	snap := Snapshot{Timestamp: time.Now()}
-
-	dpReadOK := false
-	if counterReader != nil && counterReader.IsLoaded() {
-		if ctrs, err := counterReader.ReadInterfaceCounters(iface.Index); err == nil {
-			dpReadOK = true
-			snap.RxBytes = ctrs.RxBytes
-			snap.TxBytes = ctrs.TxBytes
-			snap.RxPkts = ctrs.RxPackets
-			snap.TxPkts = ctrs.TxPackets
-		} else if !errors.Is(err, ErrInterfaceCountersNotApplicable) {
-			// #7422 row 10: without this the fields stay 0 and render as a
-			// genuinely idle interface.
-			// #19373/#19503: ErrInterfaceCountersNotApplicable marks a
-			// design-unbound kernel-path netdev or logical child, where kernel
-			// link statistics below are authoritative rather than a read error.
-			snap.DataplaneCountersNote = err.Error()
-		}
-	}
-
+	var userspace *UserspaceSnapshot
 	if statusReader != nil {
 		status, err := statusReader()
 		if err != nil {
-			snap.Userspace = &UserspaceSnapshot{StatusNote: err.Error()}
+			userspace = &UserspaceSnapshot{StatusNote: err.Error()}
 		} else {
-			snap.Userspace = AggregateUserspaceSnapshot(kernelName, status)
+			userspace = AggregateUserspaceSnapshot(kernelName, status)
 		}
 	}
-
-	if dpReadOK && counterReaderIncludesUserspace(counterReader, snap.Userspace) {
-		snap.DataplaneCountersIncludeUserspace = true
-	}
-
-	link, err := netlink.LinkByName(kernelName)
-	if err != nil {
-		// #7422 row 10: a failed link lookup left every error/drop counter at
-		// zero, which reads as a healthy interface rather than an unread one.
-		snap.KernelStatsNote = err.Error()
-	}
-	if err == nil {
-		if stats := link.Attrs().Statistics; stats != nil {
-			snap.RxErrors = stats.RxErrors
-			snap.TxErrors = stats.TxErrors
-			snap.RxDrops = stats.RxDropped
-			snap.TxDrops = stats.TxDropped
-			snap.RxFrame = stats.RxFrameErrors
-			snap.TxCarrier = stats.TxCarrierErrors
-			snap.Collisions = stats.Collisions
-			if !snap.DataplaneCountersIncludeUserspace && snap.RxBytes == 0 && snap.TxBytes == 0 {
-				snap.RxBytes = stats.RxBytes
-				snap.TxBytes = stats.TxBytes
-				snap.RxPkts = stats.RxPackets
-				snap.TxPkts = stats.TxPackets
-			}
-		} else {
-			// The link resolved but carries no statistics block. Distinct from
-			// a failed lookup and equally invisible in the rendered zeros.
-			snap.KernelStatsNote = "link carries no statistics"
-		}
-	}
-
-	return snap, nil
+	return readSnapshotWithUserspace(counterReader, kernelName, userspace)
 }
 
 func ReadLinkState(name string) string {
@@ -1195,10 +1173,7 @@ func RenderTrafficSummary(w io.Writer, hostname string, names []string, kernelNa
 			if snap == nil {
 				continue
 			}
-			var deltas trafficDeltas
-			if prev := prevSnaps[name]; prev != nil {
-				deltas = snapshotTrafficDeltas(snap, prev)
-			}
+			deltas := summaryRowDeltas(snap, prevSnaps[name])
 			totalRxDelta += deltas.rxPkts
 			totalTxDelta += deltas.txPkts
 			totalRxReset = totalRxReset || deltas.rxPktsReset
@@ -1297,12 +1272,22 @@ func RenderTrafficSummary(w io.Writer, hostname string, names []string, kernelNa
 			formatCounterValue(formatPacketRate(totalRxPps+totalTxPps), totalRxPktsReset || totalTxPktsReset))
 	}
 
+	writeSummaryDataplaneNote(w, names, snaps, prevSnaps)
 	fmt.Fprintf(w, "\nKeys: q=quit  c=combined  p=packets  b=bytes  d=delta  r=rate\n")
 }
 
 func snapshotRates(curr, prev *Snapshot) trafficRates {
 	var rates trafficRates
-	if curr == nil || prev == nil {
+	if curr == nil {
+		return rates
+	}
+	if prev == nil {
+		if curr.DataplaneCountersNote != "" {
+			rates.rxPktsReset = true
+			rates.txPktsReset = true
+			rates.rxBytesReset = true
+			rates.txBytesReset = true
+		}
 		return rates
 	}
 	deltas := snapshotTrafficDeltas(curr, prev)

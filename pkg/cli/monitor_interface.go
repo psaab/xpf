@@ -5,9 +5,9 @@ import (
 	"io"
 	"os"
 	"sort"
-	"sync"
 	"time"
 
+	"github.com/psaab/xpf/pkg/cliterm"
 	"github.com/psaab/xpf/pkg/config"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/monitoriface"
@@ -80,57 +80,15 @@ func setRawMode(fd int) (*unix.Termios, error) {
 }
 
 // keyReader reads single bytes from r and forwards them on keyCh until done is
-// closed, then returns. r must be a poll-mode reader (a raw tty configured with
-// VMIN=0/VTIME>0 via setRawMode) so that Read returns periodically with n==0
-// when idle, letting the loop observe done and return. Without this the
-// goroutine would remain blocked in Read after the monitor exits and consume
-// the operator's next keystroke (#3985). A byte read after done is closed is
-// discarded rather than forwarded, so no stale monitor input reaches a caller.
+// closed or r fails/hangs up, delegating to the shared cliterm reader (#3985/#20613).
 func keyReader(r io.Reader, keyCh chan<- byte, done <-chan struct{}) {
-	buf := make([]byte, 1)
-	for {
-		select {
-		case <-done:
-			return
-		default:
-		}
-		n, err := r.Read(buf)
-		if err != nil {
-			return
-		}
-		if n == 0 {
-			// VTIME poll timeout with no data — loop and re-check done.
-			continue
-		}
-		select {
-		case keyCh <- buf[0]:
-		case <-done:
-			return
-		}
-	}
+	cliterm.MonitorKeyReader(r, keyCh, done)
 }
 
-// startKeyReader launches a keyReader goroutine reading from r and returns the
-// key channel plus a stop function. The stop function closes the done channel
-// and blocks until the goroutine has returned, guaranteeing that no reader is
-// left competing for stdin once the monitor exits (#3985). Callers defer stop
-// so it runs before the terminal is restored and control returns to the CLI.
+// startKeyReader launches a MonitorKeyReader goroutine reading from r and
+// returns the key channel (closed on exit/hangup) plus a stop function (#3985/#20613).
 func startKeyReader(r io.Reader) (<-chan byte, func()) {
-	keyCh := make(chan byte, 8)
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		keyReader(r, keyCh, done)
-	}()
-	var once sync.Once
-	return keyCh, func() {
-		once.Do(func() {
-			close(done)
-			wg.Wait()
-		})
-	}
+	return cliterm.StartMonitorKeyReader(r)
 }
 
 func restoreTermMode(fd int, old *unix.Termios) {
@@ -248,6 +206,54 @@ func (c *CLI) monitorInterfaceDataplane() monitoriface.RuntimeDataPlane {
 	return monitorInterfaceRuntimeDataPlane{cli: c}
 }
 
+// renderSingleMonitorFrame performs one single-interface monitor refresh tick
+// (#20639). On snapshot acquisition failure (e.g. device disappeared), it
+// clears prev/baseline so recovery starts from a clean baseline without
+// cross-incarnation deltas and renders an explicit unavailable frame instead
+// of silently leaving the previous good frame frozen on screen.
+func renderSingleMonitorFrame(
+	out io.Writer,
+	hostname string,
+	displayName string,
+	resolveKernel func(string) string,
+	readSnapshot func(string) (monitoriface.Snapshot, error),
+	trackedKernel *string,
+	deviceNote *string,
+	prev **monitoriface.Snapshot,
+	baseline **monitoriface.Snapshot,
+	startTime time.Time,
+) {
+	kn := resolveKernel(displayName)
+	// #10838: the display name can re-resolve to a different kernel device
+	// mid-stream (RG failover, member change, config commit). Deltas against
+	// the old device's prev/baseline would be cross-device garbage
+	// (clamped-0 or spikes), so drop them and say so — the same
+	// reset/annotate contract the gRPC stream applies.
+	if note := monitoriface.ResetOnDeviceChange(displayName, trackedKernel, kn, prev, baseline); note != "" {
+		*deviceNote = note
+	}
+	snap, err := readSnapshot(kn)
+	if err != nil {
+		*prev = nil
+		*baseline = nil
+		fmt.Fprint(out, clearAndHome)
+		fmt.Fprintf(out, "interface %s: not available (%v)\n", displayName, err)
+		if *deviceNote != "" {
+			fmt.Fprintf(out, "  %s\n", *deviceNote)
+		}
+		fmt.Fprintf(out, "\nKeys: q=quit  n=next interface  f=freeze  t=thaw  c=clear baseline\n")
+		return
+	}
+	if *baseline == nil {
+		snapCopy := snap
+		*baseline = &snapCopy
+	}
+	fmt.Fprint(out, clearAndHome)
+	monitoriface.RenderSingleInterface(out, hostname, displayName, kn, &snap, *prev, *baseline, startTime, *deviceNote)
+	snapCopy := snap
+	*prev = &snapCopy
+}
+
 // monitorInterfaceSingle shows full-screen stats for a single interface.
 func (c *CLI) monitorInterfaceSingle(ifaceName string) error {
 	displayName := ifaceName
@@ -283,27 +289,20 @@ func (c *CLI) monitorInterfaceSingle(ifaceName string) error {
 	allIfaces := c.sortedMonitorInterfaces()
 
 	renderNow := func() {
-		kn := monitoriface.ResolvePhysicalParent(c.resolveToKernel(displayName))
-		// #10838: the display name can re-resolve to a different kernel device
-		// mid-stream (RG failover, member change, config commit). Deltas against
-		// the old device's prev/baseline would be cross-device garbage
-		// (clamped-0 or spikes), so drop them and say so — the same
-		// reset/annotate contract the gRPC stream applies.
-		if note := monitoriface.ResetOnDeviceChange(displayName, &trackedKernel, kn, &prev, &baseline); note != "" {
-			deviceNote = note
-		}
-		snap, err := c.readMonitorSnapshot(kn)
-		if err != nil {
-			return
-		}
-		if baseline == nil {
-			snapCopy := snap
-			baseline = &snapCopy
-		}
-		fmt.Print(clearAndHome)
-		monitoriface.RenderSingleInterface(os.Stdout, c.hostname, displayName, kn, &snap, prev, baseline, startTime, deviceNote)
-		snapCopy := snap
-		prev = &snapCopy
+		renderSingleMonitorFrame(
+			os.Stdout,
+			c.hostname,
+			displayName,
+			func(name string) string {
+				return monitoriface.ResolvePhysicalParent(c.resolveToKernel(name))
+			},
+			c.readMonitorSnapshot,
+			&trackedKernel,
+			&deviceNote,
+			&prev,
+			&baseline,
+			startTime,
+		)
 	}
 	renderNow()
 
@@ -313,7 +312,10 @@ func (c *CLI) monitorInterfaceSingle(ifaceName string) error {
 			if !frozen {
 				renderNow()
 			}
-		case key := <-keyCh:
+		case key, ok := <-keyCh:
+			if !ok {
+				return nil
+			}
 			switch key {
 			case 'q', 'Q', 0x1b, 0x03:
 				return nil
@@ -372,15 +374,14 @@ func (c *CLI) monitorInterfaceTraffic(mode monitoriface.SummaryMode) error {
 
 	renderNow := func() {
 		names, kernelNames := c.summaryInterfaces()
-		snaps := make(map[string]*monitoriface.Snapshot, len(names))
-		for _, name := range names {
-			snap, err := c.readMonitorSnapshot(kernelNames[name])
-			if err != nil {
-				continue
-			}
-			snapCopy := snap
-			snaps[name] = &snapCopy
-		}
+		// #20875: build one per-poll userspace binding index instead of
+		// rescanning all bindings per interface row.
+		snaps := monitoriface.ReadSummarySnapshots(
+			c.monitorInterfaceDataplane(),
+			c.userspaceDataplaneStatus,
+			names,
+			kernelNames,
+		)
 		fmt.Print(clearAndHome)
 		monitoriface.RenderTrafficSummary(os.Stdout, c.hostname, names, kernelNames, snaps, prevSnaps, mode, startTime)
 		prevSnaps = snaps
@@ -391,7 +392,10 @@ func (c *CLI) monitorInterfaceTraffic(mode monitoriface.SummaryMode) error {
 		select {
 		case <-ticker.C:
 			renderNow()
-		case key := <-keyCh:
+		case key, ok := <-keyCh:
+			if !ok {
+				return nil
+			}
 			switch key {
 			case 'q', 'Q', 0x1b, 0x03:
 				return nil
