@@ -2361,6 +2361,127 @@ EOF
     fi
 }
 
+# #20746: a successful same-version rc-state reinstall clears a retained
+# deferred-upgrade record matching the verified current version once both
+# seed-runtime and xpfd.service startup are verified; seed failure, newer
+# staged version, unverified startup, and unreadable-marker states retain it.
+scenario_reinstall_same_version_reconciles_deferred_upgrade_alarm_20746() {
+    _run_reinstall_case_20746() {
+        _case_name="$1"
+        _record_staged="$2"
+        _seed_rc="$3"
+        _start_becomes_active="$4"
+        _add_unreadable="$5"
+        _expect_cleared="$6"
+
+        ROOT=$(mktemp -d)
+        trap 'rm -rf "$ROOT"' RETURN 2>/dev/null || true
+        mkdir -p "$ROOT/usr/local/share/xpf/staged" \
+                 "$ROOT/usr/local/sbin" \
+                 "$ROOT/var/lib/xpf/versions/v1" \
+                 "$ROOT/var/lib/xpf/versions/v2" \
+                 "$ROOT/var/lib/xpf-state" \
+                 "$ROOT/run/systemd/system" \
+                 "$ROOT/run/xpf" \
+                 "$ROOT/etc/xpf" \
+                 "$ROOT/bin"
+        for _b in $BINS; do
+            printf '#!/bin/sh\nexit 0\n' > "$ROOT/usr/local/share/xpf/staged/$_b"
+            chmod +x "$ROOT/usr/local/share/xpf/staged/$_b"
+        done
+        ln -sfn "v1" "$ROOT/var/lib/xpf/versions/current"
+        printf 'removed\n' > "$ROOT/var/lib/xpf/.rc-reinstall"
+        cat > "$ROOT/var/lib/xpf/upgrade-deferred" <<EOF
+format=1
+staged_version=$_record_staged
+running_version=v1
+reason=cut-deferred
+recovery=xpfd upgrade
+recorded_at=2026-12-16T00:00:00Z
+EOF
+        if [ "$_add_unreadable" = "1" ]; then
+            printf 'status=unreadable\n' > "$ROOT/var/lib/xpf-state/upgrade-deferred-unreadable"
+        fi
+        patched_postinst
+
+        cat > "$ROOT/usr/local/share/xpf/staged/xpfd" <<EOF
+#!/bin/sh
+case "\$1" in
+    seed-runtime)
+        if [ "$_seed_rc" -ne 0 ]; then
+            exit "$_seed_rc"
+        fi
+        ln -sfn "v2" "$ROOT/var/lib/xpf/versions/current"
+        for _b in $BINS; do
+            cp "$ROOT/usr/local/share/xpf/staged/\$_b" "$ROOT/var/lib/xpf/versions/v2/\$_b"
+            ln -sfnT "$ROOT/var/lib/xpf/versions/current/\$_b" "$ROOT/usr/local/sbin/\$_b"
+        done
+        exit 0
+        ;;
+    version) echo "xpfd v2"; exit 0 ;;
+    *) exit 0 ;;
+esac
+EOF
+        chmod +x "$ROOT/usr/local/share/xpf/staged/xpfd"
+
+        cat > "$ROOT/bin/systemctl" <<EOF
+#!/bin/sh
+if [ "\$1" = "is-active" ]; then
+    if [ -f "$ROOT/run/xpf/started" ] && [ "$_start_becomes_active" = "1" ]; then
+        exit 0
+    fi
+    exit 3
+fi
+exit 0
+EOF
+        chmod +x "$ROOT/bin/systemctl"
+
+        cat > "$ROOT/bin/deb-systemd-helper" <<EOF
+#!/bin/sh
+exit 0
+EOF
+        chmod +x "$ROOT/bin/deb-systemd-helper"
+
+        cat > "$ROOT/bin/deb-systemd-invoke" <<EOF
+#!/bin/sh
+if [ "\$1" = "start" ] && [ "\$2" = "xpfd.service" ]; then
+    : > "$ROOT/run/xpf/started"
+fi
+exit 0
+EOF
+        chmod +x "$ROOT/bin/deb-systemd-invoke"
+
+        cat > "$ROOT/bin/nft" <<EOF
+#!/bin/sh
+exit 1
+EOF
+        chmod +x "$ROOT/bin/nft"
+
+        PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure v2 2>"$ROOT/postinst.log"
+        if [ "$_expect_cleared" = "1" ]; then
+            if [ -e "$ROOT/var/lib/xpf/upgrade-deferred" ]; then
+                echo "FAIL(#20746/$_case_name): deferred upgrade record survived verified same-version reinstall"
+                rm -rf "$ROOT"
+                exit 1
+            fi
+        else
+            if [ ! -f "$ROOT/var/lib/xpf/upgrade-deferred" ]; then
+                echo "FAIL(#20746/$_case_name): deferred upgrade record was cleared when it should be retained"
+                rm -rf "$ROOT"
+                exit 1
+            fi
+        fi
+        rm -rf "$ROOT"
+    }
+
+    _run_reinstall_case_20746 "same-version-verified" "v2" 0 1 0 1
+    _run_reinstall_case_20746 "seed-failure" "v2" 1 1 0 0
+    _run_reinstall_case_20746 "newer-staged-record" "v3" 0 1 0 0
+    _run_reinstall_case_20746 "startup-not-active" "v2" 0 0 0 0
+    _run_reinstall_case_20746 "unreadable-marker-present" "v2" 0 1 1 0
+}
+
 run_scenario upgrade_check_cluster_rc3_without_prefix_fails_closed_19402
 run_scenario remove_then_reinstall_from_rc_seeds_barriers_and_starts_new_version_20150
+run_scenario reinstall_same_version_reconciles_deferred_upgrade_alarm_20746
 echo "ALL POSTINST SCENARIOS PASSED"

@@ -24,6 +24,13 @@ pass() {
 	echo "PASS: $*"
 }
 
+# verify_exact_payload compares expected vs received files byte-for-byte (#20870).
+verify_exact_payload() {
+	local expected_file=$1
+	local actual_file=$2
+	cmp -s "$expected_file" "$actual_file"
+}
+
 require_root_netns() {
 	if [ "$(id -u)" -ne 0 ]; then
 		skip "requires root/CAP_NET_ADMIN for netns+veth"

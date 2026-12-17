@@ -101,8 +101,8 @@ git -C "$tmp/clone" commit --quiet -m "selftest: go-only change"
 out=$(cd "$tmp/clone" && bash "$selector" --list HEAD^ HEAD 2>&1); rc=$?
 [ "$rc" -eq 0 ] && ok "go-only: selector exits 0" || bad "go-only: rc=$rc out=$out"
 sel=${out#Affected Go packages: }
-for p in docsref durationaudit memlockcensus refactoraudit showaudit; do
-  contains "$sel" "github.com/psaab/xpf/pkg/$p" "go-only: census pkg/$p appended"
+for p in internal/fortestcensus pkg/docsref pkg/durationaudit pkg/memlockcensus pkg/refactoraudit pkg/showaudit; do
+  contains "$sel" "github.com/psaab/xpf/$p" "go-only: census $p appended"
 done
 
 # 4. docs/log-only Markdown change (#14647, #19003): the census packages plus
@@ -117,7 +117,7 @@ git -C "$tmp/clone" commit --quiet -m "selftest: docs/log-only change"
 out=$(cd "$tmp/clone" && bash "$selector" --list HEAD^ HEAD 2>&1); rc=$?
 [ "$rc" -eq 0 ] && ok "docs/log-only: selector exits 0" || bad "docs/log-only: rc=$rc out=$out"
 sel=${out#Affected Go packages: }
-want="github.com/psaab/xpf/pkg/config github.com/psaab/xpf/pkg/docsref github.com/psaab/xpf/pkg/durationaudit github.com/psaab/xpf/pkg/memlockcensus github.com/psaab/xpf/pkg/refactoraudit github.com/psaab/xpf/pkg/refactoraudit/structaudit github.com/psaab/xpf/pkg/showaudit"
+want="github.com/psaab/xpf/internal/fortestcensus github.com/psaab/xpf/pkg/config github.com/psaab/xpf/pkg/docsref github.com/psaab/xpf/pkg/durationaudit github.com/psaab/xpf/pkg/memlockcensus github.com/psaab/xpf/pkg/refactoraudit github.com/psaab/xpf/pkg/refactoraudit/structaudit github.com/psaab/xpf/pkg/showaudit"
 if [ "$sel" = "$want" ]; then
   ok "docs/log-only (.md): exactly pkg/config + census packages + reverse dependents (#19003)"
 else
@@ -135,7 +135,7 @@ fi
 #       pinned non-vacuous by the paired .txt control) still selects pkg/config
 #       because #18744 scans all tracked *.md;
 #   (d) the selector's extension tuple and exempt set match cluster_key_census_18744_test.go.
-census_only_want="github.com/psaab/xpf/pkg/docsref github.com/psaab/xpf/pkg/durationaudit github.com/psaab/xpf/pkg/memlockcensus github.com/psaab/xpf/pkg/refactoraudit github.com/psaab/xpf/pkg/refactoraudit/structaudit github.com/psaab/xpf/pkg/showaudit"
+census_only_want="github.com/psaab/xpf/internal/fortestcensus github.com/psaab/xpf/pkg/docsref github.com/psaab/xpf/pkg/durationaudit github.com/psaab/xpf/pkg/memlockcensus github.com/psaab/xpf/pkg/refactoraudit github.com/psaab/xpf/pkg/refactoraudit/structaudit github.com/psaab/xpf/pkg/showaudit"
 
 for ext in conf set; do
   printf 'system { host-name selftest; }\n' > "$tmp/clone/docs/log/19003-selftest.$ext"
@@ -444,6 +444,28 @@ case "$out" in
     [ "$rc" -eq 0 ] && ok "base-red package is reported without failing" || bad "base-red package guard rc=$rc out=$out" ;;
   *) bad "base-red package was not explicitly attributed: rc=$rc out=$out" ;;
 esac
+# #20864: a head test compilation error in a base-red package must produce a
+# blocking BUILD-FAIL verdict, never BASELINE-RED.
+cat > "$tmp/clone/pkg/policymatch/zz_base_red_16723_test.go" <<'EOF'
+package policymatch
+
+import "testing"
+
+func TestBaseRedGuardCanary16723(t *testing.T) {
+	_ = undefinedHeadCompileError20864
+}
+EOF
+git -C "$tmp/clone" add pkg/policymatch/zz_base_red_16723_test.go
+git -C "$tmp/clone" commit --quiet -m "selftest: break head test compilation on base-red package"
+build_fail_head=$(git -C "$tmp/clone" rev-parse HEAD)
+out=$(cd "$tmp/clone" && bash "$selector" --packages-file "$guard_packages" "$red_base" "$build_fail_head" 2>&1); rc=$?
+case "$out" in
+  *"BASELINE-RED"*)
+    bad "head test compile error was waived as BASELINE-RED: rc=$rc out=$out" ;;
+  *"BUILD-FAIL: github.com/psaab/xpf/pkg/policymatch"*)
+    [ "$rc" -eq 1 ] && ok "head test compile error on base-red package blocks with BUILD-FAIL" || bad "head test compile error expected rc=1, got rc=$rc out=$out" ;;
+  *) bad "head test compile error did not report BUILD-FAIL: rc=$rc out=$out" ;;
+esac
 git -C "$tmp/clone" reset --quiet --hard "$fixture_base"
 
 # 4f-19090. #19090 R4: a production-state change is a FAIL in the
@@ -720,13 +742,19 @@ for importer, p in pkgs.items():
 # durationaudit which has no doc.go) claiming a repo-wide / tree /
 # cross-package census. Bounded scans (denyaudit's sibling-file check)
 # do not claim this and are excluded.
-claim = re.compile(r"repo-wide|repository-wide|cross-cutting|cross-package|in the tree|every .* in the tree", re.I)
+claim = re.compile(
+    r"repo-wide|repository-wide|cross-cutting|cross-package|in the tree|every .* in the tree|every non-test \.go file under root",
+    re.I,
+)
 scan = re.compile(
     r"filepath\.Walk|WalkDir|exec\.Command|go/parser"
 )
 census = []
 for path, p in sorted(pkgs.items()):
-    if not path.startswith("github.com/psaab/xpf/pkg/"):
+    if not (
+        path.startswith("github.com/psaab/xpf/pkg/")
+        or path.startswith("github.com/psaab/xpf/internal/")
+    ):
         continue
     if path in imported:
         continue
@@ -759,6 +787,37 @@ elif [ "$listed_census" = "$expected" ]; then
 else
   bad "census-sync: selector lists [$listed_census] but tree has [$expected]"
 fi
+
+# ── 5b. #20863: lone unregistered exported ForTest seam selects and fails internal/fortestcensus ──
+git -C "$tmp/clone" reset --quiet --hard "$fixture_base"
+cat > "$tmp/clone/pkg/fsatomic/zz_fortest_20863.go" <<'EOF20863'
+package fsatomic
+
+func UnregisteredSeamForTest20863() {}
+EOF20863
+git -C "$tmp/clone" add pkg/fsatomic/zz_fortest_20863.go
+git -C "$tmp/clone" commit --quiet -m "selftest: add unregistered exported ForTest seam in pkg/fsatomic"
+seam_head=$(git -C "$tmp/clone" rev-parse HEAD)
+seam_list=$(cd "$tmp/clone" && bash "$selector" --list "$fixture_base" "$seam_head" 2>&1); rc=$?
+case " $seam_list " in
+  *" github.com/psaab/xpf/internal/fortestcensus "*)
+    [ "$rc" -eq 0 ] && ok "unregistered ForTest seam selects internal/fortestcensus" || bad "fortestcensus list rc=$rc out=$seam_list" ;;
+  *) bad "unregistered ForTest seam did not select internal/fortestcensus: rc=$rc out=$seam_list" ;;
+esac
+seam_out=$(cd "$tmp/clone" && go test -count=1 github.com/psaab/xpf/internal/fortestcensus 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$seam_out" | grep -Fq "pkg/fsatomic.UnregisteredSeamForTest20863 has no row"; then
+  ok "internal/fortestcensus rejects unregistered pkg/fsatomic ForTest seam"
+else
+  bad "internal/fortestcensus did not reject unregistered seam: rc=$rc out=$seam_out"
+fi
+printf 'pkg/fsatomic.UnregisteredSeamForTest20863\tselftest #20863 fixture row\n' >> "$tmp/clone/scripts/go-fortest-seams.allow"
+seam_ok_out=$(cd "$tmp/clone" && go test -count=1 github.com/psaab/xpf/internal/fortestcensus 2>&1); rc=$?
+if [ "$rc" -eq 0 ]; then
+  ok "internal/fortestcensus passes once allow row is registered"
+else
+  bad "internal/fortestcensus still failed after adding row: rc=$rc out=$seam_ok_out"
+fi
+git -C "$tmp/clone" reset --quiet --hard "$fixture_base"
 
 printf '\nci_affected_go_tests_selftest: passed=%d failed=%d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

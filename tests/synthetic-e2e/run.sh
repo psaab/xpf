@@ -274,6 +274,38 @@ EOF
 		done
 		echo "PASS  Linux-kernel non-product scope disclosures present (#20427)"
 
+		# #20870: verify exact byte-for-byte payload comparison rejects trailing
+		# corruption, truncation, and extra bytes, and passes only on an exact copy.
+		tmp_frag=$(mktemp -d)
+		trap 'rm -rf "$tmp_frag"' EXIT
+		(
+			source "$HERE/lib/common.sh"
+			expected="xpf-frag-reassembly-ok-12345-$(printf 'A%.0s' {1..80})"
+			printf '%s' "$expected" > "$tmp_frag/expected"
+			printf '%s' "$expected" > "$tmp_frag/exact"
+			printf '%sB' "${expected%?}" > "$tmp_frag/bad_tail"
+			printf '%s' "${expected%??????????}" > "$tmp_frag/truncated"
+			printf '%sZ' "$expected" > "$tmp_frag/extra"
+			verify_exact_payload "$tmp_frag/expected" "$tmp_frag/exact" || {
+				echo "FAIL  exact payload rejected (#20870)" >&2; exit 1; }
+			if verify_exact_payload "$tmp_frag/expected" "$tmp_frag/bad_tail"; then
+				echo "FAIL  corrupted trailing byte accepted (#20870)" >&2; exit 1
+			fi
+			if verify_exact_payload "$tmp_frag/expected" "$tmp_frag/truncated"; then
+				echo "FAIL  truncated trailing payload accepted (#20870)" >&2; exit 1
+			fi
+			if verify_exact_payload "$tmp_frag/expected" "$tmp_frag/extra"; then
+				echo "FAIL  appended trailing byte accepted (#20870)" >&2; exit 1
+			fi
+		)
+		if grep -q 'grep -q "\$MARKER"' "$HERE/03-fragments-reassembly/run.sh"; then
+			echo "FAIL  03-fragments-reassembly/run.sh still uses prefix grep (#20870)" >&2
+			exit 1
+		fi
+		rm -rf "$tmp_frag"
+		trap - EXIT
+		echo "PASS  03-fragments-reassembly byte-for-byte payload check (#20870)"
+
 		echo "synthetic-e2e selftest: ALL CHECKS PASSED"
 		;;
 	all)

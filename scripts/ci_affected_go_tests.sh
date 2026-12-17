@@ -89,6 +89,7 @@ fixture_dirs = {"testdata", "fixtures", "test-fixtures", "test_fixtures"}
 # Packages whose tests scan the tree but that nothing scanned imports
 # (#14647). Synced with scripts/ci_affected_go_tests_selftest.sh.
 census_packages = {
+    "github.com/psaab/xpf/internal/fortestcensus",
     "github.com/psaab/xpf/pkg/docsref",
     "github.com/psaab/xpf/pkg/durationaudit",
     "github.com/psaab/xpf/pkg/memlockcensus",
@@ -468,6 +469,20 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as stream:
 print(" ".join(sorted(failed)))
 PY
 }
+build_or_setup_failed_packages() {
+  python3 - "$1" <<'PY'
+import re
+import sys
+
+failed = set()
+with open(sys.argv[1], encoding="utf-8", errors="replace") as stream:
+    for line in stream:
+        match = re.match(r"^FAIL[ \t]+(\S+)[ \t]+\[(?:build|setup) failed\]", line)
+        if match and match.group(1).startswith("github.com/psaab/xpf/"):
+            failed.add(match.group(1))
+print(" ".join(sorted(failed)))
+PY
+}
 run_logged_tests() {
   runner=$1
   log=$2
@@ -526,6 +541,27 @@ if [ -z "$head_failed" ]; then
   printf 'VOID: head %s failed without package-level test results\n' "$HEAD" >&2
   exit 2
 fi
+# #20864: head test build/setup failures are never waivable as BASELINE-RED
+# even if the same package had an assertion failure at base. Require matching
+# head test compilation evidence before entering baseline comparison.
+head_build_failed=$(build_or_setup_failed_packages "$head_log")
+if [ -n "$head_build_failed" ]; then
+  for package in $head_build_failed; do
+    printf 'BUILD-FAIL: %s failed to build or setup at head %s; cannot waive as baseline-red\n' \
+      "$package" "$HEAD" >&2
+  done
+  exit 1
+fi
+for package in $head_failed; do
+  head_binary=$(mktemp "$TMPDIR/affected-go-head-test.XXXXXX")
+  if ! go test -c -o "$head_binary" "$package"; then
+    rm -f "$head_binary"
+    printf 'BUILD-FAIL: %s did not compile at head %s; cannot waive as baseline-red\n' \
+      "$package" "$HEAD" >&2
+    exit 1
+  fi
+  rm -f "$head_binary"
+done
 
 base_tree=$(mktemp -d "$TMPDIR/affected-go-base.XXXXXX")
 rmdir "$base_tree"
@@ -570,6 +606,12 @@ fi
 if [ "$base_rc" -gt 1 ]; then
   printf 'VOID: unable to run base Go packages at %s (runner rc=%s)\n' \
     "$BASE" "$base_rc" >&2
+  exit 2
+fi
+base_build_failed=$(build_or_setup_failed_packages "$base_log")
+if [ -n "$base_build_failed" ]; then
+  printf 'VOID: base %s failed to build or setup (%s); cannot compare test verdicts\n' \
+    "$BASE" "$base_build_failed" >&2
   exit 2
 fi
 base_failed=$(failed_packages "$base_log")

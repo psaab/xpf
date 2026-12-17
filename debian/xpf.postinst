@@ -296,6 +296,68 @@ clear_upgrade_failure() {
     fi
 }
 
+# #20746: reconcile a retained deferred-upgrade record after a verified
+# rc-state reinstall (or fresh seed) whose seed-runtime AND service startup
+# both succeeded. Fail closed on every uncertain or unresolved case:
+#   - seed failure or unverified service startup
+#   - unreadable-status marker present or status file missing/symlink
+#   - concurrent upgrade lock held
+#   - staged version / versions/current / sbin link mismatch
+#   - record format != 1, staged_version != verified current, or record changed
+#     concurrently before removal.
+reconcile_reinstall_upgrade_status() {
+    [ "${1:-0}" = "1" ] || return 0
+    [ "${2:-0}" = "1" ] || return 0
+    [ -z "${DPKG_ROOT:-}" ] || return 0
+    [ -f "$XPF_UPGRADE_STATUS" ] && [ ! -L "$XPF_UPGRADE_STATUS" ] || return 0
+    [ ! -e "$XPF_UPGRADE_STATUS_UNREADABLE" ] && [ ! -L "$XPF_UPGRADE_STATUS_UNREADABLE" ] || return 0
+
+    if [ -e "$XPF_RUN_DIR/upgrade.lock" ] && command -v flock >/dev/null 2>&1; then
+        if ! flock -n "$XPF_RUN_DIR/upgrade.lock" true 2>/dev/null; then
+            return 0
+        fi
+    fi
+
+    _rec_ver_out=$("$STAGED/xpfd" version 2>/dev/null || true)
+    _rec_staged=$(printf '%s\n' "$_rec_ver_out" | sed -n 's/^xpfd \([^[:space:]]*\).*/\1/p')
+    _rec_target=$(readlink "$XPF_VERSIONS_DIR/current" 2>/dev/null || true)
+    _rec_current=${_rec_target##*/}
+    _rec_sbin=$(readlink "$SBIN/xpfd" 2>/dev/null || true)
+    if [ -z "$_rec_staged" ] || [ "$_rec_staged" = "unknown" ] ||
+       [ -z "$_rec_current" ] || [ "$_rec_current" = "unknown" ] ||
+       [ "$_rec_staged" != "$_rec_current" ] ||
+       [ "$_rec_sbin" != "$XPF_VERSIONS_DIR/current/xpfd" ]; then
+        return 0
+    fi
+
+    _rec_snap1=$(cat "$XPF_UPGRADE_STATUS" 2>/dev/null) || return 0
+    _rec_fmt_count=$(printf '%s\n' "$_rec_snap1" | grep -c '^format=' || true)
+    _rec_fmt=$(printf '%s\n' "$_rec_snap1" | sed -n 's/^format=//p')
+    _rec_staged_count=$(printf '%s\n' "$_rec_snap1" | grep -c '^staged_version=' || true)
+    _rec_status_staged=$(printf '%s\n' "$_rec_snap1" | sed -n 's/^staged_version=//p')
+    if [ "$_rec_fmt_count" -ne 1 ] || [ "$_rec_fmt" != "1" ] ||
+       [ "$_rec_staged_count" -ne 1 ] || [ -z "$_rec_status_staged" ] ||
+       [ "$_rec_status_staged" = "unknown" ] ||
+       [ "$_rec_status_staged" != "$_rec_current" ]; then
+        return 0
+    fi
+
+    # Re-verify current symlink and record bytes are unchanged immediately
+    # before clearing, avoiding races against a concurrent writer.
+    _rec_target2=$(readlink "$XPF_VERSIONS_DIR/current" 2>/dev/null || true)
+    _rec_current2=${_rec_target2##*/}
+    _rec_snap2=$(cat "$XPF_UPGRADE_STATUS" 2>/dev/null) || return 0
+    if [ "$_rec_current2" != "$_rec_current" ] || [ "$_rec_snap2" != "$_rec_snap1" ]; then
+        return 0
+    fi
+
+    if rm -f "$XPF_UPGRADE_STATUS" 2>/dev/null; then
+        sync -f "$(dirname "$XPF_UPGRADE_STATUS")" 2>/dev/null || true
+    else
+        echo "xpf: WARNING could not clear resolved reinstall upgrade status" >&2
+    fi
+}
+
 # #15240/#19535: preserve foreign content at the managed sbin names on first
 # install. $SBIN is admin-owned (/usr/local/sbin): a regular file, a
 # foreign symlink, or a directory at a managed name predates this package
@@ -478,8 +540,9 @@ case "$1" in
             if [ -n "${DPKG_ROOT:-}" ]; then
                 echo "xpf: DPKG_ROOT is set — skipping live seed-runtime, input barrier, and service start" >&2
             else
+            reinstall_seed_ok=0
             if "$STAGED/xpfd" seed-runtime; then
-                :
+                reinstall_seed_ok=1
             else
                 echo "xpf: WARNING seed-runtime failed; falling back to" \
                      "direct-staged sbin links (next upgrade will migrate)" >&2
@@ -620,6 +683,7 @@ case "$1" in
             # pre-#19531 dh_installsystemd ordering so an unowned foreign host
             # (#16458) does not pull in xpf-input-closed.service when xpfd
             # starts. Respects DPKG_ROOT, policy-rc.d, and prior disabled state.
+            reinstall_start_ok=0
             if [ -z "${DPKG_ROOT:-}" ] && [ -d "$XPF_SYSTEMD_RUN_DIR" ]; then
                 if command -v deb-systemd-helper >/dev/null 2>&1; then
                     deb-systemd-helper unmask 'xpfd.service' >/dev/null || true
@@ -631,9 +695,15 @@ case "$1" in
                 fi
                 systemctl --system daemon-reload >/dev/null 2>&1 || true
                 if command -v deb-systemd-invoke >/dev/null 2>&1; then
-                    deb-systemd-invoke start 'xpfd.service' >/dev/null || true
+                    if deb-systemd-invoke start 'xpfd.service' >/dev/null; then
+                        if policy_rc_d_allows 'xpfd.service' start &&
+                           systemctl is-active --quiet xpfd 2>/dev/null; then
+                            reinstall_start_ok=1
+                        fi
+                    fi
                 fi
             fi
+            reconcile_reinstall_upgrade_status "$reinstall_seed_ok" "$reinstall_start_ok"
             fi
             rm -f "$XPF_RC_REINSTALL_MARKER"
         else
