@@ -25,14 +25,44 @@ _HEADER = Path("bpf/headers/xpf_common.h")
 _PINNED_BPF_LINKER = "0.10.2"
 
 
+def _parse_c_define_int_value(content: str, name: str) -> str | None:
+    """Parse `#define <name> <digits>` from C header text, stripping optional
+    trailing `//...` or `/*...*/` comments for parity with Go's
+    parseCDefineIntValue (#20881)."""
+    for raw_line in content.splitlines():
+        line = raw_line
+        slash_idx = line.find("//")
+        if slash_idx >= 0:
+            line = line[:slash_idx]
+        while True:
+            start = line.find("/*")
+            if start < 0:
+                break
+            end = line.find("*/", start + 2)
+            if end < 0:
+                line = line[:start]
+                break
+            line = line[:start] + " " + line[end + 2 :]
+        f = line.split()
+        if (
+            len(f) == 3
+            and f[0] == "#define"
+            and f[1] == name
+            and f[2].isascii()
+            and f[2].isdigit()
+        ):
+            return f[2]
+    return None
+
+
 def _max_interfaces(repo_root: Path) -> str:
     try:
-        for line in (repo_root / _HEADER).read_text(encoding="utf-8").splitlines():
-            f = line.split()
-            if len(f) == 3 and f[0] == "#define" and f[1] == "MAX_INTERFACES":
-                return f[2]
+        content = (repo_root / _HEADER).read_text(encoding="utf-8")
     except OSError as exc:
         raise ValueError(f"cannot read MAX_INTERFACES: {exc}") from exc
+    val = _parse_c_define_int_value(content, "MAX_INTERFACES")
+    if val is not None:
+        return val
     raise ValueError("MAX_INTERFACES not found in bpf/headers/xpf_common.h")
 
 

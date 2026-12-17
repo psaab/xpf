@@ -387,9 +387,13 @@ func (c *xpfCollector) emitUserspaceDynamicBufferMetrics(ch chan<- prometheus.Me
 	c.emitConstMetric(ch, c.userspaceIpsecInnerNoroute,
 		prometheus.CounterValue,
 		float64(status.IpsecInnerNorouteTotal))
+	// #20733: xpf_userspace_ipsec_inner_worker_queue_full_total advertises
+	// full, closed, contended, or capped ingress enqueues; Rust publishes
+	// contention separately as ipsec_inner_worker_queue_busy_total, so fold
+	// both counters into the advertised aggregate series.
 	c.emitConstMetric(ch, c.userspaceIpsecInnerWorkerQueueFull,
 		prometheus.CounterValue,
-		float64(status.IpsecInnerWorkerQueueFullTotal))
+		float64(status.IpsecInnerWorkerQueueFullTotal)+float64(status.IpsecInnerWorkerQueueBusyTotal))
 	c.emitConstMetric(ch, c.userspaceIpsecInnerVerdictQueueFull,
 		prometheus.CounterValue,
 		float64(status.IpsecInnerVerdictQueueFullTotal))

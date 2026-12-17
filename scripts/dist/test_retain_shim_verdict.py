@@ -211,6 +211,35 @@ class RetainShimVerdictTests(unittest.TestCase):
             self.verdict_path,
         )
 
+    def test_max_interfaces_parses_trailing_c_comments_20881(self):
+        """Regression for #20881: accept trailing /* ... */ and // ... comments."""
+        header_path = self.root / retain_shim_verdict._HEADER
+        base_digest = retain_shim_verdict._well_known_digest(self.root)
+
+        for variant in (
+            "#define MAX_INTERFACES 65536 /* 128 * 512 */\n",
+            "#define MAX_INTERFACES 65536 // max interfaces\n",
+            "#define MAX_INTERFACES 65536/* tight comment */\n",
+            "#define MAX_INTERFACES 65536 /* comment with // inside */\n",
+        ):
+            with self.subTest(header=variant.strip()):
+                header_path.write_text(variant, encoding="utf-8")
+                self.assertEqual(retain_shim_verdict._max_interfaces(self.root), "65536")
+                self.assertEqual(retain_shim_verdict._well_known_digest(self.root), base_digest)
+                self.write_verdict(self.verdict())
+                self.assertEqual(retain_shim_verdict.validate_verdict(self.root), self.verdict_path)
+
+        for bad in (
+            "#define OTHER_MACRO 65536\n",
+            "#define MAX_INTERFACES not_a_number /* comment */\n",
+            "#define MAX_INTERFACES 65536 extra_token\n",
+            "// #define MAX_INTERFACES 65536\n",
+        ):
+            with self.subTest(bad_header=bad.strip()):
+                header_path.write_text(bad, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "MAX_INTERFACES not found"):
+                    retain_shim_verdict._max_interfaces(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()
