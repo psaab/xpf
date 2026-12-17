@@ -3,16 +3,22 @@ package lb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
 )
+
+// ErrTooManyBackends is wrapped when SyncBackends rejects a backend slice
+// larger than MaxBackendsPerVIP before mutating agent state (#20603).
+var ErrTooManyBackends = errors.New("too many backends")
 
 const (
 	// DefaultAgentTTLSeconds is applied when an agent registers without specifying a TTL.
@@ -89,18 +95,21 @@ func ValidateAgentName(name string) error {
 // committed ONLY after `pushFn` succeeds. `ifIndexResolve` is always invoked
 // outside `mu`.
 type Manager struct {
-	mu             sync.Mutex
-	pushMu         sync.Mutex
-	cfg            *config.LoadBalancerConfig
-	agents         map[string]*agentEntry
-	pushFn         PushFunc
-	statsFn        StatsFunc
-	ifIndexResolve IfIndexResolver
-	onAgentChange  func(AgentSyncSnapshot)
-	agentSyncSeq   uint64
-	lastDigest     string
-	syncPending    bool
-	nowFn          func() time.Time
+	mu               sync.Mutex
+	pushMu           sync.Mutex
+	cfg              *config.LoadBalancerConfig
+	agents           map[string]*agentEntry
+	pushFn           PushFunc
+	statsFn          StatsFunc
+	ifIndexResolve   IfIndexResolver
+	onAgentChange    func(AgentSyncSnapshot)
+	onAgentNotify    func()
+	agentSyncSeq     uint64
+	agentExportCount atomic.Uint64
+	lastDigest       string
+	syncPending      bool
+	dnatDrainPending bool
+	nowFn            func() time.Time
 
 	stopCh  chan struct{}
 	stopped chan struct{}
@@ -194,6 +203,7 @@ func (m *Manager) SetConfig(cfg *config.LoadBalancerConfig) error {
 			clear(a.backends)
 		}
 	} else {
+		m.dnatDrainPending = true
 		for _, a := range m.agents {
 			for vipName, bes := range a.backends {
 				vip, ok := m.cfg.VIPs[vipName]
@@ -328,7 +338,7 @@ func (m *Manager) SyncBackends(agentName, vipName string, backends []BackendInpu
 		return err
 	}
 	if len(backends) > MaxBackendsPerVIP {
-		return fmt.Errorf("too many backends (%d > max %d)", len(backends), MaxBackendsPerVIP)
+		return fmt.Errorf("%w (%d > max %d)", ErrTooManyBackends, len(backends), MaxBackendsPerVIP)
 	}
 	m.mu.Lock()
 	now := m.now()
@@ -534,7 +544,8 @@ func (m *Manager) State() StateSnapshot {
 
 	var dpStats *DataplaneStats
 	statsOK := false
-	if es.statsFn != nil && len(prog.VIPs) > 0 {
+	drainPending := es.dnatDrainPending
+	if es.statsFn != nil && (len(prog.VIPs) > 0 || drainPending) {
 		if s, err := es.statsFn(); err == nil && s != nil {
 			dpStats = s
 			statsOK = true
@@ -579,12 +590,24 @@ func (m *Manager) State() StateSnapshot {
 			statsOK = false
 		} else {
 			dnatActive = dpStats.DNATSessionsActive
+			// Once the last VIP has been withdrawn and the helper confirms
+			// zero residual DNAT reverse sessions, clear dnatDrainPending so
+			// idle zero-VIP scrapes return to making zero RPCs (#20653).
+			if len(prog.VIPs) == 0 && dnatActive == 0 && drainPending {
+				m.mu.Lock()
+				if m.cfg == nil || len(m.cfg.VIPs) == 0 {
+					m.dnatDrainPending = false
+					drainPending = false
+				}
+				m.mu.Unlock()
+			}
 		}
 	}
 
 	snap := StateSnapshot{
 		Enabled:            len(prog.VIPs) > 0,
 		DataplaneStatsOK:   statsOK,
+		DNATDrainPending:   len(prog.VIPs) == 0 && drainPending,
 		DNATSessionsActive: dnatActive,
 		AgentsActive:       es.agentCount,
 		VIPs:               make([]VIPState, 0, len(prog.VIPs)),
@@ -671,11 +694,12 @@ func (m *Manager) syncProgram(force bool) error {
 }
 
 type effectiveSnapshot struct {
-	prog        Program
-	sources     map[string]string
-	agentCount  int
-	statsFn     StatsFunc
-	syncPending bool
+	prog             Program
+	sources          map[string]string
+	agentCount       int
+	statsFn          StatsFunc
+	syncPending      bool
+	dnatDrainPending bool
 }
 
 // snapshotEffectiveProgram builds the current Program purely (no mutation of
@@ -714,6 +738,7 @@ func (m *Manager) snapshotEffectiveProgram() effectiveSnapshot {
 	resolver := m.ifIndexResolve
 	statsFn := m.statsFn
 	syncPending := m.syncPending
+	dnatDrainPending := m.dnatDrainPending
 	m.mu.Unlock()
 
 	// Resolve Linux ifindexes outside m.mu so netlink calls never block LB state locks.
@@ -726,11 +751,12 @@ func (m *Manager) snapshotEffectiveProgram() effectiveSnapshot {
 
 	prog, sources := buildProgramPure(cfgCopy, agentCopies, ifIndexes)
 	return effectiveSnapshot{
-		prog:        prog,
-		sources:     sources,
-		agentCount:  agentCount,
-		statsFn:     statsFn,
-		syncPending: syncPending,
+		prog:             prog,
+		sources:          sources,
+		agentCount:       agentCount,
+		statsFn:          statsFn,
+		syncPending:      syncPending,
+		dnatDrainPending: dnatDrainPending,
 	}
 }
 

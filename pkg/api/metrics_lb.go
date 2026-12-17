@@ -60,7 +60,7 @@ func (c *xpfCollector) lbStateCached() lb.StateSnapshot {
 
 		snap := c.deps.lbStateFn()
 		c.lbCache.mu.Lock()
-		if len(snap.VIPs) > 0 && snap.DataplaneStatsOK {
+		if (len(snap.VIPs) > 0 || snap.DNATDrainPending) && snap.DataplaneStatsOK {
 			c.lbCache.snap = snap
 			c.lbCache.computedAt = time.Now()
 			c.lbCache.valid = true
@@ -132,7 +132,15 @@ func (c *xpfCollector) collectLBMetrics(ch chan<- prometheus.Metric) {
 	c.emitConstMetric(ch, c.lbVIPsConfigured, prometheus.GaugeValue, float64(len(st.VIPs)))
 	c.emitConstMetric(ch, c.lbAgentsActive, prometheus.GaugeValue, float64(st.AgentsActive))
 	if len(st.VIPs) == 0 {
-		c.emitConstMetric(ch, c.lbDNATSessionsActive, prometheus.GaugeValue, 0)
+		if !st.DNATDrainPending {
+			c.emitConstMetric(ch, c.lbDNATSessionsActive, prometheus.GaugeValue, 0)
+			return
+		}
+		if st.DataplaneStatsOK {
+			c.emitConstMetric(ch, c.lbDNATSessionsActive, prometheus.GaugeValue, float64(st.DNATSessionsActive))
+		} else {
+			c.counterReadErrors.Add(1)
+		}
 		return
 	}
 	if st.DataplaneStatsOK {

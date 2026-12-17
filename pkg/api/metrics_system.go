@@ -272,19 +272,19 @@ func (c *xpfCollector) collectSystemMetrics(ch chan<- prometheus.Metric) {
 		routesDesired := 0
 		unresolved := 0
 		for _, ps := range c.deps.ipmonStatusFn() {
-			failed := 0.0
-			if ps.Failed {
-				failed = 1.0
+			if !ps.Removed {
+				failed := 0.0
+				if ps.Failed {
+					failed = 1.0
+				}
+				c.emitConstMetric(ch, c.ipmonPolicyFailed,
+					prometheus.GaugeValue, failed, ps.Name)
+				c.emitConstMetric(ch, c.ipmonPolicyTransitions,
+					prometheus.CounterValue, float64(ps.Transitions), ps.Name)
 			}
-			c.emitConstMetric(ch, c.ipmonPolicyFailed,
-				prometheus.GaugeValue, failed, ps.Name)
-			c.emitConstMetric(ch, c.ipmonPolicyTransitions,
-				prometheus.CounterValue, float64(ps.Transitions), ps.Name)
-			// #3761 H8: routes_applied must reflect what is ACTUALLY live
-			// in the FIBs (the last converged actuation), not the desired
-			// overlay — a failed FRR/snapshot/FIB actuation must not read
-			// as applied. routes_desired exposes the winner-resolved
-			// intent separately.
+			// #3761 H8, #20663: routes_applied must reflect what is ACTUALLY live
+			// in the FIBs (the last converged actuation), including routes
+			// retained from deleted policies pending withdrawal convergence.
 			routesApplied += len(ps.AppliedRoutes)
 			routesDesired += len(ps.Routes)
 			// #1844: Status() recomputes the overlay (including the

@@ -184,7 +184,7 @@ func (d *Daemon) wireLBAgentPeerSyncCallbacks(ss *cluster.SessionSync) {
 		return
 	}
 	importCh, _ := d.ensureLBAgentSyncLoop()
-	d.lb.SetOnAgentStateChange(func(_ lb.AgentSyncSnapshot) {
+	d.lb.SetOnAgentStateNotify(func() {
 		d.syncLocalLBAgentsToPeer()
 	})
 	ss.OnLBAgentStateReceived = func(raw []byte) error {

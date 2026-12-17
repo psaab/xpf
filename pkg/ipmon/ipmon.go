@@ -105,6 +105,11 @@ type PolicyStatus struct {
 	Name   string
 	Probe  string
 	Failed bool
+	// Removed is true for a withdrawal-only status row carrying last-converged
+	// AppliedRoutes belonging to a policy removed from configuration whose
+	// withdrawal actuation has not yet converged (#20663). No probe health or
+	// transition state is invented for removed policies.
+	Removed bool
 	// Known is true once EVERY observed test of the policy's probe
 	// has a pass/fail verdict (#3761 H7, #15233 A49-01, #16632
 	// A49-02: an "unknown" seed row is not a verdict). While false
@@ -895,6 +900,25 @@ func (e *Engine) Status() []PolicyStatus {
 		sort.Strings(ps.FailingTests)
 		sort.Strings(ps.PassingTests)
 		out = append(out, ps)
+	}
+
+	// #20663: expose last-converged routes for policies deleted from config
+	// while withdrawal actuation is still pending/failing, without inventing
+	// probe health, so Status/FormatStatus and xpf_ipmon_routes_applied stay
+	// consistent with Engine.RoutesApplied() until withdrawal converges.
+	var removedNames []string
+	for name := range appliedByPolicy {
+		if _, active := e.policies[name]; !active {
+			removedNames = append(removedNames, name)
+		}
+	}
+	sort.Strings(removedNames)
+	for _, name := range removedNames {
+		out = append(out, PolicyStatus{
+			Name:          name,
+			Removed:       true,
+			AppliedRoutes: appliedByPolicy[name],
+		})
 	}
 	return out
 }

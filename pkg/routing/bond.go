@@ -53,6 +53,10 @@ type bondManager struct {
 	// LinkSetUp failed so a follow-up reconcile retries activation without
 	// re-enslaving or flapping healthy siblings (#20770).
 	pendingMemberUp map[string]map[string]bool
+	// membershipUnknown records adopted real (positive-index) bonds whose
+	// LinkList member census failed so the next unchanged reconcile retries
+	// observation and in-place completion without LinkDel (#20740).
+	membershipUnknown map[string]bool
 }
 
 // bondSig captures the parts of a fabric/ae bond's desired config that
@@ -241,7 +245,7 @@ func (b *bondManager) Apply(interfaces []*config.InterfaceConfig) error {
 		sig := desired[name]
 		if trackedSig, kept := b.bonds[name]; kept {
 			// Survived the delete pass.
-			if trackedSig == sig && len(b.pendingMemberUp[name]) == 0 {
+			if trackedSig == sig && len(b.pendingMemberUp[name]) == 0 && !b.membershipUnknown[name] {
 				// Unchanged in the desired config. Verify the kernel device is
 				// actually PRESENT *and is a bond* before declaring convergence.
 				// If a real bond is still there, bring it up idempotently (a
@@ -315,7 +319,8 @@ func (b *bondManager) Apply(interfaces []*config.InterfaceConfig) error {
 				}
 				continue
 			}
-			if isPartialCompletion(trackedSig, sig) {
+			if isPartialCompletion(trackedSig, sig) ||
+				(trackedSig == sig && (len(b.pendingMemberUp[name]) > 0 || b.membershipUnknown[name])) {
 				// Same bond, missing members. Complete the enslavement IN
 				// PLACE via the adopt branch of createLocked (the kernel bond
 				// still exists — it was NOT deleted above), which enslaves the
@@ -510,6 +515,7 @@ func (b *bondManager) createLocked(name string, ifc *config.InterfaceConfig, sig
 				trackSig := sig
 				observed, ok, obsErr := b.observedMembersErr(existing)
 				if ok {
+					delete(b.membershipUnknown, name)
 					readyObserved := make(map[string]bool, len(observed))
 					pendingUp := b.pendingMemberUp[name]
 					for m := range observed {
@@ -525,10 +531,32 @@ func (b *bondManager) createLocked(name string, ifc *config.InterfaceConfig, sig
 						}
 						trackSig = sigWithMembers(sig, readyObserved)
 					}
+				} else if obsErr != nil {
+					// #20740: LinkList census failed on a positive-index bond.
+					// Retain membershipUnknown so the next unchanged pass
+					// retries member observation and completes missing members
+					// in place without LinkDel instead of permanently declaring
+					// a partial bond complete.
+					if b.membershipUnknown == nil {
+						b.membershipUnknown = make(map[string]bool)
+					}
+					b.membershipUnknown[name] = true
+					if prevSig, had := b.bonds[name]; had {
+						trackSig = prevSig
+					} else if len(b.pendingMemberUp[name]) > 0 {
+						ready := make(map[string]bool, len(ifc.FabricMembers))
+						for _, m := range ifc.FabricMembers {
+							ln := config.LinuxIfName(m)
+							if !b.pendingMemberUp[name][ln] {
+								ready[ln] = true
+							}
+						}
+						trackSig = sigWithMembers(sig, ready)
+					}
+					errs = append(errs, fmt.Errorf("bond %s: list members: %w", name, obsErr))
 				} else if len(b.pendingMemberUp[name]) > 0 {
-					// Never promote trackSig to full sig when LinkList/index
-					// readback cannot verify members with pending LinkSetUp
-					// debt (#20770); keep prior partial sig and surface error.
+					// Never promote trackSig to full sig when index readback
+					// cannot verify members with pending LinkSetUp debt (#20770).
 					if prevSig, had := b.bonds[name]; had {
 						trackSig = prevSig
 					} else {
@@ -541,10 +569,9 @@ func (b *bondManager) createLocked(name string, ifc *config.InterfaceConfig, sig
 						}
 						trackSig = sigWithMembers(sig, ready)
 					}
-					if obsErr == nil {
-						obsErr = fmt.Errorf("bond index unavailable")
-					}
-					errs = append(errs, fmt.Errorf("bond %s: list members for pending activation retry: %w", name, obsErr))
+					errs = append(errs, fmt.Errorf("bond %s: list members for pending activation retry: bond index unavailable", name))
+				} else {
+					delete(b.membershipUnknown, name)
 				}
 				b.bonds[name] = trackSig
 				slog.Debug("bond already exists", "name", name, "complete", trackSig == sig)
@@ -638,6 +665,7 @@ func (b *bondManager) createLocked(name string, ifc *config.InterfaceConfig, sig
 	for _, m := range enslaved {
 		realized[m] = true
 	}
+	delete(b.membershipUnknown, name)
 	b.bonds[name] = sigWithMembers(sig, realized)
 	slog.Info("bond created", "name", name, "mode", sig.mode, "members", ifc.FabricMembers)
 	return errors.Join(errs...)
@@ -938,6 +966,7 @@ func (b *bondManager) deleteLocked(name string) error {
 	if released {
 		delete(b.bonds, name)
 		delete(b.pendingMemberUp, name)
+		delete(b.membershipUnknown, name)
 	}
 	return nil
 }

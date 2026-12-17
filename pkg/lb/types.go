@@ -109,6 +109,7 @@ type DataplaneBackendStat struct {
 type StateSnapshot struct {
 	Enabled            bool       `json:"enabled"`
 	DataplaneStatsOK   bool       `json:"dataplane_stats_ok"`
+	DNATDrainPending   bool       `json:"dnat_drain_pending,omitempty"`
 	DNATSessionsActive uint64     `json:"dnat_sessions_active"`
 	AgentsActive       int        `json:"agents_active"`
 	VIPs               []VIPState `json:"vips,omitempty"`

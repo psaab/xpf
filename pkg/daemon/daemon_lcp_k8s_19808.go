@@ -9,12 +9,55 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/k8s"
 	"github.com/psaab/xpf/pkg/lb"
 )
+
+var (
+	k8sDegradedLBMu   sync.Mutex
+	k8sDegradedLBVIPs = make(map[*Daemon]map[string]string)
+)
+
+// K8sDegradedLBVIPs returns a copy of any Kubernetes-managed LB VIPs currently
+// degraded due to pre-mutation capacity rejection (e.g. > MaxBackendsPerVIP)
+// mapped to their error reason (#20603).
+func (d *Daemon) K8sDegradedLBVIPs() map[string]string {
+	if d == nil {
+		return nil
+	}
+	k8sDegradedLBMu.Lock()
+	defer k8sDegradedLBMu.Unlock()
+	src := k8sDegradedLBVIPs[d]
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func (d *Daemon) setK8sDegradedLBVIPs(degraded map[string]string) {
+	if d == nil {
+		return
+	}
+	k8sDegradedLBMu.Lock()
+	if len(degraded) == 0 {
+		delete(k8sDegradedLBVIPs, d)
+	} else {
+		cp := make(map[string]string, len(degraded))
+		for k, v := range degraded {
+			cp[k] = v
+		}
+		k8sDegradedLBVIPs[d] = cp
+	}
+	k8sDegradedLBMu.Unlock()
+}
 
 const (
 	k8sLBAgentName = "k8s-reconciler"
@@ -121,6 +164,18 @@ func (d *Daemon) StartK8sReconciler(ctx context.Context, cfg k8s.ReconcilerConfi
 	return nil
 }
 
+func (d *Daemon) k8sLBHeartbeatTick() {
+	d.k8sMu.Lock()
+	hasOwned := len(d.k8sOwnedVIPs) > 0
+	d.k8sMu.Unlock()
+	if !hasOwned || d.lb == nil {
+		return
+	}
+	if err := d.lb.RegisterAgent(k8sLBAgentName, k8sLBAgentTTL); err != nil {
+		slog.Warn("k8s: LB reconciler agent heartbeat refresh failed", "err", err)
+	}
+}
+
 func (d *Daemon) runK8sLBHeartbeat(ctx context.Context, done chan struct{}) {
 	defer close(done)
 	interval := time.Duration(k8sLBAgentTTL/3) * time.Second
@@ -134,15 +189,7 @@ func (d *Daemon) runK8sLBHeartbeat(ctx context.Context, done chan struct{}) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			d.k8sMu.Lock()
-			hasOwned := len(d.k8sOwnedVIPs) > 0
-			d.k8sMu.Unlock()
-			if !hasOwned || d.lb == nil {
-				continue
-			}
-			if err := d.lb.RegisterAgent(k8sLBAgentName, k8sLBAgentTTL); err != nil {
-				slog.Warn("k8s: LB reconciler agent heartbeat refresh failed", "err", err)
-			}
+			d.k8sLBHeartbeatTick()
 		}
 	}
 }
@@ -791,8 +838,24 @@ func (d *Daemon) syncK8sServiceGroupsToLB() {
 		vipNames = append(vipNames, vipName)
 	}
 	sort.Strings(vipNames)
+	degradedVIPs := make(map[string]string)
 	for _, vipName := range vipNames {
 		if err := lbMgr.SyncBackends(k8sLBAgentName, vipName, byVIP[vipName]); err != nil {
+			if errors.Is(err, lb.ErrTooManyBackends) {
+				// Pre-mutation capacity rejection leaves the previous agent
+				// overlay intact in lb.Manager; withdraw the obsolete backend
+				// set, drop active ownership so heartbeats do not keep stale
+				// endpoints alive indefinitely, and record degraded state while
+				// retaining desired groups for subsequent retries (#20603).
+				slog.Error("k8s: LB backend count exceeds capacity; withdrawing obsolete agent backends and marking VIP degraded",
+					"vip", vipName, "backends", len(byVIP[vipName]), "max", lb.MaxBackendsPerVIP, "err", err)
+				degradedVIPs[vipName] = err.Error()
+				delete(nextOwned, vipName)
+				if werr := lbMgr.SyncBackends(k8sLBAgentName, vipName, nil); werr != nil {
+					slog.Warn("k8s: failed to withdraw obsolete LB backends for oversized VIP", "vip", vipName, "err", werr)
+				}
+				continue
+			}
 			slog.Warn("k8s: failed to sync LB backends for VIP", "vip", vipName, "err", err)
 		}
 	}
@@ -803,6 +866,7 @@ func (d *Daemon) syncK8sServiceGroupsToLB() {
 		}
 	}
 
+	d.setK8sDegradedLBVIPs(degradedVIPs)
 	d.k8sMu.Lock()
 	d.k8sOwnedVIPs = nextOwned
 	d.k8sVIPOwner = nextOwners
@@ -876,6 +940,7 @@ func (d *Daemon) stopK8sReconciler() {
 	d.k8sVIPOwner = nil
 	d.k8sLastServiceGroups = nil
 	d.k8sMu.Unlock()
+	d.setK8sDegradedLBVIPs(nil)
 
 	if hbCancel != nil {
 		hbCancel()

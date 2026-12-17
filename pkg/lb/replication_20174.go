@@ -48,6 +48,22 @@ func (m *Manager) SetOnAgentStateChange(fn func(AgentSyncSnapshot)) {
 	m.mu.Unlock()
 }
 
+// SetOnAgentStateNotify installs a lightweight notification-only callback
+// invoked outside m.mu whenever locally-owned health-agent state changes,
+// avoiding eager full-snapshot sorting and backend copying on every renewal
+// when the consumer exports latest state asynchronously on a worker (#20777).
+func (m *Manager) SetOnAgentStateNotify(fn func()) {
+	m.mu.Lock()
+	m.onAgentNotify = fn
+	m.mu.Unlock()
+}
+
+// LocalAgentExportCount returns the cumulative number of full local agent
+// snapshots exported by this manager (#20777).
+func (m *Manager) LocalAgentExportCount() uint64 {
+	return m.agentExportCount.Load()
+}
+
 // ExportLocalAgentState returns a deterministic full-set snapshot of all live
 // locally-owned health agents with their exact remaining lease durations
 // relative to the local clock (#20174).
@@ -58,6 +74,7 @@ func (m *Manager) ExportLocalAgentState() AgentSyncSnapshot {
 }
 
 func (m *Manager) exportLocalAgentStateLocked(bumpSeq bool) AgentSyncSnapshot {
+	m.agentExportCount.Add(1)
 	if bumpSeq {
 		m.agentSyncSeq++
 	}
@@ -127,14 +144,24 @@ func (m *Manager) exportLocalAgentStateLocked(bumpSeq bool) AgentSyncSnapshot {
 
 func (m *Manager) notifyAgentChange() {
 	m.mu.Lock()
-	cb := m.onAgentChange
-	if cb == nil {
+	snapCB := m.onAgentChange
+	notifyCB := m.onAgentNotify
+	if snapCB == nil && notifyCB == nil {
 		m.mu.Unlock()
 		return
 	}
-	snap := m.exportLocalAgentStateLocked(true)
+	m.agentSyncSeq++
+	var snap AgentSyncSnapshot
+	if snapCB != nil {
+		snap = m.exportLocalAgentStateLocked(false)
+	}
 	m.mu.Unlock()
-	cb(snap)
+	if snapCB != nil {
+		snapCB(snap)
+	}
+	if notifyCB != nil {
+		notifyCB()
+	}
 }
 
 type validatedReplicatedAgent struct {
@@ -177,10 +204,12 @@ func parsePeerAgentState(snap AgentSyncSnapshot) ([]validatedReplicatedAgent, er
 			continue
 		}
 		ttl := time.Duration(ae.TTLSeconds) * time.Second
-		rem := time.Duration(ae.RemainingMS) * time.Millisecond
-		if rem > ttl {
-			rem = ttl
+		maxRemMS := int64(ae.TTLSeconds) * 1000
+		remMS := ae.RemainingMS
+		if remMS > maxRemMS {
+			remMS = maxRemMS
 		}
+		rem := time.Duration(remMS) * time.Millisecond
 		backends := make(map[string][]agentBackendSpec, len(ae.Backends))
 		for vipName, bes := range ae.Backends {
 			if len(bes) > MaxBackendsPerVIP {
