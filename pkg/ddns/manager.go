@@ -368,6 +368,11 @@ type Manager struct {
 	// endpoint that published the record. A mismatch (or an empty anchor) routes to
 	// the keep-ownership + alarm orphan branch instead. Per family; guarded by mu.
 	lastLiveFP [2]string
+	// withdrawBackends retains proven per-family withdrawal updaters keyed by
+	// their endpoint fingerprint while matching owned records still exist in
+	// m.state (#20750). Pruned at the end of every reconcile once matching
+	// records are cleaned up so retention stays bounded. Guarded by mu.
+	withdrawBackends [2]map[string]DNSUpdater
 
 	// degraded fails the manager CLOSED when the ownership state file could not
 	// be loaded (#2650): corrupt JSON, an unsupported/future version, or an
@@ -800,9 +805,19 @@ func (m *Manager) ForceRefresh() {
 // resolver (#2664). The helpers select the family slice by a record's Family.
 type reconcileEnv struct {
 	pol     [2]ddnsPolicy // [0]=v4, [1]=v6
-	updater [2]DNSUpdater // [0]=v4, [1]=v6 (resolve-per-Reconcile per family)
-	gate    ScopeGate     // per-scope HA writer gate (#2664); nil ⇒ all writable
-	res     ScopeResolver // lease→scope attribution (#2664); nil ⇒ zero scope
+	updater [2]DNSUpdater // [0]=v4, [1]=v6 (current resolved PUBLISH backend only, #20754)
+	// withdrawUpdater is the per-family withdrawal backend (#20754): equals
+	// updater when live, or the retained family withdraw anchor when the family
+	// currently has no configured server. Kept separate from updater so new
+	// leases never publish through a retired withdrawal anchor.
+	withdrawUpdater [2]DNSUpdater
+	// withdrawByFP maps proven old-endpoint fingerprints to their in-process
+	// withdrawal updaters for this family (#20750), so a transient first
+	// old-endpoint delete failure can retry across subsequent cycles under the
+	// new server without losing the old backend.
+	withdrawByFP [2]map[string]DNSUpdater
+	gate         ScopeGate     // per-scope HA writer gate (#2664); nil ⇒ all writable
+	res          ScopeResolver // lease→scope attribution (#2664); nil ⇒ zero scope
 	// force re-asserts every UNCHANGED owned record on this pass (#5710 operator
 	// force-now). It relaxes only the change-detection skip in Pass 1; the per-RG
 	// HA writer gate still governs which scopes may be published.
@@ -848,8 +863,50 @@ func famIdx(family int) int {
 	return 0
 }
 
-// updaterFor returns the resolved backend for a record's family.
+// updaterFor returns the resolved PUBLISH backend for a record's family.
 func (e *reconcileEnv) updaterFor(family int) DNSUpdater { return e.updater[famIdx(family)] }
+
+// withdrawUpdaterFor returns the withdrawal backend for a record's family
+// (#20754). When the current cycle resolved a live updater for this family,
+// return it (endpoint-change routing is handled explicitly by
+// backendChangedForOwned -> withdrawUpdaterForFP). Only when the current
+// resolved updater is nop (e.g. update-server removed or disabled) fall back
+// to a proven fingerprint-matched backend or the retained withdraw anchor.
+func (e *reconcileEnv) withdrawUpdaterFor(family int, storedFP string) DNSUpdater {
+	fi := famIdx(family)
+	if up := e.updater[fi]; up != nil && !isNopUpdater(up) {
+		return up
+	}
+	if storedFP != "" {
+		if up := e.withdrawUpdaterForFP(family, storedFP); up != nil && !isNopUpdater(up) {
+			return up
+		}
+	}
+	if up := e.withdrawUpdater[fi]; up != nil && (storedFP == "" || e.prevFP[fi] == "" || e.prevFP[fi] == storedFP) {
+		return up
+	}
+	return e.updater[fi]
+}
+
+// withdrawUpdaterForFP returns the proven in-process backend matching fp for
+// family (#20750), checking the immediate previous-cycle anchor and the
+// retained per-fingerprint withdrawal map. Returns nil when fp is not proven
+// in-process (e.g. post-restart).
+func (e *reconcileEnv) withdrawUpdaterForFP(family int, fp string) DNSUpdater {
+	if fp == "" {
+		return nil
+	}
+	fi := famIdx(family)
+	if e.prevUpdater[fi] != nil && !isNopUpdater(e.prevUpdater[fi]) && e.prevFP[fi] == fp {
+		return e.prevUpdater[fi]
+	}
+	if m := e.withdrawByFP[fi]; m != nil {
+		if up := m[fp]; up != nil && !isNopUpdater(up) {
+			return up
+		}
+	}
+	return nil
+}
 
 // prevUpdaterFor returns the PREVIOUS-cycle live backend for a record's family
 // (#5814), used to withdraw a record through the endpoint that published it when
@@ -997,11 +1054,12 @@ func (m *Manager) ReconcileScoped(ctx context.Context, cfg *config.DHCPServerCon
 	m.forceNext = false
 
 	env := reconcileEnv{
-		pol:     [2]ddnsPolicy{pol4, pol6},
-		updater: [2]DNSUpdater{m.updater, m.updater},
-		gate:    opts.Gate,
-		res:     opts.Resolver,
-		force:   force,
+		pol:             [2]ddnsPolicy{pol4, pol6},
+		updater:         [2]DNSUpdater{m.updater, m.updater},
+		withdrawUpdater: [2]DNSUpdater{m.updater, m.updater},
+		gate:            opts.Gate,
+		res:             opts.Resolver,
+		force:           force,
 	}
 
 	// Resolve each family's live backend from THIS cycle's policy (plan §6
@@ -1028,36 +1086,42 @@ func (m *Manager) ReconcileScoped(ctx context.Context, cfg *config.DHCPServerCon
 
 		env.updater[0] = m.resolveFamilyUpdater(pol4, ddns4)
 		env.updater[1] = m.resolveFamilyUpdater(pol6, ddns6)
-		// Keep the LIVE-updater-for-withdraw guard, now per family: if a family
-		// resolved to nop but still owns records (turn-off), keep the prior live
-		// updater for THIS withdraw cycle so the backend that published also
-		// withdraws (else the nop silently drops ownership, orphaning the live
-		// RR — the same hazard the single-family path guards, plan §4.2).
-		env.updater = m.applyWithdrawAnchors(env.updater)
-		// Track a single representative live updater for the next-cycle
-		// withdraw guard (m.updater is the "last live backend seen" anchor).
+		// Keep the LIVE-updater-for-withdraw guard per family in a SEPARATE
+		// withdrawUpdater slot (#7521, #20754): env.updater remains nopUpdater
+		// when no update-server is configured so Pass 2 never publishes newly
+		// issued leases through a retired backend with an empty fingerprint.
+		env.withdrawUpdater = m.applyWithdrawAnchors(env.updater)
+		// Track a single representative live updater for the legacy anchor.
 		if !isNopUpdater(env.updater[0]) {
 			m.updater = env.updater[0]
 		} else if !isNopUpdater(env.updater[1]) {
 			m.updater = env.updater[1]
 		}
-		// #5814: advance the PER-FAMILY live-backend anchor + its fingerprint for
-		// NEXT cycle's endpoint-change detection, in LOCKSTEP. Per family (not the
-		// single m.updater) so a v6 endpoint change never withdraws through v4's
-		// backend — the independence design pt 7 flags. A nop cycle PRESERVES both
-		// so a transient factory error (or a one-cycle disable) does not erase the
-		// anchor and misclassify the next live cycle as unreachable. Storing the
-		// fingerprint ALONGSIDE the updater is what lets the transition path prove a
-		// retained anchor is genuinely the endpoint that published a given record
-		// (owned.BackendFingerprint == prevFP) before withdrawing through it —
-		// closing the post-restart wrong-endpoint-delete gap.
-		if !isNopUpdater(env.updater[0]) {
-			m.lastLiveUpdater[0] = env.updater[0]
-			m.lastLiveFP[0] = env.backendFP[0]
-		}
-		if !isNopUpdater(env.updater[1]) {
-			m.lastLiveUpdater[1] = env.updater[1]
-			m.lastLiveFP[1] = env.backendFP[1]
+		// #5814, #20750: advance the PER-FAMILY live-backend anchor + its
+		// fingerprint ONLY from a genuinely resolved live publish updater (not
+		// a withdraw-anchor substitute). When a live endpoint is DISPLACED by
+		// a different endpoint in-process, retain the displaced backend in
+		// m.withdrawBackends[i] keyed by its prior fingerprint until all of its
+		// matching owned records are cleaned up.
+		for i := range [2]int{4, 6} {
+			if !isNopUpdater(env.updater[i]) {
+				if m.lastLiveUpdater[i] != nil && !isNopUpdater(m.lastLiveUpdater[i]) &&
+					m.lastLiveFP[i] != "" && m.lastLiveFP[i] != env.backendFP[i] {
+					if m.withdrawBackends[i] == nil {
+						m.withdrawBackends[i] = make(map[string]DNSUpdater)
+					}
+					m.withdrawBackends[i][m.lastLiveFP[i]] = m.lastLiveUpdater[i]
+				}
+				m.lastLiveUpdater[i] = env.updater[i]
+				m.lastLiveFP[i] = env.backendFP[i]
+			}
+			if len(m.withdrawBackends[i]) > 0 {
+				cp := make(map[string]DNSUpdater, len(m.withdrawBackends[i]))
+				for fp, up := range m.withdrawBackends[i] {
+					cp[fp] = up
+				}
+				env.withdrawByFP[i] = cp
+			}
 		}
 		// #15992 cleanup posture: remember, per family, whether the live
 		// endpoint that will withdraw owned records is unsigned +
@@ -1066,9 +1130,16 @@ func (m *Manager) ReconcileScoped(ctx context.Context, cfg *config.DHCPServerCon
 		// Captured BEFORE the pass mutates the store, read after it below.
 		cfgs := [2]*config.DHCPDynamicDNSConfig{ddns4, ddns6}
 		for i := range cfgs {
+			hasRetainedUnsigned := false
+			for _, up := range m.withdrawBackends[i] {
+				if updaterUnsignedNonLoopback(up) {
+					hasRetainedUnsigned = true
+					break
+				}
+			}
 			if ddnsConfigUnsignedNonLoopback(cfgs[i]) {
 				m.cleanupUnsignedNonLoopback[i] = true
-			} else if updaterUnsignedNonLoopback(env.updater[i]) {
+			} else if updaterUnsignedNonLoopback(env.updater[i]) || updaterUnsignedNonLoopback(env.withdrawUpdater[i]) || hasRetainedUnsigned {
 				m.cleanupUnsignedNonLoopback[i] = true
 			} else if updaterUnsignedNonLoopback(env.prevUpdater[i]) {
 				// #15992 fold: keyed-endpoint transition — the withdraw
@@ -1129,6 +1200,10 @@ func (m *Manager) ReconcileScoped(ctx context.Context, cfg *config.DHCPServerCon
 	disabled := map[int]bool{4: !pol4.enabled, 6: !pol6.enabled}
 
 	recErr := m.reconcileOnceLocked(ctx, &env, leases, untrusted, disabled)
+	// #20750: retire any retained old-endpoint withdrawal backends whose
+	// matching owned records have all been cleaned up, keeping retention
+	// bounded to active + still-owned fingerprints.
+	m.pruneWithdrawBackendsLocked(env.backendFP)
 	passErr := recErr
 	if passErr == nil {
 		if err4 != nil {
@@ -1164,6 +1239,36 @@ func (m *Manager) resolveFamilyUpdater(pol ddnsPolicy, c *config.DHCPDynamicDNSC
 		return nopUpdater{}
 	}
 	return up
+}
+
+// pruneWithdrawBackendsLocked removes any retained withdrawal backend whose
+// fingerprint is neither the family's current live backend nor referenced by
+// any surviving owned record in m.state (#20750). Caller holds m.mu.
+func (m *Manager) pruneWithdrawBackendsLocked(liveFP [2]string) {
+	if len(m.withdrawBackends[0]) == 0 && len(m.withdrawBackends[1]) == 0 {
+		return
+	}
+	var referenced [2]map[string]struct{}
+	for _, r := range m.state.all() {
+		if r.BackendFingerprint == "" {
+			continue
+		}
+		fi := famIdx(r.Family)
+		if referenced[fi] == nil {
+			referenced[fi] = make(map[string]struct{})
+		}
+		referenced[fi][r.BackendFingerprint] = struct{}{}
+	}
+	for fi := range m.withdrawBackends {
+		for fp := range m.withdrawBackends[fi] {
+			if fp == liveFP[fi] {
+				continue
+			}
+			if _, ok := referenced[fi][fp]; !ok {
+				delete(m.withdrawBackends[fi], fp)
+			}
+		}
+	}
 }
 
 // familyOwnsRecords reports whether the ownership store holds any record of the
@@ -1787,19 +1892,17 @@ func (m *Manager) reconcileOnceLocked(ctx context.Context, env *reconcileEnv, le
 		// Owned but not wanted (expired/released) OR wanted differently
 		// (the desired pass below re-adds the new form). Delete only the
 		// EXACT owned tuple — never anything not in the store.
-		delUpdater := env.updaterFor(owned.Family)
+		delUpdater := env.withdrawUpdaterFor(owned.Family, owned.BackendFingerprint)
 		if env.backendChangedForOwned(owned) {
-			// #5814: this record was published at a DIFFERENT endpoint than the one
-			// now resolved for its family (an update-server / zone / TSIG-key
-			// change). It MUST be withdrawn THROUGH the OLD endpoint — a delete sent
-			// to the newly-resolved server no-ops at best and, on a "successful"
-			// no-op, would falsely drop ownership and orphan the record on the old
-			// server forever. Route the withdraw through the retained previous-cycle
-			// backend for THIS family — but ONLY when its fingerprint PROVES it is
-			// the endpoint that published this record; Pass 2 publishes the new form
-			// on the new endpoint (delete-old-then-add-new).
-			prev := env.prevUpdaterFor(owned.Family)
-			if prev == nil || isNopUpdater(prev) || env.prevFPFor(owned.Family) != owned.BackendFingerprint {
+			// #5814, #20750: this record was published at a DIFFERENT endpoint
+			// than the one now resolved for its family. Route the withdraw
+			// through the proven in-process backend matching
+			// owned.BackendFingerprint (retained across transient delete
+			// failures until its matching records are cleaned up); if not proven
+			// in-process (e.g. post-restart), orphan + alarm instead of deleting
+			// at the wrong server.
+			prev := env.withdrawUpdaterForFP(owned.Family, owned.BackendFingerprint)
+			if prev == nil || isNopUpdater(prev) {
 				// The OLD endpoint is not reachable in-process, OR the retained
 				// anchor is NOT the endpoint that published this record. The latter
 				// is the post-restart trap (#5814 review): after a restart the anchor
@@ -2012,19 +2115,27 @@ func (m *Manager) upsertLocked(ctx context.Context, updater DNSUpdater, rec Leas
 		return nil
 	}
 
-	// WRITE-AHEAD: persist the ownership intent durably BEFORE the wire add.
-	// PTRPending=true until a fully-successful add confirms it; a crash after
-	// the add (but before any confirm) therefore finds the record owned and
-	// the next reconcile converges it.
+	// WRITE-AHEAD: capture any pre-existing confirmed ownership at this key
+	// BEFORE overwriting it with the write-ahead intent (#20757) so a failed
+	// forced refresh or PTR retry restores prior ownership instead of deleting
+	// it and orphaning the already-published DNS RR.
+	prior, hadPrior := m.state.get(ow.scopeOf(), ow.Identity, ow.Address)
+	rollbackPrior := func() {
+		if hadPrior {
+			m.state.put(prior)
+		} else {
+			m.state.delete(ow.scopeOf(), ow.Identity, ow.Address)
+		}
+	}
+
 	intent := ow
 	intent.PTRPending = true
 	m.state.put(intent)
 	if err := m.state.save(); err != nil {
-		// Could not durably record ownership: do NOT publish. Roll the
-		// in-memory intent back so the store matches what is durable, surface
-		// the failure as "record not safely owned", and let the next
-		// reconcile retry.
-		m.state.delete(intent.scopeOf(), intent.Identity, intent.Address)
+		// Could not durably record ownership: do NOT publish. Roll back to any
+		// prior confirmed ownership (or remove the new intent for a first-ever
+		// publish) so the store matches what is durable (#20757).
+		rollbackPrior()
 		m.upsertFail.Add(1)
 		slog.Warn("ddns: cannot durably record ownership before add; skipping publish",
 			"fqdn", rec.FQDN, "err", err)
@@ -2064,31 +2175,31 @@ func (m *Manager) upsertLocked(ctx context.Context, updater DNSUpdater, rec Leas
 			// Refused (name owned by another party): the FORWARD wire add did not
 			// happen (errDDNSConflictRefused is propagated unwrapped by the
 			// backend only from the forward add, and a PTR-side conflict-refusal
-			// is now classified as a permanent skip that returns nil — #2676), so
-			// REMOVE the pre-written intent (no phantom ownership) and persist the
-			// removal. Count it as a conflict skip already done by the backend; do
-			// not fail the reconcile pass.
-			m.state.delete(intent.scopeOf(), intent.Identity, intent.Address)
+			// is now classified as a permanent skip that returns nil — #2676).
+			// For a first-ever add, remove the pre-written intent (no phantom
+			// ownership); for a retry over an existing confirmed row (ForceRefresh
+			// or PTRPending retry under skip-existing), restore prior ownership so
+			// lease expiry still withdraws the live DNS RR (#20757). Count it as a
+			// conflict skip already done by the backend; do not fail the reconcile
+			// pass.
+			rollbackPrior()
 			if serr := m.state.save(); serr != nil {
-				// The intent is removed in memory but the removal is not durable.
-				// Surface it so the pass is marked failed and retried; a stale
-				// durable intent is safe (its delete is a no-op on a non-existent
-				// RR) and self-heals on the next successful save.
-				slog.Warn("ddns: cannot persist removal of refused-add intent",
+				// The rollback is applied in memory but not durable. Surface it
+				// so the pass is marked failed and retried; a stale durable
+				// intent is safe and self-heals on the next successful save.
+				slog.Warn("ddns: cannot persist rollback of refused-add intent",
 					"fqdn", rec.FQDN, "err", serr)
 				return serr
 			}
 			return nil
 		}
-		// Hard add failure: the wire add did not succeed. Remove the
-		// pre-written intent so the store does not claim a record that is not
-		// in DNS, and persist the removal so a later release cannot fire a
-		// (no-op) delete against a non-existent RR forever. A save failure here
-		// is non-fatal beyond the add error already returned: a stale durable
-		// intent's delete is a harmless no-op and self-heals on the next save.
-		m.state.delete(intent.scopeOf(), intent.Identity, intent.Address)
+		// Hard add failure: the wire add did not succeed. For a first-ever add,
+		// remove the pre-written intent; for a retry over an existing published
+		// row (forced refresh / PTR retry), restore prior ownership so lease
+		// expiry still withdraws the live DNS RR (#20757).
+		rollbackPrior()
 		if serr := m.state.save(); serr != nil {
-			slog.Warn("ddns: cannot persist removal of failed-add intent",
+			slog.Warn("ddns: cannot persist rollback of failed-add intent",
 				"fqdn", rec.FQDN, "err", serr)
 		}
 		m.upsertFail.Add(1)

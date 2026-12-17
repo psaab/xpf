@@ -2606,6 +2606,18 @@ func orphanKey(owned ownedRecord) string {
 	return owned.scopeOf().scopePrefix() + "|" + owned.FQDN + "|" + owned.AddrText
 }
 
+// lastConfirmedAddr returns the last provider-confirmed address for an owned
+// Surface A record (#7423, #20743). While PublishPending is true, AddrText
+// holds the unconfirmed desired address and PriorAddrText holds the last
+// confirmed address (empty on a first-ever pending publication). Shared across
+// configured-scope, removed-scope withdraw-pending, and orphan status views.
+func lastConfirmedAddr(r ownedRecord) string {
+	if r.PublishPending {
+		return r.PriorAddrText
+	}
+	return r.AddrText
+}
+
 // noteOrphan records (once) that an owned record is stale at a PREVIOUS provider
 // endpoint and cannot be withdrawn automatically (#3735), and emits a single loud
 // operator alarm. It is idempotent by orphanKey so a re-derived orphan (every
@@ -2621,9 +2633,10 @@ func (m *SurfaceAManager) noteOrphan(owned ownedRecord, newFP, reason string, no
 		return // already alarmed — do not re-warn every sweep
 	}
 	osc := owned.scopeOf()
+	confirmedAddr := lastConfirmedAddr(owned)
 	m.orphans[key] = surfaceAOrphan{
 		FQDN:           owned.FQDN,
-		Address:        owned.AddrText,
+		Address:        confirmedAddr,
 		Provider:       osc.PolicyID,
 		Interface:      osc.Interface,
 		Unit:           osc.Unit,
@@ -2634,7 +2647,7 @@ func (m *SurfaceAManager) noteOrphan(owned ownedRecord, newFP, reason string, no
 		FirstSeen:      now,
 	}
 	slog.Warn("ddns surface-a: provider identity changed; OLD record ORPHANED at the previous endpoint and cannot be withdrawn automatically — MANUAL CLEANUP REQUIRED",
-		"fqdn", owned.FQDN, "addr", owned.AddrText, "provider", owned.scopeOf().PolicyID,
+		"fqdn", owned.FQDN, "addr", confirmedAddr, "provider", owned.scopeOf().PolicyID,
 		"old-endpoint", owned.BackendFingerprint, "new-endpoint", newFP, "reason", reason)
 }
 
@@ -2749,10 +2762,7 @@ func (m *SurfaceAManager) StatusViews(scopes []SurfaceAScope) []SurfaceAStatusVi
 			// column renders "-". Falling back to AddrText there would
 			// reintroduce the exact defect for the one case where the claim is
 			// least supportable.
-			v.Published = owned.AddrText
-			if owned.PublishPending {
-				v.Published = owned.PriorAddrText
-			}
+			v.Published = lastConfirmedAddr(owned)
 			if owned.FQDN != "" {
 				v.FQDN = owned.FQDN
 			}
@@ -2832,7 +2842,7 @@ func (m *SurfaceAManager) StatusViews(scopes []SurfaceAScope) []SurfaceAStatusVi
 			Family:    int(sc.Family),
 			FQDN:      r.FQDN,
 			Provider:  sc.PolicyID,
-			Published: r.AddrText,
+			Published: lastConfirmedAddr(r),
 			State:     SurfaceAStateWithdrawPending,
 		}
 		if rt := m.runtime[sc.scopePrefix()]; rt != nil {

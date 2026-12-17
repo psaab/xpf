@@ -363,6 +363,9 @@ type Agent struct {
 	// reinjectTUNLookup overrides the per-reply userspace-reinjection-TUN
 	// ifindex check when non-nil (tests only, set before Serve, #19511).
 	reinjectTUNLookup func(ifindex int) bool
+	// onOIDReadHook is a test-only seam invoked at the start of getOIDValueSnap
+	// so multi-varbind coherence tests can swap config mid-PDU (#20842).
+	onOIDReadHook func(oid []int)
 }
 
 // ServeBudgetStats returns cumulative requests shed by the SNMP admission
@@ -858,6 +861,7 @@ func (a *Agent) getIfData() []IfData {
 // safe for concurrent use — each request builds its own via newIfSnapshot.
 type ifSnapshot struct {
 	a      *Agent
+	cfg    *config.SNMPConfig // pinned once per PDU so system metadata varbinds stay coherent (#20842)
 	loaded bool
 	data   []IfData
 
@@ -867,21 +871,28 @@ type ifSnapshot struct {
 	byIndex      map[int]int
 	byIndexBuilt bool
 
+	// rowIndexBuilt lazily caches sorted interface indices (all rows and
+	// counter-eligible rows) so findNextOIDSnap computes table successors in
+	// O(log I) time and O(1) OID allocations without materializing the full
+	// 30*I mibOIDs() grid (#20911).
+	rowIndexBuilt    bool
+	allIfIndexes     []int
+	counterIfIndexes []int
+
 	// oids is the full MIB view for this PDU in lexicographic order —
 	// staticOIDs, then every ifTable cell, then every ifXTable cell — built
-	// once on first use and binary-searched by findNextOIDSnap (#6597).
-	// oidsBuilt distinguishes "not yet built" from "built and legitimately
-	// empty" (an agent with no interfaces still has staticOIDs, so empty is in
-	// practice unreachable, but the flag keeps the lazy contract honest).
+	// lazily only when mibOIDs() is explicitly requested (#6597, #20911).
 	oids      [][]int
 	oidsBuilt bool
 }
 
-// newIfSnapshot returns a fresh per-PDU interface-data snapshot bound to the
-// agent. Call once at the start of handling a request and thread the result
-// through getOIDValueSnap / findNextOIDSnap for the whole PDU.
+// newIfSnapshot returns a fresh per-PDU snapshot bound to the agent, pinning
+// the immutable SNMPConfig pointer once for the entire PDU (#4013, #20842).
 func (a *Agent) newIfSnapshot() *ifSnapshot {
-	return &ifSnapshot{a: a}
+	return &ifSnapshot{
+		a:   a,
+		cfg: a.snapshotCfg(),
+	}
 }
 
 // get returns the interface table for this PDU, invoking the agent's ifDataFn
@@ -931,6 +942,56 @@ func (s *ifSnapshot) prewarmForGET(oids [][]int) {
 			return
 		}
 	}
+}
+
+// ensureRowIndexes lazily builds sorted all-row and counter-eligible IfIndex
+// slices once per PDU so findNextOIDSnap selects successors without building
+// the full 30*I OID grid (#20911).
+func (s *ifSnapshot) ensureRowIndexes() ([]int, []int) {
+	if s.rowIndexBuilt {
+		return s.allIfIndexes, s.counterIfIndexes
+	}
+	s.rowIndexBuilt = true
+	ifaces := s.get()
+	if len(ifaces) == 0 {
+		return nil, nil
+	}
+	sorted := make([]IfData, len(ifaces))
+	copy(sorted, ifaces)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].IfIndex < sorted[j].IfIndex })
+	all := make([]int, 0, len(sorted))
+	ctr := make([]int, 0, len(sorted))
+	for _, iface := range sorted {
+		all = append(all, iface.IfIndex)
+		if !iface.CountersUnavailable {
+			ctr = append(ctr, iface.IfIndex)
+		}
+	}
+	s.allIfIndexes = all
+	s.counterIfIndexes = ctr
+	return all, ctr
+}
+
+// mibOIDCount returns the exact number of OIDs in the MIB view without
+// allocating OID slices (#20911).
+func (s *ifSnapshot) mibOIDCount() int {
+	all, ctr := s.ensureRowIndexes()
+	total := len(staticOIDs)
+	for _, col := range ifTableColumns {
+		if isIfTableCounterColumn(col) {
+			total += len(ctr)
+		} else {
+			total += len(all)
+		}
+	}
+	for _, col := range ifXTableColumns {
+		if isIfXTableCounterColumn(col) {
+			total += len(ctr)
+		} else {
+			total += len(all)
+		}
+	}
+	return total
 }
 
 // mibOIDs returns this PDU's whole MIB view in lexicographic order, built once
@@ -1580,8 +1641,9 @@ func (a *Agent) findNextV1OIDSnapWith(
 		if steps == 1 {
 			// +1 so the bound can never be tighter than a legitimate walk: the
 			// first call may start below the view, and a walk that skips every
-			// OID in it is still correct.
-			maxSteps = len(snap.mibOIDs()) + 1
+			// OID in it is still correct. Uses mibOIDCount() to avoid building
+			// the full OID grid (#20911).
+			maxSteps = snap.mibOIDCount() + 1
 		}
 		if steps > 0 && steps > maxSteps {
 			slog.Warn("SNMP: v1 successor walk exceeded the MIB view length; the "+
@@ -2069,7 +2131,15 @@ func oidAbsenceTag(oid []int) byte {
 // interface snapshot. All ifTable/ifXTable/ifNumber reads go through snap so a
 // multi-varbind walk triggers at most one netlink LinkList.
 func (a *Agent) getOIDValueSnap(oid []int, snap *ifSnapshot) ([]byte, byte) {
-	cfg := a.snapshotCfg()
+	if a.onOIDReadHook != nil {
+		a.onOIDReadHook(oid)
+	}
+	var cfg *config.SNMPConfig
+	if snap != nil {
+		cfg = snap.cfg
+	} else {
+		cfg = a.snapshotCfg()
+	}
 	// System MIB group
 	if oidEqual(oid, oidSysDescr) {
 		desc := "xpf stateful firewall"
@@ -2283,17 +2353,93 @@ func (a *Agent) findNextOIDSnap(oid []int, snap *ifSnapshot) []int {
 		return nil
 	}
 
-	// #6597: binary search the per-PDU ordered MIB view instead of scanning it.
-	// sort.Search returns the first index whose OID sorts strictly after `oid`,
-	// which is exactly the GETNEXT successor.
-	view := snap.mibOIDs()
-	i := sort.Search(len(view), func(i int) bool {
-		return oidCompare(view[i], oid) > 0
-	})
-	if i == len(view) {
+	// #20911: select the successor directly over sorted interface row indexes
+	// (allIfIndexes / counterIfIndexes) and allocate only the single returned
+	// OID instead of materializing all 30*I cells in mibOIDs().
+	allIdx, ctrIdx := snap.ensureRowIndexes()
+	if len(allIdx) == 0 {
 		return nil
 	}
-	return view[i]
+	if next := nextInIfTable(oid, oidIfTablePrefix, ifTableColumns, isIfTableCounterColumn, allIdx, ctrIdx); next != nil {
+		return next
+	}
+	return nextInIfTable(oid, oidIfXTablePrefix, ifXTableColumns, isIfXTableCounterColumn, allIdx, ctrIdx)
+}
+
+// nextInIfTable returns the smallest lexicographic OID strictly greater than
+// oid inside the table rooted at prefix with sorted columns cols, allocating
+// only the single returned OID slice (#20911).
+func nextInIfTable(
+	oid []int,
+	prefix []int,
+	cols []int,
+	isCounterCol func(int) bool,
+	allIdx, ctrIdx []int,
+) []int {
+	makeOID := func(col, ifIdx int) []int {
+		out := make([]int, len(prefix)+2)
+		copy(out, prefix)
+		out[len(prefix)] = col
+		out[len(prefix)+1] = ifIdx
+		return out
+	}
+	firstFromCol := func(start int) []int {
+		for ci := start; ci < len(cols); ci++ {
+			col := cols[ci]
+			idxs := allIdx
+			if isCounterCol(col) {
+				idxs = ctrIdx
+			}
+			if len(idxs) > 0 {
+				return makeOID(col, idxs[0])
+			}
+		}
+		return nil
+	}
+
+	// Compare oid against prefix element-by-element up to min(len(oid), len(prefix)).
+	minLen := len(oid)
+	if len(prefix) < minLen {
+		minLen = len(prefix)
+	}
+	for i := 0; i < minLen; i++ {
+		if oid[i] < prefix[i] {
+			return firstFromCol(0)
+		}
+		if oid[i] > prefix[i] {
+			return nil
+		}
+	}
+	// oid is a prefix of table prefix (including equal): every cell is > oid.
+	if len(oid) <= len(prefix) {
+		return firstFromCol(0)
+	}
+
+	// oid has prefix as a strict prefix: inspect column sub-identifier.
+	col := oid[len(prefix)]
+	ci := sort.SearchInts(cols, col)
+	if ci == len(cols) {
+		return nil
+	}
+	if cols[ci] > col {
+		return firstFromCol(ci)
+	}
+	idxs := allIdx
+	if isCounterCol(col) {
+		idxs = ctrIdx
+	}
+	if len(oid) == len(prefix)+1 {
+		if len(idxs) > 0 {
+			return makeOID(col, idxs[0])
+		}
+		return firstFromCol(ci + 1)
+	}
+	wantIdx := oid[len(prefix)+1]
+	ri := sort.Search(len(idxs), func(i int) bool { return idxs[i] > wantIdx })
+	if ri < len(idxs) {
+		return makeOID(col, idxs[ri])
+	}
+	return firstFromCol(ci + 1)
 }
 
 // varbind holds a single OID-value binding.
