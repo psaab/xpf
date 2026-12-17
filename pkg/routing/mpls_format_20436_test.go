@@ -76,3 +76,73 @@ func TestFormatMPLSInterfacesOperationalStates20436(t *testing.T) {
 		}
 	}
 }
+
+// #20860: FormatMPLSInterfaces must include enabled family-mpls-only units
+// when live status is nil or empty, omit disabled interfaces/units, and
+// deduplicate dual-configured interfaces.
+func TestFormatMPLSInterfacesFamilyOnlyUnits_20860(t *testing.T) {
+	orig := mplsInterfaceLinkByNameFn
+	t.Cleanup(func() { mplsInterfaceLinkByNameFn = orig })
+
+	mplsInterfaceLinkByNameFn = func(name string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{
+			Name:      name,
+			Flags:     net.FlagUp,
+			OperState: netlink.OperUp,
+		}}, nil
+	}
+
+	cfg := &config.Config{
+		Interfaces: config.InterfacesConfig{
+			Interfaces: map[string]*config.InterfaceConfig{
+				"ge-0/0/0": {
+					Name: "ge-0/0/0",
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0, FamilyMPLS: true},
+						1: {Number: 1, FamilyMPLS: true, Disable: true},
+					},
+				},
+				"ge-0/0/1": {
+					Name:    "ge-0/0/1",
+					Disable: true,
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0, FamilyMPLS: true},
+					},
+				},
+				"ge-0/0/2": {
+					Name: "ge-0/0/2",
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0, FamilyMPLS: true},
+					},
+				},
+			},
+		},
+		Protocols: config.ProtocolsConfig{
+			MPLS: &config.MPLSConfig{
+				// ge-0/0/2.0 appears in both family-mpls and protocols mpls: must deduplicate.
+				Interfaces: []string{"ge-0/0/2.0"},
+			},
+		},
+	}
+
+	// Nil live status: both enabled units show Dataplane unavailable; disabled absent; no duplicate.
+	nilOut := FormatMPLSInterfaces(cfg, nil)
+	if strings.Contains(nilOut, "(no MPLS-enabled interfaces)") {
+		t.Fatalf("nil live status hid family-mpls-only unit:\n%s", nilOut)
+	}
+	if strings.Count(nilOut, "ge-0/0/0.0") != 1 || !strings.Contains(nilOut, "Dataplane unavailable") {
+		t.Fatalf("family-only unit ge-0/0/0.0 missing or wrong state in nil output:\n%s", nilOut)
+	}
+	if strings.Count(nilOut, "ge-0/0/2.0") != 1 {
+		t.Fatalf("dual-configured ge-0/0/2.0 appeared %d times, want 1:\n%s", strings.Count(nilOut, "ge-0/0/2.0"), nilOut)
+	}
+	if strings.Contains(nilOut, "ge-0/0/0.1") || strings.Contains(nilOut, "ge-0/0/1.0") {
+		t.Fatalf("disabled MPLS unit/interface leaked into output:\n%s", nilOut)
+	}
+
+	// Authoritative empty live list: enabled family-only unit shows Down (not active).
+	emptyOut := FormatMPLSInterfaces(cfg, []string{})
+	if !strings.Contains(emptyOut, "ge-0/0/0.0") || !strings.Contains(emptyOut, "Down (not active)") {
+		t.Fatalf("empty live list did not mark family-only unit inactive:\n%s", emptyOut)
+	}
+}

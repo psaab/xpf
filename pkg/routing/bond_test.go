@@ -22,6 +22,7 @@ type fakeBondLinkOps struct {
 	failLinkSetMaster map[string]error // member name -> LinkSetMaster error
 	failLinkDel       map[string]error // link name -> LinkDel error
 	failLinkSetMTU    map[string]error // link name -> LinkSetMTU error
+	failLinkList      error            // injected LinkList failure (#20596)
 
 	// substituteAfterAdd[name], when set, replaces the link stored under name
 	// during LinkAdd so the post-create LinkByName readback returns the
@@ -29,11 +30,12 @@ type fakeBondLinkOps struct {
 	// foreign link is swapped in between LinkAdd and the readback.
 	substituteAfterAdd map[string]netlink.Link
 
-	setUpCalls  []string
-	masterCalls []string
-	addCalls    []string // names passed to LinkAdd
-	delCalls    []string // names passed to LinkDel
-	mtuCalls    []mtuCall
+	setUpCalls   []string
+	setDownCalls []string
+	masterCalls  []string
+	addCalls     []string // names passed to LinkAdd
+	delCalls     []string // names passed to LinkDel
+	mtuCalls     []mtuCall
 }
 
 // mtuCall records one LinkSetMTU invocation.
@@ -59,6 +61,7 @@ func newFakeBondLinkOps() *fakeBondLinkOps {
 // operations issued by a SECOND Apply in isolation from the first.
 func (f *fakeBondLinkOps) reset() {
 	f.setUpCalls = nil
+	f.setDownCalls = nil
 	f.masterCalls = nil
 	f.addCalls = nil
 	f.delCalls = nil
@@ -121,7 +124,12 @@ func (f *fakeBondLinkOps) LinkSetUp(l netlink.Link) error {
 	return nil
 }
 
-func (f *fakeBondLinkOps) LinkSetDown(netlink.Link) error { return nil }
+func (f *fakeBondLinkOps) LinkSetDown(l netlink.Link) error {
+	if l != nil {
+		f.setDownCalls = append(f.setDownCalls, l.Attrs().Name)
+	}
+	return nil
+}
 
 func (f *fakeBondLinkOps) LinkSetMaster(member, master netlink.Link) error {
 	name := member.Attrs().Name
@@ -153,6 +161,9 @@ func (f *fakeBondLinkOps) AddrList(netlink.Link, int) ([]netlink.Addr, error) {
 // LinkList returns every seeded link so bondManager.observedMembers can
 // enumerate a bond's enslaved members by MasterIndex (#5261).
 func (f *fakeBondLinkOps) LinkList() ([]netlink.Link, error) {
+	if f.failLinkList != nil {
+		return nil, f.failLinkList
+	}
 	links := make([]netlink.Link, 0, len(f.links))
 	for _, l := range f.links {
 		links = append(links, l)
@@ -173,6 +184,7 @@ func (f *fakeBondLinkOps) seedMember(name string) {
 func (f *fakeBondLinkOps) seedBond(name string, index int) {
 	f.links[name] = &netlink.Bond{
 		LinkAttrs: netlink.LinkAttrs{Name: name, Index: index},
+		Mode:      netlink.BOND_MODE_ACTIVE_BACKUP,
 	}
 }
 
@@ -238,7 +250,10 @@ func TestBondApplyReportsLinkSetUpFailure(t *testing.T) {
 // newly-created-bond bring-up.
 func TestBondApplyReportsExistingBondLinkSetUpFailure(t *testing.T) {
 	ops := newFakeBondLinkOps()
-	ops.links["bond0"] = &netlink.Bond{LinkAttrs: netlink.LinkAttrs{Name: "bond0"}}
+	ops.links["bond0"] = &netlink.Bond{
+		LinkAttrs: netlink.LinkAttrs{Name: "bond0"},
+		Mode:      netlink.BOND_MODE_ACTIVE_BACKUP,
+	}
 	ops.failLinkSetUp["bond0"] = errors.New("injected: ENETDOWN")
 	b := &bondManager{ops: ops}
 

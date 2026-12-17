@@ -251,13 +251,13 @@ func DecodeMessage(frame []byte) (*Message, error) {
 		if err != nil {
 			return nil, err
 		}
-		changes, err := ParseRouteMonitoring(body[PerPeerHeaderLen:])
+		res, err := ParseRouteMonitoringDetailed(body[PerPeerHeaderLen:])
 		if err != nil {
 			return nil, err
 		}
 		msg.PerPeer = &pp
-		msg.Routes = changes
-		msg.EndOfRIB = len(changes) == 0
+		msg.Routes = res.Routes
+		msg.EndOfRIB = res.EndOfRIB
 		return msg, nil
 
 	case TypePeerUp:
@@ -525,55 +525,94 @@ func validateBGPFrame(b []byte, wantType uint8) (int, error) {
 	return msgLen, nil
 }
 
+// RouteMonitoringResult carries the supported IPv4/IPv6 unicast route changes
+// alongside explicit RFC 4724 End-of-RIB completion classification (#20647).
+// Non-unicast or unsupported AFI/SAFI updates yield empty Routes with
+// EndOfRIB=false so ignored address families never trigger premature EOR.
+type RouteMonitoringResult struct {
+	Routes   []RouteChange
+	EndOfRIB bool
+}
+
+type pathAttrParseState struct {
+	hasMPReach              bool
+	hasSupportedMPUnreachER bool
+	hasOtherMPUnreach       bool
+	hasOtherPathAttrs       bool
+}
+
 // ParseRouteMonitoring decodes an embedded BGP UPDATE message (RFC 4271 + RFC 4760)
 // carried inside a BMP Route Monitoring message, extracting IPv4 and IPv6 unicast
 // NLRI announcements and withdrawals.
 func ParseRouteMonitoring(body []byte) ([]RouteChange, error) {
+	res, err := ParseRouteMonitoringDetailed(body)
+	if err != nil {
+		return nil, err
+	}
+	return res.Routes, nil
+}
+
+// ParseRouteMonitoringDetailed decodes an embedded BGP UPDATE message and
+// classifies supported-family RFC 4724 End-of-RIB markers explicitly separate
+// from filtered unicast route changes (#20647).
+func ParseRouteMonitoringDetailed(body []byte) (RouteMonitoringResult, error) {
 	msgLen, err := validateBGPFrame(body, bgpMsgTypeUpdate)
 	if err != nil {
-		return nil, fmt.Errorf("bmp: route monitoring payload is not a valid BGP UPDATE: %w", err)
+		return RouteMonitoringResult{}, fmt.Errorf("bmp: route monitoring payload is not a valid BGP UPDATE: %w", err)
 	}
 	upd := body[bgpHeaderLen:msgLen]
 	if len(upd) < 4 {
-		return nil, fmt.Errorf("bmp: short BGP UPDATE body (%d bytes)", len(upd))
+		return RouteMonitoringResult{}, fmt.Errorf("bmp: short BGP UPDATE body (%d bytes)", len(upd))
 	}
 
 	off := 0
 	withdrawnLen := int(binary.BigEndian.Uint16(upd[off : off+2]))
 	off += 2
 	if withdrawnLen > len(upd)-off {
-		return nil, fmt.Errorf("bmp: BGP UPDATE withdrawn length %d exceeds body", withdrawnLen)
+		return RouteMonitoringResult{}, fmt.Errorf("bmp: BGP UPDATE withdrawn length %d exceeds body", withdrawnLen)
 	}
 	var out []RouteChange
 	out, err = parseIPv4NLRI(upd[off:off+withdrawnLen], true, out)
 	if err != nil {
-		return nil, fmt.Errorf("bmp: BGP UPDATE withdrawn routes: %w", err)
+		return RouteMonitoringResult{}, fmt.Errorf("bmp: BGP UPDATE withdrawn routes: %w", err)
 	}
 	off += withdrawnLen
 
 	if len(upd)-off < 2 {
-		return nil, fmt.Errorf("bmp: BGP UPDATE missing total path attribute length")
+		return RouteMonitoringResult{}, fmt.Errorf("bmp: BGP UPDATE missing total path attribute length")
 	}
 	paLen := int(binary.BigEndian.Uint16(upd[off : off+2]))
 	off += 2
 	if paLen > len(upd)-off {
-		return nil, fmt.Errorf("bmp: BGP UPDATE path attribute length %d exceeds body", paLen)
+		return RouteMonitoringResult{}, fmt.Errorf("bmp: BGP UPDATE path attribute length %d exceeds body", paLen)
 	}
 
-	out, err = parsePathAttributes(upd[off:off+paLen], out)
+	var paState pathAttrParseState
+	out, err = parsePathAttributes(upd[off:off+paLen], out, &paState)
 	if err != nil {
-		return nil, err
+		return RouteMonitoringResult{}, err
 	}
 	off += paLen
 
+	nlriLen := len(upd) - off
 	out, err = parseIPv4NLRI(upd[off:], false, out)
 	if err != nil {
-		return nil, fmt.Errorf("bmp: BGP UPDATE NLRI: %w", err)
+		return RouteMonitoringResult{}, fmt.Errorf("bmp: BGP UPDATE NLRI: %w", err)
 	}
-	return out, nil
+
+	ipv4EOR := withdrawnLen == 0 && paLen == 0 && nlriLen == 0
+	mpEOR := withdrawnLen == 0 && nlriLen == 0 &&
+		paState.hasSupportedMPUnreachER &&
+		!paState.hasMPReach &&
+		!paState.hasOtherMPUnreach &&
+		!paState.hasOtherPathAttrs
+	return RouteMonitoringResult{
+		Routes:   out,
+		EndOfRIB: ipv4EOR || mpEOR,
+	}, nil
 }
 
-func parsePathAttributes(b []byte, out []RouteChange) ([]RouteChange, error) {
+func parsePathAttributes(b []byte, out []RouteChange, st *pathAttrParseState) ([]RouteChange, error) {
 	off := 0
 	for off < len(b) {
 		if len(b)-off < 2 {
@@ -605,15 +644,18 @@ func parsePathAttributes(b []byte, out []RouteChange) ([]RouteChange, error) {
 		var err error
 		switch code {
 		case bgpAttrMPReach:
+			st.hasMPReach = true
 			out, err = parseMPReach(val, out)
 			if err != nil {
 				return nil, err
 			}
 		case bgpAttrMPUnreach:
-			out, err = parseMPUnreach(val, out)
+			out, err = parseMPUnreach(val, out, st)
 			if err != nil {
 				return nil, err
 			}
+		default:
+			st.hasOtherPathAttrs = true
 		}
 	}
 	return out, nil
@@ -643,15 +685,21 @@ func parseMPReach(val []byte, out []RouteChange) ([]RouteChange, error) {
 	}
 }
 
-func parseMPUnreach(val []byte, out []RouteChange) ([]RouteChange, error) {
+func parseMPUnreach(val []byte, out []RouteChange, st *pathAttrParseState) ([]RouteChange, error) {
 	if len(val) < 3 {
 		return nil, fmt.Errorf("bmp: short MP_UNREACH_NLRI (%d bytes)", len(val))
 	}
 	afi := binary.BigEndian.Uint16(val[0:2])
 	safi := val[2]
-	if safi != safiUnicast {
+	if safi != safiUnicast || (afi != afiIPv4 && afi != afiIPv6) {
+		st.hasOtherMPUnreach = true
 		return out, nil
 	}
+	if len(val) == 3 {
+		st.hasSupportedMPUnreachER = true
+		return out, nil
+	}
+	st.hasOtherMPUnreach = true
 	switch afi {
 	case afiIPv4:
 		return parseIPv4NLRI(val[3:], true, out)

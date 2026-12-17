@@ -45,6 +45,14 @@ type bondManager struct {
 	// untouched instead of tearing it down and rebuilding it on every
 	// commit (#5119).
 	bonds map[string]bondSig
+	// pendingGhostReap retains candidate ghost bonds whose member census
+	// or deletion failed during an upgrade reap, bound to the exact
+	// observed non-zero kernel ifindex (#20596).
+	pendingGhostReap map[string]int
+	// pendingMemberUp tracks enslaved members whose post-enslavement
+	// LinkSetUp failed so a follow-up reconcile retries activation without
+	// re-enslaving or flapping healthy siblings (#20770).
+	pendingMemberUp map[string]map[string]bool
 }
 
 // bondSig captures the parts of a fabric/ae bond's desired config that
@@ -60,6 +68,13 @@ type bondSig struct {
 	mode    string // normalized: "active-backup" or "802.3ad"
 	mtu     int    // interface-level MTU (0 = kernel default, not set)
 	members string // sorted, comma-joined resolved Linux member names
+}
+
+func desiredBondKernelMode(sigMode string) netlink.BondMode {
+	if sigMode == "active-backup" {
+		return netlink.BOND_MODE_ACTIVE_BACKUP
+	}
+	return netlink.BOND_MODE_802_3AD
 }
 
 // bondSigOf derives the signature of the bond an interface config would
@@ -210,7 +225,8 @@ func (b *bondManager) Apply(interfaces []*config.InterfaceConfig) error {
 	// delete first.
 	for name, trackedSig := range b.bonds {
 		if wantSig, want := desired[name]; want &&
-			(wantSig == trackedSig || isPartialCompletion(trackedSig, wantSig)) {
+			(wantSig == trackedSig || isPartialCompletion(trackedSig, wantSig)) &&
+			!b.hasRemovedPendingMemberUpLocked(name, ifcByName[name]) {
 			continue // keep — unchanged or an in-place partial completion
 		}
 		if err := b.deleteLocked(name); err != nil {
@@ -225,7 +241,7 @@ func (b *bondManager) Apply(interfaces []*config.InterfaceConfig) error {
 		sig := desired[name]
 		if trackedSig, kept := b.bonds[name]; kept {
 			// Survived the delete pass.
-			if trackedSig == sig {
+			if trackedSig == sig && len(b.pendingMemberUp[name]) == 0 {
 				// Unchanged in the desired config. Verify the kernel device is
 				// actually PRESENT *and is a bond* before declaring convergence.
 				// If a real bond is still there, bring it up idempotently (a
@@ -255,7 +271,7 @@ func (b *bondManager) Apply(interfaces []*config.InterfaceConfig) error {
 				// error, so b.bonds[name] is never left == sig with a foreign link
 				// presented as satisfied.
 				if link, err := b.ops.LinkByName(name); err == nil {
-					if bondLink, isBond := link.(*netlink.Bond); isBond {
+					if bondLink, isBond := link.(*netlink.Bond); isBond && bondLink.Mode == desiredBondKernelMode(sig.mode) {
 						// #9872: the bond owner converges the live MTU. The
 						// dataplane no longer plans a fabric bond's MTU from a
 						// tagged ref, and the signature carries no units — so a
@@ -339,40 +355,93 @@ func (b *bondManager) ApplyCluster(interfaces []*config.InterfaceConfig, inClust
 	if err := b.Apply(interfaces); err != nil {
 		return err
 	}
-	if !reapGhosts {
-		return nil
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if !reapGhosts && len(b.pendingGhostReap) == 0 {
+		return nil
+	}
 	desired := make(map[string]bool, len(interfaces))
 	for _, ifc := range interfaces {
 		if ifc != nil && b.shouldBond(ifc) {
 			desired[ifc.Name] = true
 		}
 	}
-	var errs []error
+	candidates := make(map[string]*config.InterfaceConfig, len(interfaces))
 	for _, ifc := range interfaces {
 		if ifc == nil || len(ifc.FabricMembers) == 0 || desired[ifc.Name] {
 			continue
 		}
 		if _, tracked := b.bonds[ifc.Name]; tracked {
+			delete(b.pendingGhostReap, ifc.Name)
 			continue // tracked undesired bonds are deleted by Apply's delete pass
+		}
+		candidates[ifc.Name] = ifc
+	}
+	// Prune stale pending identities whose interface is no longer an eligible candidate.
+	for name := range b.pendingGhostReap {
+		if _, ok := candidates[name]; !ok {
+			delete(b.pendingGhostReap, name)
+		}
+	}
+	var errs []error
+	for _, ifc := range interfaces {
+		if ifc == nil {
+			continue
+		}
+		if _, eligible := candidates[ifc.Name]; !eligible {
+			continue
+		}
+		pinnedIdx, isPending := b.pendingGhostReap[ifc.Name]
+		if !reapGhosts && !isPending {
+			continue
 		}
 		link, err := b.ops.LinkByName(ifc.Name)
 		if err != nil {
+			delete(b.pendingGhostReap, ifc.Name)
 			continue
 		}
 		bond, isBond := link.(*netlink.Bond)
 		if !isBond {
+			delete(b.pendingGhostReap, ifc.Name)
 			continue
 		}
-		if observed, ok := b.observedMembers(bond); ok && len(observed) > 0 {
+		idx := bond.Attrs().Index
+		if !reapGhosts && pinnedIdx > 0 && idx != pinnedIdx {
+			// Original candidate was replaced; never reap a different identity (#20596).
+			delete(b.pendingGhostReap, ifc.Name)
+			continue
+		}
+		observed, ok, listErr := b.observedMembersErr(bond)
+		if !ok {
+			// Never authorize LinkDel when membership cannot be verified (#20596).
+			if idx > 0 {
+				if b.pendingGhostReap == nil {
+					b.pendingGhostReap = make(map[string]int)
+				}
+				b.pendingGhostReap[ifc.Name] = idx
+			}
+			if listErr != nil {
+				errs = append(errs, fmt.Errorf("reap ghost bond %s: verify members: %w", ifc.Name, listErr))
+			} else {
+				errs = append(errs, fmt.Errorf("reap ghost bond %s: verify members: unavailable bond index", ifc.Name))
+			}
+			continue
+		}
+		if len(observed) > 0 {
+			delete(b.pendingGhostReap, ifc.Name)
 			continue
 		}
 		if err := b.ops.LinkDel(link); err != nil {
+			if idx > 0 {
+				if b.pendingGhostReap == nil {
+					b.pendingGhostReap = make(map[string]int)
+				}
+				b.pendingGhostReap[ifc.Name] = idx
+			}
 			errs = append(errs, fmt.Errorf("reap ghost bond %s: %w", ifc.Name, err))
 			continue
 		}
+		delete(b.pendingGhostReap, ifc.Name)
 		slog.Info("reaped peer-fabric ghost bond", "name", ifc.Name)
 	}
 	return errors.Join(errs...)
@@ -435,52 +504,89 @@ func (b *bondManager) createLocked(name string, ifc *config.InterfaceConfig, sig
 	// exactly like the #5119 changed-signature and xfrm #5310 recreate paths.
 	if existing, err := b.ops.LinkByName(name); err == nil {
 		if existingBond, isBond := existing.(*netlink.Bond); isBond {
-			var errs []error
-			trackSig := sig
-			observed, ok := b.observedMembers(existing)
-			if ok && !membersCoverDesired(ifc, observed) {
-				enslaved, memberErrs := b.enslaveMembers(name, existing, ifc.FabricMembers, observed)
-				errs = append(errs, memberErrs...)
-				for _, m := range enslaved {
-					observed[m] = true
+			wantMode := desiredBondKernelMode(sig.mode)
+			if existingBond.Mode == wantMode {
+				var errs []error
+				trackSig := sig
+				observed, ok, obsErr := b.observedMembersErr(existing)
+				if ok {
+					readyObserved := make(map[string]bool, len(observed))
+					pendingUp := b.pendingMemberUp[name]
+					for m := range observed {
+						if !pendingUp[m] {
+							readyObserved[m] = true
+						}
+					}
+					if !membersCoverDesired(ifc, readyObserved) {
+						enslaved, memberErrs := b.enslaveMembers(name, existing, ifc.FabricMembers, observed)
+						errs = append(errs, memberErrs...)
+						for _, m := range enslaved {
+							readyObserved[m] = true
+						}
+						trackSig = sigWithMembers(sig, readyObserved)
+					}
+				} else if len(b.pendingMemberUp[name]) > 0 {
+					// Never promote trackSig to full sig when LinkList/index
+					// readback cannot verify members with pending LinkSetUp
+					// debt (#20770); keep prior partial sig and surface error.
+					if prevSig, had := b.bonds[name]; had {
+						trackSig = prevSig
+					} else {
+						ready := make(map[string]bool, len(ifc.FabricMembers))
+						for _, m := range ifc.FabricMembers {
+							ln := config.LinuxIfName(m)
+							if !b.pendingMemberUp[name][ln] {
+								ready[ln] = true
+							}
+						}
+						trackSig = sigWithMembers(sig, ready)
+					}
+					if obsErr == nil {
+						obsErr = fmt.Errorf("bond index unavailable")
+					}
+					errs = append(errs, fmt.Errorf("bond %s: list members for pending activation retry: %w", name, obsErr))
 				}
-				trackSig = sigWithMembers(sig, observed)
+				b.bonds[name] = trackSig
+				slog.Debug("bond already exists", "name", name, "complete", trackSig == sig)
+				// #9872: same MTU handoff as the KEEP path — an adopted bond
+				// outlived tracking, so its live MTU is whatever the last writer
+				// (possibly a since-removed unit override) left behind.
+				if err := b.reconcileBondMTU(name, existing, sig); err != nil {
+					errs = append(errs, err)
+				}
+				if err := b.reconcileBondMonitor(name, existingBond); err != nil {
+					errs = append(errs, err)
+				}
+				if err := b.ops.LinkSetUp(existing); err != nil {
+					slog.Warn("failed to bring up existing bond", "name", name, "err", err)
+					errs = append(errs, fmt.Errorf("bond %s: bring up existing: %w", name, err))
+				}
+				return errors.Join(errs...)
 			}
-			b.bonds[name] = trackSig
-			slog.Debug("bond already exists", "name", name, "complete", trackSig == sig)
-			// #9872: same MTU handoff as the KEEP path — an adopted bond
-			// outlived tracking, so its live MTU is whatever the last writer
-			// (possibly a since-removed unit override) left behind.
-			if err := b.reconcileBondMTU(name, existing, sig); err != nil {
-				errs = append(errs, err)
+			// Existing bond has an incompatible kernel mode (#20771): replace
+			// via the owned-device delete+recreate path rather than recording
+			// a false complete signature.
+			slog.Info("existing bond has mismatched mode, recreating",
+				"name", name, "have_mode", existingBond.Mode, "want_mode", wantMode)
+			if err := b.deleteLocked(name); err != nil {
+				return err
 			}
-			if err := b.reconcileBondMonitor(name, existingBond); err != nil {
-				errs = append(errs, err)
+		} else {
+			// A same-name FOREIGN (non-bond) link wears the bond's name. Do NOT
+			// adopt it: reclaim the name via delete+recreate and fall through to
+			// the create path below. On a delete failure the kernel link is still
+			// present, so a LinkAdd below would EEXIST — return the delete error so
+			// the commit fails closed and the next reconcile retries the delete.
+			slog.Info("link with bond name is not a bond interface, recreating",
+				"name", name, "type", existing.Type())
+			if err := b.deleteLocked(name); err != nil {
+				return err
 			}
-			if err := b.ops.LinkSetUp(existing); err != nil {
-				slog.Warn("failed to bring up existing bond", "name", name, "err", err)
-				errs = append(errs, fmt.Errorf("bond %s: bring up existing: %w", name, err))
-			}
-			return errors.Join(errs...)
-		}
-		// A same-name FOREIGN (non-bond) link wears the bond's name. Do NOT
-		// adopt it: reclaim the name via delete+recreate and fall through to
-		// the create path below. On a delete failure the kernel link is still
-		// present, so a LinkAdd below would EEXIST — return the delete error so
-		// the commit fails closed and the next reconcile retries the delete.
-		slog.Info("link with bond name is not a bond interface, recreating",
-			"name", name, "type", existing.Type())
-		if err := b.deleteLocked(name); err != nil {
-			return err
 		}
 	}
 
 	bond := netlink.NewLinkBond(netlink.LinkAttrs{Name: name})
-	if sig.mode == "active-backup" {
-		bond.Mode = netlink.BOND_MODE_ACTIVE_BACKUP
-	} else {
-		bond.Mode = netlink.BOND_MODE_802_3AD
-	}
+	bond.Mode = desiredBondKernelMode(sig.mode)
 	bond.Miimon = defaultBondMiimonMS
 	// Leave bond.ArpInterval at NewLinkBond's unset sentinel (-1) so netlink
 	// omits IFLA_BOND_ARP_INTERVAL: Linux bonding.ko rejects even arp_interval=0
@@ -588,6 +694,42 @@ func (b *bondManager) reconcileBondMonitor(name string, existing *netlink.Bond) 
 	return nil
 }
 
+func (b *bondManager) hasRemovedPendingMemberUpLocked(bondName string, ifc *config.InterfaceConfig) bool {
+	pending := b.pendingMemberUp[bondName]
+	if len(pending) == 0 || ifc == nil {
+		return false
+	}
+	desiredMembers := make(map[string]bool, len(ifc.FabricMembers))
+	for _, m := range ifc.FabricMembers {
+		desiredMembers[config.LinuxIfName(m)] = true
+	}
+	for linuxName := range pending {
+		if !desiredMembers[linuxName] {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *bondManager) markMemberPendingUpLocked(bondName, linuxName string) {
+	if b.pendingMemberUp == nil {
+		b.pendingMemberUp = make(map[string]map[string]bool)
+	}
+	if b.pendingMemberUp[bondName] == nil {
+		b.pendingMemberUp[bondName] = make(map[string]bool)
+	}
+	b.pendingMemberUp[bondName][linuxName] = true
+}
+
+func (b *bondManager) clearMemberPendingUpLocked(bondName, linuxName string) {
+	if m := b.pendingMemberUp[bondName]; m != nil {
+		delete(m, linuxName)
+		if len(m) == 0 {
+			delete(b.pendingMemberUp, bondName)
+		}
+	}
+}
+
 // enslaveMembers enslaves the given fabric members (Junos names) into
 // bondLink, skipping any whose resolved Linux name is already present in
 // `already` (an already-enslaved member must NOT be flapped). It returns the
@@ -606,7 +748,27 @@ func (b *bondManager) enslaveMembers(name string, bondLink netlink.Link, members
 	for _, member := range members {
 		linuxName := config.LinuxIfName(member)
 		if already[linuxName] {
-			continue // already enslaved — leave it in place, do not flap
+			if !b.pendingMemberUp[name][linuxName] {
+				continue // already enslaved and active — leave it in place, do not flap
+			}
+			// Retry only LinkSetUp on an already-enslaved member whose previous
+			// bring-up failed — never re-down or re-enslave (#20770).
+			memberLink, err := b.ops.LinkByName(linuxName)
+			if err != nil {
+				slog.Warn("bond member not found for activation retry",
+					"bond", name, "member", member, "linux", linuxName, "err", err)
+				continue
+			}
+			if err := b.ops.LinkSetUp(memberLink); err != nil {
+				slog.Warn("failed to bring up bond member",
+					"bond", name, "member", member, "err", err)
+				errs = append(errs, fmt.Errorf("bond %s: bring up member %s: %w", name, member, err))
+				continue
+			}
+			b.clearMemberPendingUpLocked(name, linuxName)
+			enslaved = append(enslaved, linuxName)
+			slog.Info("bond member activated", "bond", name, "member", member)
+			continue
 		}
 		memberLink, err := b.ops.LinkByName(linuxName)
 		if err != nil {
@@ -622,7 +784,14 @@ func (b *bondManager) enslaveMembers(name string, bondLink netlink.Link, members
 			errs = append(errs, fmt.Errorf("bond %s: enslave member %s: %w", name, member, err))
 			continue
 		}
-		b.ops.LinkSetUp(memberLink)
+		if err := b.ops.LinkSetUp(memberLink); err != nil {
+			slog.Warn("failed to bring up bond member",
+				"bond", name, "member", member, "err", err)
+			b.markMemberPendingUpLocked(name, linuxName)
+			errs = append(errs, fmt.Errorf("bond %s: bring up member %s: %w", name, member, err))
+			continue
+		}
+		b.clearMemberPendingUpLocked(name, linuxName)
 		enslaved = append(enslaved, linuxName)
 		slog.Info("bond member added", "bond", name, "member", member)
 	}
@@ -637,14 +806,19 @@ func (b *bondManager) enslaveMembers(name string, bondLink netlink.Link, members
 // track-full-desired behavior rather than misclassifying the bond as
 // partial). Caller must hold mu.
 func (b *bondManager) observedMembers(bondLink netlink.Link) (map[string]bool, bool) {
+	members, ok, _ := b.observedMembersErr(bondLink)
+	return members, ok
+}
+
+func (b *bondManager) observedMembersErr(bondLink netlink.Link) (map[string]bool, bool, error) {
 	idx := bondLink.Attrs().Index
 	if idx == 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	links, err := b.ops.LinkList()
 	if err != nil {
 		slog.Warn("bond adopt: LinkList failed; cannot verify member set", "err", err)
-		return nil, false
+		return nil, false, err
 	}
 	members := map[string]bool{}
 	for _, l := range links {
@@ -652,7 +826,7 @@ func (b *bondManager) observedMembers(bondLink netlink.Link) (map[string]bool, b
 			members[l.Attrs().Name] = true
 		}
 	}
-	return members, true
+	return members, true, nil
 }
 
 // membersCoverDesired reports whether every desired fabric member (resolved
@@ -763,6 +937,7 @@ func (b *bondManager) deleteLocked(name string) error {
 	}
 	if released {
 		delete(b.bonds, name)
+		delete(b.pendingMemberUp, name)
 	}
 	return nil
 }

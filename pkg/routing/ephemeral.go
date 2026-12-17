@@ -277,9 +277,14 @@ type EphemeralRIB struct {
 	// residualSweepDirty tracks address families (FAMILY_V4 / FAMILY_V6) whose
 	// startup residual route dump failed and must be retried by the reaper (#20276).
 	residualSweepDirty map[int]*ephRepairEntry
-	// kernelVerifyPending requests a kernel readback of r.programmed on the
-	// next reaper sweep after a route-listener gap or overflow (#20055).
-	kernelVerifyPending bool
+	// kernelVerifyFull tracks per-family full readback requests (e.g. after a
+	// route-listener gap/overflow) with bounded retry on dump failure (#20055/#20769).
+	kernelVerifyFull map[int]*ephVerifyEntry
+	// kernelVerifyKeys coalesces per-key RTM_DELROUTE events so a burst of
+	// deletes performs one kernel dump per touched family per batch (#20796).
+	kernelVerifyKeys map[ephRouteKey]*ephVerifyEntry
+	kernelVerifyGen  uint64
+	verifyKick       chan struct{}
 
 	closed       bool
 	shuttingDown bool
@@ -336,6 +341,9 @@ func NewEphemeralRIB(opts EphemeralRIBOptions) *EphemeralRIB {
 		dirty:              make(map[ephRouteKey]*ephRepairEntry),
 		residualDirty:      make(map[ephResidualKey]*ephRepairEntry),
 		residualSweepDirty: make(map[int]*ephRepairEntry),
+		kernelVerifyFull:   make(map[int]*ephVerifyEntry),
+		kernelVerifyKeys:   make(map[ephRouteKey]*ephVerifyEntry),
+		verifyKick:         make(chan struct{}, 1),
 	}
 }
 
@@ -612,15 +620,42 @@ func (r *EphemeralRIB) ensureReaperLocked() {
 	r.stopCh = stop
 	r.loopDone = done
 	interval := r.sweepInterval
+	kickCh := r.verifyKick
 	go func() {
 		defer close(done)
 		t := time.NewTicker(interval)
 		defer t.Stop()
+		var debounceCh <-chan time.Time
+		var debounceTimer *time.Timer
+		defer func() {
+			if debounceTimer != nil {
+				debounceTimer.Stop()
+			}
+		}()
 		for {
 			select {
 			case <-stop:
 				return
 			case <-t.C:
+				r.ExpireNow(r.nowFn())
+			case <-kickCh:
+				// Coalesce bursty RTM_DELROUTE callbacks over a short window
+				// in live runs; skip background kick when sweepInterval is long
+				// (deterministic test clocks drive ExpireNow directly).
+				if interval > 10*time.Second {
+					continue
+				}
+				d := 50 * time.Millisecond
+				if interval > 0 && interval < d {
+					d = interval
+				}
+				if debounceTimer == nil {
+					debounceTimer = time.NewTimer(d)
+					debounceCh = debounceTimer.C
+				}
+			case <-debounceCh:
+				debounceTimer = nil
+				debounceCh = nil
 				r.ExpireNow(r.nowFn())
 			}
 		}

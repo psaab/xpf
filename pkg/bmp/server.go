@@ -587,7 +587,10 @@ func (s *Server) readLoop(c net.Conn, connectTime time.Time) error {
 }
 
 func (s *Server) dispatch(h Header, body []byte) (terminate bool, parseErr bool) {
-	now := time.Now()
+	return s.dispatchAt(h, body, time.Now())
+}
+
+func (s *Server) dispatchAt(h Header, body []byte, now time.Time) (terminate bool, parseErr bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stats.Messages++
@@ -671,16 +674,16 @@ func (s *Server) dispatch(h Header, body []byte) (terminate bool, parseErr bool)
 		s.tracker.PeerDown(bit, now)
 		return false, false
 	case TypeRouteMonitoring:
-		changes, err := ParseRouteMonitoring(body[PerPeerHeaderLen:])
+		res, err := ParseRouteMonitoringDetailed(body[PerPeerHeaderLen:])
 		if err != nil {
 			s.stats.ParseErrors++
 			s.stats.LastError = err.Error()
 			return false, true
 		}
 		if !pp.PostPolicy {
-			if len(changes) > 0 {
+			if len(res.Routes) > 0 {
 				s.stats.PrePolicy++
-			} else {
+			} else if res.EndOfRIB {
 				s.stats.PrePolicyEmpty++
 			}
 			// Never reset initial-dump settle on ignored pre-policy noise (#20044).
@@ -691,12 +694,12 @@ func (s *Server) dispatch(h Header, body []byte) (terminate bool, parseErr bool)
 			// Never reset initial-dump settle on ignored unbound-peer noise (#20044).
 			return false, false
 		}
-		for _, ch := range changes {
+		for _, ch := range res.Routes {
 			s.stats.Routes++
 			s.tracker.Route(ch.Prefix, bit, ch.Withdraw, now)
 		}
-		if len(changes) == 0 {
-			// Empty post-policy BGP UPDATE is RFC 4724 End-of-RIB (#20044).
+		if res.EndOfRIB {
+			// Explicit RFC 4724 End-of-RIB for a supported unicast family (#20044, #20647).
 			s.tracker.EndOfRIB(bit, now)
 		}
 		return false, false

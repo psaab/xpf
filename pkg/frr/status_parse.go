@@ -601,6 +601,8 @@ type BGPRoute struct {
 	Network  string
 	NextHop  string
 	Metric   string
+	LocPrf   string
+	Weight   string
 	Path     string
 	Instance string
 }
@@ -617,26 +619,137 @@ const MaxBGPRoutes = 100000
 // grow it without limit.
 const maxBGPScanLine = 1 << 20
 
+type bgpTokenSpan struct {
+	start int
+	end   int
+	text  string
+}
+
+func scanLineTokens(line string) []bgpTokenSpan {
+	var out []bgpTokenSpan
+	n := len(line)
+	for i := 0; i < n; {
+		for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' {
+			i++
+		}
+		out = append(out, bgpTokenSpan{start: start, end: i, text: line[start:i]})
+	}
+	return out
+}
+
+// bgpTableParser parses `show bgp ipv4 unicast` lines incrementally using
+// header-derived column boundaries when a table header is present (#20762),
+// falling back to whitespace tokenization for headerless test fixtures.
+type bgpTableParser struct {
+	hasHeader bool
+	metricEnd int
+	locPrfEnd int
+	weightEnd int
+}
+
+func (p *bgpTableParser) observeHeader(line string) bool {
+	if !strings.Contains(line, "Network") || !strings.Contains(line, "Next Hop") || !strings.Contains(line, "Path") {
+		return false
+	}
+	metricIdx := strings.Index(line, "Metric")
+	locPrfIdx := strings.Index(line, "LocPrf")
+	weightIdx := strings.Index(line, "Weight")
+	pathIdx := strings.Index(line, "Path")
+	if metricIdx < 0 || locPrfIdx < 0 || weightIdx < 0 || pathIdx < 0 {
+		return false
+	}
+	if !(metricIdx < locPrfIdx && locPrfIdx < weightIdx && weightIdx < pathIdx) {
+		return false
+	}
+	p.hasHeader = true
+	p.metricEnd = metricIdx + len("Metric")
+	p.locPrfEnd = locPrfIdx + len("LocPrf")
+	p.weightEnd = weightIdx + len("Weight")
+	return true
+}
+
+func (p *bgpTableParser) parseLine(line string) (BGPRoute, bool) {
+	if p.observeHeader(line) {
+		return BGPRoute{}, false
+	}
+	if !strings.HasPrefix(line, "*") && !strings.HasPrefix(line, " ") {
+		return BGPRoute{}, false
+	}
+	tokens := scanLineTokens(line)
+	if len(tokens) < 3 || tokens[0].text == "Network" {
+		return BGPRoute{}, false
+	}
+	r := BGPRoute{
+		Network: tokens[1].text,
+		NextHop: tokens[2].text,
+	}
+	rest := tokens[3:]
+	if len(rest) == 0 {
+		return r, true
+	}
+
+	if p.hasHeader {
+		// Standard FRR right-aligned numeric columns (Metric, LocPrf, Weight)
+		// followed by left-aligned Path. Optional Metric or LocPrf columns may
+		// be blank; column spans distinguish them accurately (#20762).
+		if tokens[2].end <= p.metricEnd {
+			var pathParts []string
+			for _, tok := range rest {
+				switch {
+				case tok.end <= p.metricEnd:
+					r.Metric = tok.text
+				case tok.start >= p.metricEnd && tok.end <= p.locPrfEnd:
+					r.LocPrf = tok.text
+				case tok.start >= p.locPrfEnd && tok.end <= p.weightEnd:
+					r.Weight = tok.text
+				default:
+					pathParts = append(pathParts, tok.text)
+				}
+			}
+			r.Path = strings.Join(pathParts, " ")
+			return r, true
+		}
+		// Next Hop overflowed its header column (e.g. long hostname/IPv6):
+		// Metric, LocPrf, Weight precede Path when all 3 numeric columns exist.
+		if len(rest) >= 4 {
+			r.Metric = rest[0].text
+			r.LocPrf = rest[1].text
+			r.Weight = rest[2].text
+			var pathParts []string
+			for _, tok := range rest[3:] {
+				pathParts = append(pathParts, tok.text)
+			}
+			r.Path = strings.Join(pathParts, " ")
+			return r, true
+		}
+	}
+
+	// Headerless fallback (legacy synthetic fixtures: "*> net nh metric path...").
+	r.Metric = rest[0].text
+	if len(rest) >= 2 {
+		var pathParts []string
+		for _, tok := range rest[1:] {
+			pathParts = append(pathParts, tok.text)
+		}
+		r.Path = strings.Join(pathParts, " ")
+	}
+	return r, true
+}
+
 // parseBGPRouteLine parses one `show bgp ipv4 unicast` line into a BGPRoute.
 // It reports ok=false for header/blank/short lines that carry no route. Shared
 // by GetBGPRoutes (whole-string parse) and StreamBGPRoutes (incremental parse)
 // so both interpret the table identically.
 func parseBGPRouteLine(line string) (BGPRoute, bool) {
-	if !strings.HasPrefix(line, "*") && !strings.HasPrefix(line, " ") {
-		return BGPRoute{}, false
-	}
-	fields := strings.Fields(line)
-	if len(fields) < 3 || fields[0] == "Network" {
-		return BGPRoute{}, false
-	}
-	r := BGPRoute{
-		Network: fields[1],
-		NextHop: fields[2],
-	}
-	if len(fields) >= 5 {
-		r.Path = strings.Join(fields[4:], " ")
-	}
-	return r, true
+	var p bgpTableParser
+	return p.parseLine(line)
 }
 
 // GetBGPRoutes queries FRR for default-VRF BGP routes and returns them as a
@@ -664,9 +777,10 @@ func (m *Manager) GetBGPRoutesVRF(ctx context.Context, vrf string) ([]BGPRoute, 
 	}
 
 	inst := authoredInstanceName(vrf)
+	var parser bgpTableParser
 	var routes []BGPRoute
 	for _, line := range strings.Split(output, "\n") {
-		if r, ok := parseBGPRouteLine(line); ok {
+		if r, ok := parser.parseLine(line); ok {
 			r.Instance = inst
 			routes = append(routes, r)
 		}
@@ -711,6 +825,7 @@ func (m *Manager) StreamBGPRoutesVRF(ctx context.Context, vrf string, limit int,
 	}
 
 	inst := authoredInstanceName(vrf)
+	var parser bgpTableParser
 	truncated := false
 	var cbErr error
 	count := 0
@@ -724,7 +839,7 @@ func (m *Manager) StreamBGPRoutesVRF(ctx context.Context, vrf string, limit int,
 				firstWarn = w
 			}
 		}
-		route, ok := parseBGPRouteLine(line)
+		route, ok := parser.parseLine(line)
 		if !ok {
 			continue
 		}

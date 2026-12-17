@@ -203,6 +203,43 @@ func mplsLSPIsInstallable(lsp *config.MPLSLSPConfig) bool {
 		(strings.TrimSpace(lsp.NextHop) != "" || strings.TrimSpace(lsp.Interface) != "")
 }
 
+// ConfiguredMPLSInterfaces returns the deduplicated, sorted union of all
+// MPLS-enabled interface names from both enabled `family mpls` units (honoring
+// interface and unit disable flags) and `protocols mpls interface` (#20860).
+func ConfiguredMPLSInterfaces(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	set := make(map[string]struct{})
+	for ifName, iface := range cfg.Interfaces.Interfaces {
+		if iface == nil || iface.Disable {
+			continue
+		}
+		for unitNum, unit := range iface.Units {
+			if unit == nil || unit.Disable || !unit.FamilyMPLS {
+				continue
+			}
+			set[fmt.Sprintf("%s.%d", ifName, unitNum)] = struct{}{}
+		}
+	}
+	if cfg.Protocols.MPLS != nil {
+		for _, name := range cfg.Protocols.MPLS.Interfaces {
+			if name != "" {
+				set[name] = struct{}{}
+			}
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for name := range set {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // FormatMPLSInterfaces renders `show mpls interface` with terminal display
 // sanitization and real operational state derived from live dataplane
 // membership plus kernel link state (#20436). A nil liveIfaces slice indicates
@@ -213,12 +250,8 @@ func FormatMPLSInterfaces(cfg *config.Config, liveIfaces []string) string {
 	liveAvailable := liveIfaces != nil
 	liveSet := make(map[string]bool, len(liveIfaces))
 	set := make(map[string]struct{})
-	if cfg != nil && cfg.Protocols.MPLS != nil {
-		for _, name := range cfg.Protocols.MPLS.Interfaces {
-			if name != "" {
-				set[name] = struct{}{}
-			}
-		}
+	for _, name := range ConfiguredMPLSInterfaces(cfg) {
+		set[name] = struct{}{}
 	}
 	for _, name := range liveIfaces {
 		if name != "" {

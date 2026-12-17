@@ -72,8 +72,11 @@ func TestEphemeralOutOfBandKernelRemovalReinstallsOnRenewal20055(t *testing.T) {
 	if !rib.HandleKernelRouteDelete(nlDel) {
 		t.Fatalf("HandleKernelRouteDelete returned false for matching programmed route")
 	}
+	// Coalesced batch verification (#20796) drains on sweep without dumping
+	// synchronously inside the listener callback.
+	rib.ExpireNow(now)
 	if isActive() {
-		t.Fatalf("expected Active=false immediately after kernel route deletion")
+		t.Fatalf("expected Active=false after batched kernel route deletion verify")
 	}
 
 	// Unchanged lease renewal while veth0 is still absent keeps Active=false.
@@ -287,9 +290,11 @@ func TestEphemeralDelayedSelfRTMDelRouteDoesNotDropLiveProgrammed20055(t *testin
 		Protocol: netlink.RouteProtocol(RTProtoEphemeral),
 		Priority: prio,
 	}
-	if rib.HandleKernelRouteDelete(delayedDel) {
-		t.Fatalf("delayed RTM_DELROUTE must not invalidate a route still present in Linux")
-	}
+	// HandleKernelRouteDelete queues verification without dumping on the
+	// listener goroutine (#20796); the batch sweep verifies Linux still holds
+	// the route and refuses to drop it or queue repair debt.
+	rib.HandleKernelRouteDelete(delayedDel)
+	rib.ExpireNow(time.Now())
 	if _, routes, ok := rib.Source("pod-agent"); !ok || len(routes) != 1 || !routes[0].Active {
 		t.Fatalf("expected Active=true after delayed RTM_DELROUTE, got ok=%v routes=%+v", ok, routes)
 	}

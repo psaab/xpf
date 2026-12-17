@@ -991,21 +991,13 @@ func cfgHasMPLS19810(cfg *config.Config) bool {
 	if cfg == nil {
 		return false
 	}
-	if cfg.Protocols.MPLS != nil &&
-		(len(cfg.Protocols.MPLS.Interfaces) > 0 ||
-			len(cfg.Protocols.MPLS.LabelRoutes) > 0 ||
-			len(cfg.Protocols.MPLS.LSPs) > 0) {
+	if len(ConfiguredMPLSInterfaces(cfg)) > 0 {
 		return true
 	}
-	for _, iface := range cfg.Interfaces.Interfaces {
-		if iface == nil || iface.Disable {
-			continue
-		}
-		for _, unit := range iface.Units {
-			if unit != nil && !unit.Disable && unit.FamilyMPLS {
-				return true
-			}
-		}
+	if cfg.Protocols.MPLS != nil &&
+		(len(cfg.Protocols.MPLS.LabelRoutes) > 0 ||
+			len(cfg.Protocols.MPLS.LSPs) > 0) {
+		return true
 	}
 	for _, sr := range cfg.RoutingOptions.StaticRoutes {
 		if sr != nil && len(sr.Labels) > 0 {
