@@ -4,7 +4,7 @@
     "path": "pkg/dataplane/userspace_xdp_bpfel.o",
     "sha256": "752fcda2d553271ce09af5e4da0d6ba6a208fc9bc00b4728f338db1aae5772c2"
   },
-  "build_digest": "41bd992deac6e7ca0c6ff784ea31825c029dc8a7827be2c81ada598d11e39433",
+  "build_digest": "9c59f86a95645141a02802757663e8f6365d96575659cfc11471496bc3f2e8ab",
   "shim_facts": {
     "max_ext_hdrs": 7,
     "frag_hdr_size": 8,
@@ -21,7 +21,7 @@
     },
     {
       "path": "pkg/dataplane/build-userspace-xdp.sh",
-      "sha256": "dd3e931153984c039fa522c81ffd42dc6bb40d55d1cb5d8cc643584c33bed96c"
+      "sha256": "9d62d0d9322abaf85a6506d8b653932532a0b718bb84d12af56b40bae6e5fbdc"
     },
     {
       "path": "userspace-xdp/.cargo/config.toml",

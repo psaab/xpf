@@ -1,8 +1,8 @@
 {
   "schema_version": 3,
-  "verified_at": "2026-12-16T10:11:25.79053481Z",
+  "verified_at": "2026-12-17T02:41:52.67010757Z",
   "object_sha256": "752fcda2d553271ce09af5e4da0d6ba6a208fc9bc00b4728f338db1aae5772c2",
-  "build_digest": "41bd992deac6e7ca0c6ff784ea31825c029dc8a7827be2c81ada598d11e39433",
+  "build_digest": "9c59f86a95645141a02802757663e8f6365d96575659cfc11471496bc3f2e8ab",
   "verdict": "PASS",
   "override_consumed": false,
   "reason": "measured headroom 46.95% meets the 15.0% floor",

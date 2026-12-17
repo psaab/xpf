@@ -85,15 +85,24 @@ if [[ -x "${RUSTUP_BIN}" ]]; then
 	"${RUSTUP_BIN}" component add rust-src --toolchain "${TOOLCHAIN}" >/dev/null 2>&1 || true
 fi
 
-# --- bpf-linker pin: check the exact binary cargo will execute. ---
+# --- bpf-linker pin: check the exact binary cargo will execute (#20655). ---
 # .cargo/config.toml sets `linker = "bpf-linker"` (PATH-resolved);
-# prepend ~/.cargo/bin deterministically so the script and cargo agree
-# on which binary that is.
+# prepend ~/.cargo/bin deterministically, canonicalize the resolved binary
+# once, and symlink that exact file into SCRUBBED_CARGO_HOME/bin/bpf-linker
+# (first on CARGO_ENV's PATH) so preflight, Cargo, and provenance always
+# refer to the identical executable even when bpf-linker lives in a custom
+# PATH directory or a competing version exists in a standard directory.
 export PATH="${HOME}/.cargo/bin:${PATH}"
 BPF_LINKER_BIN="$(command -v bpf-linker || true)"
 [[ -n "${BPF_LINKER_BIN}" ]] || fail "bpf-linker not found on PATH.
   Install the pinned linker with:
     cargo install bpf-linker --version ${PINNED_BPF_LINKER_VERSION} --locked"
+BPF_LINKER_REAL="$(readlink -f -- "${BPF_LINKER_BIN}" 2>/dev/null || true)"
+if [[ -z "${BPF_LINKER_REAL}" ]]; then
+	BPF_LINKER_REAL="$(cd "$(dirname -- "${BPF_LINKER_BIN}")" && printf '%s/%s\n' "$(pwd -P)" "$(basename -- "${BPF_LINKER_BIN}")")"
+fi
+[[ -n "${BPF_LINKER_REAL}" && -x "${BPF_LINKER_REAL}" ]] || fail "resolved bpf-linker is not executable: ${BPF_LINKER_BIN}"
+BPF_LINKER_BIN="${BPF_LINKER_REAL}"
 BPF_LINKER_VERSION="$("${BPF_LINKER_BIN}" --version 2>/dev/null | awk '{print $2; exit}')"
 if [[ "${BPF_LINKER_VERSION}" != "${PINNED_BPF_LINKER_VERSION}" ]]; then
 	fail "bpf-linker version drift: ${BPF_LINKER_BIN} is '${BPF_LINKER_VERSION}', pin is '${PINNED_BPF_LINKER_VERSION}'.
@@ -177,10 +186,20 @@ mkdir -p "${SCRUBBED_CARGO_HOME}/bin"
 [[ -x "${SCRUBBED_CARGO_HOME}/bin/cargo" ]] || ln -s "${HOME}/.cargo/bin/cargo" "${SCRUBBED_CARGO_HOME}/bin/cargo" 2>/dev/null || true
 [[ -x "${SCRUBBED_CARGO_HOME}/bin/rustc" ]] || ln -s "${HOME}/.rustup/toolchains/${TOOLCHAIN}-x86_64-unknown-linux-gnu/bin/rustc" "${SCRUBBED_CARGO_HOME}/bin/rustc" 2>/dev/null || true
 [[ -x "${SCRUBBED_CARGO_HOME}/bin/rustdoc" ]] || ln -s "${HOME}/.rustup/toolchains/${TOOLCHAIN}-x86_64-unknown-linux-gnu/bin/rustdoc" "${SCRUBBED_CARGO_HOME}/bin/rustdoc" 2>/dev/null || true
-if [[ -x "${HOME}/.cargo/bin/bpf-linker" ]]; then ln -sf "${HOME}/.cargo/bin/bpf-linker" "${SCRUBBED_CARGO_HOME}/bin/bpf-linker"; fi
+ln -sf "${BPF_LINKER_BIN}" "${SCRUBBED_CARGO_HOME}/bin/bpf-linker"
 SCRUBBED_CARGO_HOME_BIN="${SCRUBBED_CARGO_HOME}/bin"
 
 CARGO_ENV=(env -i "PATH=${SCRUBBED_CARGO_HOME_BIN}:${HOME}/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "HOME=${HOME}" "CARGO_HOME=${SCRUBBED_CARGO_HOME}" "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" "MAX_INTERFACES=${MAX_INTERFACES}" "RUSTUP_HOME=${HOME}/.rustup" "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" "TERM=${TERM:-dumb}")
+SCRUBBED_BPF_LINKER_BIN="$("${CARGO_ENV[@]}" bash -c 'command -v bpf-linker' || true)"
+SCRUBBED_BPF_LINKER_REAL="$(readlink -f -- "${SCRUBBED_BPF_LINKER_BIN}" 2>/dev/null || true)"
+[[ -n "${SCRUBBED_BPF_LINKER_BIN}" && "${SCRUBBED_BPF_LINKER_REAL}" == "${BPF_LINKER_BIN}" ]] || \
+	fail "scrubbed Cargo PATH resolved bpf-linker to '${SCRUBBED_BPF_LINKER_BIN}' (real '${SCRUBBED_BPF_LINKER_REAL}'), expected '${BPF_LINKER_BIN}'"
+BPF_LINKER_VERSION="$("${CARGO_ENV[@]}" "${SCRUBBED_BPF_LINKER_BIN}" --version 2>/dev/null | awk '{print $2; exit}')"
+if [[ "${BPF_LINKER_VERSION}" != "${PINNED_BPF_LINKER_VERSION}" ]]; then
+	fail "bpf-linker version drift under scrubbed build env: ${SCRUBBED_BPF_LINKER_BIN} (${BPF_LINKER_BIN}) is '${BPF_LINKER_VERSION}', pin is '${PINNED_BPF_LINKER_VERSION}'.
+  Install the pinned linker with:
+    cargo install bpf-linker --version ${PINNED_BPF_LINKER_VERSION} --locked --force"
+fi
 (
     cd "${CARGO_BUILD_CWD}"
     "${CARGO_ENV[@]}" "${CARGO_BIN}" "+${TOOLCHAIN}" build --release -Z trim-paths --manifest-path "${CRATE_DIR}/Cargo.toml" --config 'build.target="bpfel-unknown-none"' --config 'unstable.build-std=["core"]' --config 'profile.release.codegen-units=1' --config 'profile.release.debug=2' --config 'profile.release.debug-assertions=false' --config 'profile.release.incremental=false' --config 'profile.release.lto=false' --config 'profile.release.opt-level=3' --config 'profile.release.overflow-checks=false' --config 'profile.release.panic="unwind"' --config 'profile.release.strip=false' --config 'profile.release.trim-paths="all"' --config 'target.bpfel-unknown-none.linker="bpf-linker"' --config 'target.bpfel-unknown-none.rustflags=["-C","link-arg=--btf","-C","link-arg=--disable-memory-builtins","-C","link-arg=--disable-expand-memcpy-in-order"]'
@@ -261,11 +280,16 @@ case "${VERIFY_RC}" in
 	fail "cannot run the BPF verifier gate (need root or passwordless sudo).
   The candidate object was built at:
     ${CANDIDATE}
-  The tracked ${OUT_FILE} was NOT updated. Re-run this script with sudo
-  available, or verify+install manually (verification is REQUIRED — do
-  not skip the first command):
-    ${GO_BIN} -C ${REPO_ROOT} build -o /tmp/xpf-shimverify ./cmd/shimverify
-    sudo /tmp/xpf-shimverify ${CANDIDATE} && install -m 0644 ${CANDIDATE} ${OUT_FILE}" ;;
+  None of the three lockstep shim artifacts were updated:
+    - ${OUT_FILE}
+    - ${SCRIPT_DIR}/userspace_xdp_gate_verdict.json
+    - ${SCRIPT_DIR}/userspace_xdp_manifest.json
+  Do NOT copy ${CANDIDATE} over ${OUT_FILE} manually: an object-only install
+  leaves the gate verdict and freshness manifest out of lockstep and fails
+  TestUserspaceXDPShimObjectMatchesSourceManifest.
+  Re-run 'make generate-userspace-xdp' (or 'pkg/dataplane/build-userspace-xdp.sh')
+  in an environment with root or passwordless sudo so verification, verdict
+  attestation, object install, and manifest refresh all run together." ;;
 3)
 	fail "kernel verifier REJECTED the candidate object — the tracked ${OUT_FILE} was NOT updated.
   This is the #1864 failure mode (toolchain codegen drift). Do not commit or deploy.
