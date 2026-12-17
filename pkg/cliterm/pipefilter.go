@@ -277,22 +277,36 @@ func (ls *LineSource) HasMore() bool {
 // strings.Split(output, "\n")-with-trailing-empty-dropped pass over the same
 // input, so replacing a buffer-then-filter implementation with this one changes
 // no output.
-func FilterStream(src io.Reader, out io.Writer, pipeType, pipeArg string) {
+//
+// Destination write errors are captured stickily: once a write to out fails
+// (e.g. ENOSPC on redirected output), FilterStream records the first error and
+// continues draining src to EOF without further writes so the producer pipe
+// never blocks, then returns that error (#20629).
+func FilterStream(src io.Reader, out io.Writer, pipeType, pipeArg string) error {
 	ls := NewLineSource(src)
+	var writeErr error
+	writeLine := func(line string) {
+		if writeErr != nil {
+			return
+		}
+		if _, err := fmt.Fprintln(out, line); err != nil {
+			writeErr = err
+		}
+	}
 
 	switch pipeType {
 	case "match", "grep":
 		for ls.HasMore() {
 			line, _ := ls.Next()
 			if strings.Contains(line, pipeArg) {
-				fmt.Fprintln(out, line)
+				writeLine(line)
 			}
 		}
 	case "except":
 		for ls.HasMore() {
 			line, _ := ls.Next()
 			if !strings.Contains(line, pipeArg) {
-				fmt.Fprintln(out, line)
+				writeLine(line)
 			}
 		}
 	case "find":
@@ -303,7 +317,7 @@ func FilterStream(src io.Reader, out io.Writer, pipeType, pipeArg string) {
 				found = true
 			}
 			if found {
-				fmt.Fprintln(out, line)
+				writeLine(line)
 			}
 		}
 	case "count":
@@ -312,7 +326,9 @@ func FilterStream(src io.Reader, out io.Writer, pipeType, pipeArg string) {
 			ls.Next()
 			count++
 		}
-		fmt.Fprintf(out, "Count: %d lines\n", count)
+		if _, err := fmt.Fprintf(out, "Count: %d lines\n", count); err != nil {
+			writeErr = err
+		}
 	case "last":
 		n := ParseLastCount(pipeArg)
 		// Circular buffer of the last n lines: slot i%n holds the i-th line,
@@ -337,12 +353,13 @@ func FilterStream(src io.Reader, out io.Writer, pipeType, pipeArg string) {
 			total = n
 		}
 		for i := count - total; i < count; i++ {
-			fmt.Fprintln(out, ring[i%n])
+			writeLine(ring[i%n])
 		}
 	case "no-more":
 		for ls.HasMore() {
 			line, _ := ls.Next()
-			fmt.Fprintln(out, line)
+			writeLine(line)
 		}
 	}
+	return writeErr
 }

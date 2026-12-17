@@ -12,6 +12,49 @@ import (
 	"github.com/psaab/xpf/pkg/diagcmd"
 )
 
+const localDiagnosticTimeout = 120 * time.Second
+
+func (c *CLI) runLocalDiagnostic(cmdName string, cmdArgs []string, timeout time.Duration, runFn func(ctx context.Context, argv []string) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	c.cmdMu.Lock()
+	c.cmdCancel = cancel
+	c.cmdMu.Unlock()
+	defer func() {
+		c.cmdMu.Lock()
+		c.cmdCancel = nil
+		c.cmdMu.Unlock()
+	}()
+
+	return localDiagnosticResult(cmdName, ctx, runFn(ctx, cmdArgs))
+}
+
+func runLocalDiagnosticExec(ctx context.Context, argv []string) error {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	// #7389: sanitize this command's output before it reaches the
+	// terminal. See wireSanitizedOutput for why both streams go through one
+	// call.
+	defer wireSanitizedOutput(cmd)()
+	return cmd.Run()
+}
+
+// localDiagnosticResult interprets the exit of a local ping/traceroute child
+// (#20831): explicit operator cancellation (Ctrl-C -> context.Canceled) stays
+// quiet, whereas an expired command budget (context.DeadlineExceeded) surfaces
+// a contextual timeout error instead of hiding partial output as success.
+func localDiagnosticResult(cmdName string, ctx context.Context, runErr error) error {
+	if runErr == nil {
+		return nil
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%s timed out: %w", cmdName, context.DeadlineExceeded)
+	}
+	return runErr
+}
+
 func (c *CLI) handlePing(args []string) error {
 	if len(args) == 0 {
 		fmt.Println("usage: ping <target> [count <N>] [source <IP>] [size <N>] [routing-instance <name>]")
@@ -37,28 +80,7 @@ func (c *CLI) handlePing(args []string) error {
 		return err
 	}
 	cmdArgs := buildPingArgv(target, count, source, size, vrfName)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	c.cmdMu.Lock()
-	c.cmdCancel = cancel
-	c.cmdMu.Unlock()
-	defer func() {
-		c.cmdMu.Lock()
-		c.cmdCancel = nil
-		c.cmdMu.Unlock()
-	}()
-
-	cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
-	// #7389: sanitize this command's output before it reaches the
-	// terminal. See wireSanitizedOutput for why both streams go through one
-	// call.
-	defer wireSanitizedOutput(cmd)()
-	err = cmd.Run()
-	if ctx.Err() != nil {
-		return nil // cancelled by Ctrl-C or timeout
-	}
-	return err
+	return c.runLocalDiagnostic("ping", cmdArgs, localDiagnosticTimeout, runLocalDiagnosticExec)
 }
 
 // buildPingArgv builds the argv for the local CLI ping command. It
@@ -133,28 +155,7 @@ func (c *CLI) handleTraceroute(args []string) error {
 		return err
 	}
 	cmdArgs := buildTracerouteArgv(target, source, vrfName)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	c.cmdMu.Lock()
-	c.cmdCancel = cancel
-	c.cmdMu.Unlock()
-	defer func() {
-		c.cmdMu.Lock()
-		c.cmdCancel = nil
-		c.cmdMu.Unlock()
-	}()
-
-	cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
-	// #7389: sanitize this command's output before it reaches the
-	// terminal. See wireSanitizedOutput for why both streams go through one
-	// call.
-	defer wireSanitizedOutput(cmd)()
-	err = cmd.Run()
-	if ctx.Err() != nil {
-		return nil // cancelled by Ctrl-C or timeout
-	}
-	return err
+	return c.runLocalDiagnostic("traceroute", cmdArgs, localDiagnosticTimeout, runLocalDiagnosticExec)
 }
 
 // buildTracerouteArgv builds the argv for the local CLI traceroute

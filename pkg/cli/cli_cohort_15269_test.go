@@ -106,25 +106,50 @@ func TestCLITerseDisabled15269(t *testing.T) {
 		}
 	})
 	lines := strings.Split(out, "\n")
-	find := func(prefix string) string {
+	findFields := func(logical string) []string {
 		for _, l := range lines {
-			if strings.HasPrefix(l, prefix) {
-				return l
+			fields := strings.Fields(l)
+			if len(fields) > 0 && fields[0] == logical {
+				return fields
 			}
 		}
-		return ""
+		return nil
 	}
-	if l := find("reth0.50"); !strings.Contains(l, "down") || strings.Contains(l, "172.16.50.8") {
-		t.Errorf("reth0.50 must be down without address, got %q\n%s", l, out)
+
+	// #20931: split exact logical rows into Admin/Link/Proto/Local columns so
+	// link=down on an absent physical member cannot mask an incorrect admin=up
+	// on disabled unit reth0.50.
+	r50 := findFields("reth0.50")
+	if len(r50) < 3 {
+		t.Fatalf("reth0.50 row missing or malformed: %v\n%s", r50, out)
 	}
-	if l := find("reth0.51"); strings.Contains(l, "down") && strings.Contains(l, "down") && !strings.Contains(l, "172.16.51.8") {
-		t.Errorf("reth0.51 control wrong: %q", l)
+	if r50[1] != "down" || r50[2] != "down" {
+		t.Errorf("reth0.50 admin/link = %s/%s, want down/down\n%s", r50[1], r50[2], out)
 	}
-	if l := find("reth0.51"); !strings.Contains(l, "172.16.51.8") {
-		t.Errorf("reth0.51 must keep address: %q\n%s", l, out)
+	if len(r50) > 3 {
+		t.Errorf("reth0.50 must suppress addresses when disabled, got %v\n%s", r50, out)
 	}
-	if l := find("ge-0/0/5.0"); !strings.Contains(l, "down") {
-		t.Errorf("ge-0/0/5.0 must be down: %q\n%s", l, out)
+
+	r51 := findFields("reth0.51")
+	if len(r51) < 5 {
+		t.Fatalf("reth0.51 row missing or malformed: %v\n%s", r51, out)
+	}
+	if r51[1] != "up" || r51[2] != "down" {
+		t.Errorf("reth0.51 admin/link = %s/%s, want up/down\n%s", r51[1], r51[2], out)
+	}
+	if r51[3] != "inet" || r51[4] != "172.16.51.8/24" {
+		t.Errorf("reth0.51 proto/addr = %s/%s, want inet/172.16.51.8/24\n%s", r51[3], r51[4], out)
+	}
+
+	ge5 := findFields("ge-0/0/5.0")
+	if len(ge5) < 3 {
+		t.Fatalf("ge-0/0/5.0 row missing or malformed: %v\n%s", ge5, out)
+	}
+	if ge5[1] != "down" || ge5[2] != "down" {
+		t.Errorf("ge-0/0/5.0 admin/link = %s/%s, want down/down\n%s", ge5[1], ge5[2], out)
+	}
+	if len(ge5) > 3 {
+		t.Errorf("ge-0/0/5.0 must suppress addresses when disabled, got %v\n%s", ge5, out)
 	}
 }
 

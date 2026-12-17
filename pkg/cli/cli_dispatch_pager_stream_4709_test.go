@@ -176,18 +176,41 @@ func TestPageStreamQuitDrains(t *testing.T) {
 // TestPageStreamEnterAdvancesThenPages locks the existing scroll semantics:
 // pressing Enter at --More-- prints one extra line and then the next page, and
 // nothing is lost. This guards the behavioral parity the streaming rewrite must
-// preserve.
+// preserve, and distinguishes Enter (7 rows before the second prompt for
+// pageSize=3) from Space (6 rows before the second prompt) (#20868).
 func TestPageStreamEnterAdvancesThenPages(t *testing.T) {
-	src := strings.NewReader("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n")
-	// First prompt: Enter; subsequent prompts: space.
-	keys := strings.NewReader("\n        ")
-	var out bytes.Buffer
+	const tenRows = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"
+	const prompt = "\033[7m--More--\033[0m\r        \r"
 
-	pageStream(src, &out, keys, 3)
-
-	got := stripPagerControls(out.String())
-	if got != "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n" {
+	// Enter then spaces: verify both full output and raw prompt boundaries.
+	var fullOut bytes.Buffer
+	pageStream(strings.NewReader(tenRows), &fullOut, strings.NewReader("\n        "), 3)
+	if got := stripPagerControls(fullOut.String()); got != tenRows {
 		t.Fatalf("Enter/paging lost or reordered output: %q", got)
+	}
+	rawSegments := strings.Split(fullOut.String(), prompt)
+	wantSegments := []string{"a\nb\nc\n", "d\ne\nf\ng\n", "h\ni\nj\n"}
+	if len(rawSegments) != len(wantSegments) {
+		t.Fatalf("Enter prompt segments = %q, want %q", rawSegments, wantSegments)
+	}
+	for i := range wantSegments {
+		if rawSegments[i] != wantSegments[i] {
+			t.Fatalf("Enter segment[%d] = %q, want %q", i, rawSegments[i], wantSegments[i])
+		}
+	}
+
+	// Enter then q must print 7 rows (page 3 + 1 Enter line + next page 3).
+	var enterQuitOut bytes.Buffer
+	pageStream(strings.NewReader(tenRows), &enterQuitOut, strings.NewReader("\nq"), 3)
+	if got := stripPagerControls(enterQuitOut.String()); got != "a\nb\nc\nd\ne\nf\ng\n" {
+		t.Fatalf("Enter-then-q printed %q, want 7 rows a..g", got)
+	}
+
+	// Space then q control must print 6 rows (page 3 + next page 3).
+	var spaceQuitOut bytes.Buffer
+	pageStream(strings.NewReader(tenRows), &spaceQuitOut, strings.NewReader(" q"), 3)
+	if got := stripPagerControls(spaceQuitOut.String()); got != "a\nb\nc\nd\ne\nf\n" {
+		t.Fatalf("Space-then-q printed %q, want 6 rows a..f", got)
 	}
 }
 

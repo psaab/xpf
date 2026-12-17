@@ -175,6 +175,103 @@ func lookupNodeByPath(tree map[string]*Node, path []string) *Node {
 // confRestricted is true) and opRules (the canonical operational command with
 // candidate appended when opRestricted is true) (#19371). Static keywords and
 // typed-leaf placeholders are preserved unchanged.
+type completionAuthzCache struct {
+	sourceNATBuilt  bool
+	sourceNATOwners map[string][]string
+	sourceNATVisits int
+	destNATBuilt    bool
+	destNATOwners   map[string][]string
+	destNATVisits   int
+}
+
+func (c *completionAuthzCache) sourceNATRuleConfigPaths(cfg *config.Config, candidate string) []string {
+	if cfg == nil {
+		return nil
+	}
+	if !c.sourceNATBuilt {
+		c.sourceNATBuilt = true
+		c.sourceNATOwners = make(map[string][]string)
+		for _, rs := range cfg.Security.NAT.Source {
+			if rs == nil {
+				continue
+			}
+			seenInRS := make(map[string]struct{}, len(rs.Rules))
+			for _, rule := range rs.Rules {
+				c.sourceNATVisits++
+				if rule == nil {
+					continue
+				}
+				if _, dup := seenInRS[rule.Name]; dup {
+					continue
+				}
+				seenInRS[rule.Name] = struct{}{}
+				c.sourceNATOwners[rule.Name] = append(
+					c.sourceNATOwners[rule.Name],
+					"security nat source rule-set "+rs.Name+" rule "+rule.Name,
+				)
+			}
+		}
+	}
+	return c.sourceNATOwners[candidate]
+}
+
+func (c *completionAuthzCache) destNATRuleConfigPaths(cfg *config.Config, candidate string) []string {
+	if cfg == nil || cfg.Security.NAT.Destination == nil {
+		return nil
+	}
+	if !c.destNATBuilt {
+		c.destNATBuilt = true
+		c.destNATOwners = make(map[string][]string)
+		for _, rs := range cfg.Security.NAT.Destination.RuleSets {
+			if rs == nil {
+				continue
+			}
+			seenInRS := make(map[string]struct{}, len(rs.Rules))
+			for _, rule := range rs.Rules {
+				c.destNATVisits++
+				if rule == nil {
+					continue
+				}
+				if _, dup := seenInRS[rule.Name]; dup {
+					continue
+				}
+				seenInRS[rule.Name] = struct{}{}
+				c.destNATOwners[rule.Name] = append(
+					c.destNATOwners[rule.Name],
+					"security nat destination rule-set "+rs.Name+" rule "+rule.Name,
+				)
+			}
+		}
+	}
+	return c.destNATOwners[candidate]
+}
+
+func completeFromTreeWithDescAuthCached(
+	tree map[string]*Node,
+	words []string,
+	partial string,
+	cfg *config.Config,
+	confRules config.CompiledLoginRegexes,
+	confRestricted bool,
+	opRules config.CompiledLoginRegexes,
+	opRestricted bool,
+	cache *completionAuthzCache,
+) []Candidate {
+	if !confRestricted && !opRestricted {
+		return CompleteFromTreeWithDesc(tree, words, partial, cfg)
+	}
+	filter := func(node *Node, canonWords []string, candidate string) bool {
+		return operationalDynamicCandidateAllowedCached(
+			node, canonWords, candidate, cfg,
+			confRules, confRestricted,
+			opRules, opRestricted,
+			cache,
+		)
+	}
+	cands, _ := completeFromTreeWithDesc(tree, words, partial, cfg, false, false, false, filter)
+	return cands
+}
+
 func CompleteFromTreeWithDescAuth(
 	tree map[string]*Node,
 	words []string,
@@ -185,18 +282,13 @@ func CompleteFromTreeWithDescAuth(
 	opRules config.CompiledLoginRegexes,
 	opRestricted bool,
 ) []Candidate {
-	if !confRestricted && !opRestricted {
-		return CompleteFromTreeWithDesc(tree, words, partial, cfg)
-	}
-	filter := func(node *Node, canonWords []string, candidate string) bool {
-		return operationalDynamicCandidateAllowed(
-			node, canonWords, candidate, cfg,
-			confRules, confRestricted,
-			opRules, opRestricted,
-		)
-	}
-	cands, _ := completeFromTreeWithDesc(tree, words, partial, cfg, false, false, false, filter)
-	return cands
+	var cache completionAuthzCache
+	return completeFromTreeWithDescAuthCached(
+		tree, words, partial, cfg,
+		confRules, confRestricted,
+		opRules, opRestricted,
+		&cache,
+	)
 }
 
 // operationalDynamicCandidateAllowed adjudicates one dynamic completion
@@ -210,6 +302,25 @@ func operationalDynamicCandidateAllowed(
 	confRestricted bool,
 	opRules config.CompiledLoginRegexes,
 	opRestricted bool,
+) bool {
+	return operationalDynamicCandidateAllowedCached(
+		node, canonWords, candidate, cfg,
+		confRules, confRestricted,
+		opRules, opRestricted,
+		nil,
+	)
+}
+
+func operationalDynamicCandidateAllowedCached(
+	node *Node,
+	canonWords []string,
+	candidate string,
+	cfg *config.Config,
+	confRules config.CompiledLoginRegexes,
+	confRestricted bool,
+	opRules config.CompiledLoginRegexes,
+	opRestricted bool,
+	cache *completionAuthzCache,
 ) bool {
 	if opRestricted {
 		fullCmd := strings.Join(append(append([]string(nil), canonWords...), candidate), " ")
@@ -227,7 +338,7 @@ func operationalDynamicCandidateAllowed(
 	if kind == dynKindStatic {
 		return true
 	}
-	owningPaths, root, isBuiltin, ok := dynamicCandidateConfigPaths(cfg, kind, canonWords, candidate)
+	owningPaths, root, isBuiltin, ok := dynamicCandidateConfigPathsCached(cfg, kind, canonWords, candidate, cache)
 	if !ok {
 		return false
 	}
@@ -417,6 +528,16 @@ func dynamicCandidateConfigPaths(
 	canonWords []string,
 	candidate string,
 ) (owningPaths []string, root string, isBuiltin bool, ok bool) {
+	return dynamicCandidateConfigPathsCached(cfg, kind, canonWords, candidate, nil)
+}
+
+func dynamicCandidateConfigPathsCached(
+	cfg *config.Config,
+	kind dynamicCandidateKind,
+	canonWords []string,
+	candidate string,
+	cache *completionAuthzCache,
+) (owningPaths []string, root string, isBuiltin bool, ok bool) {
 	switch kind {
 	case dynKindZone:
 		return []string{config.ZoneConfigPath(cfg, candidate)}, "security zones", false, true
@@ -442,8 +563,14 @@ func dynamicCandidateConfigPaths(
 	case dynKindDestNATPool:
 		return []string{"security nat destination pool " + candidate}, "security nat", false, true
 	case dynKindSourceNATRule:
+		if cache != nil {
+			return cache.sourceNATRuleConfigPaths(cfg, candidate), "security nat", false, true
+		}
 		return sourceNATRuleConfigPaths(cfg, candidate), "security nat", false, true
 	case dynKindDestNATRule:
+		if cache != nil {
+			return cache.destNATRuleConfigPaths(cfg, candidate), "security nat", false, true
+		}
 		return destNATRuleConfigPaths(cfg, candidate), "security nat", false, true
 	case dynKindFirewallFilter:
 		return firewallFilterConfigPaths(cfg, candidate), "firewall", false, true

@@ -16,6 +16,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/psaab/xpf/pkg/config"
 )
@@ -1939,6 +1940,13 @@ func completeFromTreeWithDesc(tree map[string]*Node, words []string, partial str
 		dynamicFilled = false
 		if node.Options && node.Children != nil {
 			options = node.Children
+			if node.RequiresValue && (node.HasDynamic() || parentTyped) {
+				// #20656: an Options owner that also requires its own value
+				// (e.g. `show firewall filter <name> [effective|family ...]`)
+				// must fill that required value before exposing its option
+				// modifiers.
+				atOptionsLeaf = true
+			}
 			if rejectRepeatedOptions {
 				optionsNode = node
 				seenOptions = map[*Node]bool{node: true}
@@ -2294,18 +2302,28 @@ func PrintTreeHelp(header string, tree map[string]*Node, path ...string) {
 	WriteHelp(os.Stdout, HelpCandidates(current))
 }
 
-// CommonPrefix returns the longest shared prefix among the given strings.
+// CommonPrefix returns the longest full-rune shared prefix among the given
+// strings (#20841). Comparing rune-by-rune ensures candidates that share a
+// leading UTF-8 byte but diverge mid-rune (e.g. "café" vs "cafè") never yield
+// a truncated invalid byte sequence that turns into U+FFFD on completion.
 func CommonPrefix(items []string) string {
 	if len(items) == 0 {
 		return ""
 	}
 	prefix := items[0]
 	for _, s := range items[1:] {
-		for !strings.HasPrefix(s, prefix) {
-			prefix = prefix[:len(prefix)-1]
-			if prefix == "" {
-				return ""
+		n := 0
+		for n < len(prefix) && n < len(s) {
+			r1, w1 := utf8.DecodeRuneInString(prefix[n:])
+			r2, w2 := utf8.DecodeRuneInString(s[n:])
+			if r1 != r2 || w1 != w2 || (r1 == utf8.RuneError && w1 == 1 && prefix[n] != s[n]) {
+				break
 			}
+			n += w1
+		}
+		prefix = prefix[:n]
+		if prefix == "" {
+			return ""
 		}
 	}
 	return prefix

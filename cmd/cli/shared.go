@@ -137,7 +137,7 @@ func (c *ctl) dispatch(line string) error {
 // used to carry its own copy, and it drifted (#4968). Every filter reads to EOF
 // — which arrives when w is closed — so no early-return drain is needed to
 // unblock the writer.
-func (c *ctl) dispatchWithPipe(cmd, pipeType, pipeArg string) error {
+func (c *ctl) dispatchWithPipe(cmd, pipeType, pipeArg string) (retErr error) {
 	origStdout := os.Stdout
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -145,9 +145,10 @@ func (c *ctl) dispatchWithPipe(cmd, pipeType, pipeArg string) error {
 	}
 	os.Stdout = w
 
+	var filterErr error
 	done := make(chan struct{})
 	go func() {
-		cliterm.FilterStream(r, origStdout, pipeType, pipeArg)
+		filterErr = cliterm.FilterStream(r, origStdout, pipeType, pipeArg)
 		r.Close()
 		close(done)
 	}()
@@ -167,6 +168,9 @@ func (c *ctl) dispatchWithPipe(cmd, pipeType, pipeArg string) error {
 		w.Close()
 		os.Stdout = origStdout
 		<-done
+		if retErr == nil && filterErr != nil {
+			retErr = filterErr
+		}
 	}()
 
 	return c.dispatch(cmd)

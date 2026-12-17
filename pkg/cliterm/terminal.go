@@ -148,6 +148,27 @@ func ConfigureReadlineHistory(cfg *readline.Config) *readline.Config {
 	return cfg
 }
 
+// readPhysicalHistoryLines reads all non-empty trimmed lines from path in file
+// order without applying ReadHistorySeed's conservative recall filter (#20798).
+func readPhysicalHistoryLines(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read history file: %w", err)
+	}
+	var lines []string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return lines, nil
+}
+
 // ReadHistorySeed returns the persisted history lines from path in file order
 // (oldest first), skipping blank lines exactly as readline's own loader does.
 // A missing file is an empty seed, not an error: first-run has no history.
@@ -161,20 +182,9 @@ func ConfigureReadlineHistory(cfg *readline.Config) *readline.Config {
 // identifiers in recalled history; live-session recording still uses its
 // known cursor and is unchanged.
 func ReadHistorySeed(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
+	lines, err := readPhysicalHistoryLines(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("read history seed: %w", err)
-	}
-	var lines []string
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		lines = append(lines, line)
+		return nil, err
 	}
 	// Defense in depth: files written before cursor-aware history filtering
 	// (or hand-edited) may contain credentials. Track every cursor state
@@ -661,15 +671,20 @@ func RecordHistoryLineAt(editPath []string, path, line string) error {
 	// and history is advisory operator state, never a security boundary —
 	// the sensitive-line filter above is re-checked on the line actually
 	// submitted here, in-process, so a race can never write a credential.
-	seed, err := ReadHistorySeed(path)
+	// #20798: enforce the on-disk line cap against physical stored rows rather
+	// than the conservatively filtered recall seed. Benign context-dependent
+	// edits accepted by IsSensitiveHistoryLineAt (e.g. a GRE tunnel key) are
+	// omitted on ReadHistorySeed replay; counting only the filtered seed
+	// allowed physical rows to grow past maxPersistedHistoryLines.
+	lines, err := readPhysicalHistoryLines(path)
 	if err != nil {
 		return err
 	}
-	seed = append(seed, line)
-	if len(seed) > maxPersistedHistoryLines {
-		seed = seed[len(seed)-maxPersistedHistoryLines:]
+	lines = append(lines, line)
+	if len(lines) > maxPersistedHistoryLines {
+		lines = lines[len(lines)-maxPersistedHistoryLines:]
 		var b strings.Builder
-		for _, l := range seed {
+		for _, l := range lines {
 			b.WriteString(l + "\n")
 		}
 		// Rewrite atomically so a crash mid-write cannot leave a

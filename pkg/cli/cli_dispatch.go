@@ -208,7 +208,7 @@ func (c *CLI) dispatch(line string) error {
 // instead of being buffered whole with io.ReadAll first (#4731). At most one
 // line (match/except/find/no-more), a running tally (count), or an n-line ring
 // (last) is ever held, regardless of total output.
-func (c *CLI) dispatchWithPipe(cmd, pipeType, pipeArg string) error {
+func (c *CLI) dispatchWithPipe(cmd, pipeType, pipeArg string) (retErr error) {
 	origStdout := os.Stdout
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -225,9 +225,10 @@ func (c *CLI) dispatchWithPipe(cmd, pipeType, pipeArg string) error {
 	// to the real stdout, so output is consumed lazily instead of materialized
 	// up front. Every filter reads to EOF (which arrives when w is closed), so
 	// no early-return drain is needed to unblock the writer.
+	var filterErr error
 	done := make(chan struct{})
 	go func() {
-		filterStream(r, origStdout, pipeType, pipeArg)
+		filterErr = filterStream(r, origStdout, pipeType, pipeArg)
 		r.Close()
 		close(done)
 	}()
@@ -248,6 +249,9 @@ func (c *CLI) dispatchWithPipe(cmd, pipeType, pipeArg string) error {
 		os.Stdout = origStdout
 		c.pipeOrigStdout = prevPipeOrigStdout
 		<-done
+		if retErr == nil && filterErr != nil {
+			retErr = filterErr
+		}
 	}()
 
 	// #7172: the command the operator ran includes its pipe, and SplitPipe has
@@ -290,8 +294,8 @@ func (c *CLI) dispatchWithPipe(cmd, pipeType, pipeArg string) error {
 // This wrapper is kept deliberately: it preserves this package's call sites and
 // keeps the #4731 / #5037 / #5069 regression tests exercising the real code path
 // rather than being decommissioned by the move.
-func filterStream(src io.Reader, out io.Writer, pipeType, pipeArg string) {
-	cliterm.FilterStream(src, out, pipeType, pipeArg)
+func filterStream(src io.Reader, out io.Writer, pipeType, pipeArg string) error {
+	return cliterm.FilterStream(src, out, pipeType, pipeArg)
 }
 
 // maxTailLines is an ALIAS for the shared cap, not a second copy of the number.

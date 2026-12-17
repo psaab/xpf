@@ -545,33 +545,21 @@ func showTextForms(base, topic, filter string) ([]string, bool) {
 }
 
 // TestForwardingForms decodes `test-forwarding:interface=...,source-ip=...,destination-ip=...`
-// into canonical `test forwarding ...` command forms (#19579).
+// into canonical `test forwarding ...` command forms (#19579), delegating
+// structural selector decoding to cmdtree.DecodeTestForwardingTopicSelectors so
+// authorization and execution share one grammar (#20882).
 func TestForwardingForms(topic, base string) ([]string, bool) {
-	rest := strings.TrimPrefix(topic, "test-forwarding:")
-	if rest == "" {
+	rest, ok := strings.CutPrefix(topic, "test-forwarding:")
+	if !ok || rest == "" {
 		return nil, false
 	}
-	allowed := map[string]bool{
-		"interface":        true,
-		"source-ip":        true,
-		"destination-ip":   true,
-		"protocol":         true,
-		"source-port":      true,
-		"destination-port": true,
-		"application":      true,
-	}
-	seen := map[string]bool{}
-	var parts []string
-	for _, kv := range strings.Split(rest, ",") {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || !allowed[k] || v == "" || seen[k] || strings.ContainsAny(v, " \t\r\n") {
-			return nil, false
-		}
-		seen[k] = true
-		parts = append(parts, k, v)
-	}
-	if !seen["interface"] || !seen["source-ip"] || !seen["destination-ip"] {
+	decoded, err := cmdtree.DecodeTestForwardingTopicSelectors(rest)
+	if err != nil {
 		return nil, false
+	}
+	parts := make([]string, 0, len(decoded)*2)
+	for _, p := range decoded {
+		parts = append(parts, p.Key, p.Value)
 	}
 	full := base + " " + strings.Join(parts, " ")
 	return CanonicalForms(full, base)

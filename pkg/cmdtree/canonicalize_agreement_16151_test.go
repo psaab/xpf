@@ -56,7 +56,14 @@ func enumerateKeywordPaths16151(tree map[string]*Node) []keywordPath16151 {
 			path := append(append([]string(nil), prefix...), name)
 			out = append(out, keywordPath16151{path: path, level: level, node: level[name]})
 			if level[name].Children != nil {
-				walk(level[name].Children, path)
+				childPrefix := path
+				if level[name].Options && level[name].RequiresValue {
+					// #20656: an Options owner that requires its own value
+					// (e.g. `show firewall filter <name>`) exposes its option
+					// modifiers only after that value is supplied.
+					childPrefix = append(append([]string(nil), path...), "16151-value")
+				}
+				walk(level[name].Children, childPrefix)
 			}
 		}
 	}

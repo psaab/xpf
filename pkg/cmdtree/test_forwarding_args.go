@@ -92,34 +92,66 @@ func ParseTestForwardingArgs(args []string) (TestForwardingSpec, error) {
 	return spec, nil
 }
 
-// ParseTestForwardingTopic parses the comma-separated `k=v` payload of a gRPC
-// `test-forwarding:<rest>` ShowText topic using the exact same strict grammar
-// and protocol table as ParseTestForwardingArgs (#20372).
-func ParseTestForwardingTopic(rest string) (TestForwardingSpec, error) {
-	var spec TestForwardingSpec
-	var srcStr, dstStr, protoStr string
-	seen := make(map[string]bool, 7)
-	var pairs []string
+// TestForwardingSelectorPair is one ordered key=value selector decoded from a
+// `test-forwarding:<rest>` topic payload, preserving the original spelling
+// (#20882).
+type TestForwardingSelectorPair struct {
+	Key   string
+	Value string
+}
 
+// DecodeTestForwardingTopicSelectors decodes and structurally validates the
+// comma-separated `k=v` payload of a `test-forwarding:<rest>` ShowText topic.
+// It is the single shared selector grammar used by both ParseTestForwardingTopic
+// (execution) and argforms.TestForwardingForms (authorization form
+// reconstruction), so empty components (leading/internal/trailing commas),
+// duplicates, unknown keys, reserved characters, and missing mandatory
+// selectors produce identical decisions across both consumers (#20882).
+func DecodeTestForwardingTopicSelectors(rest string) ([]TestForwardingSelectorPair, error) {
+	if rest == "" {
+		return nil, fmt.Errorf("%s", TestForwardingUsage)
+	}
+	seen := make(map[string]bool, 7)
+	var out []TestForwardingSelectorPair
 	for _, kv := range strings.Split(rest, ",") {
 		if kv == "" {
-			continue
+			return nil, fmt.Errorf("invalid test-forwarding selector %q", kv)
 		}
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok || v == "" || seen[k] {
-			return TestForwardingSpec{}, fmt.Errorf("invalid test-forwarding selector %q", kv)
+			return nil, fmt.Errorf("invalid test-forwarding selector %q", kv)
 		}
 		if !isTestForwardingSelector(k) {
-			return TestForwardingSpec{}, fmt.Errorf("unknown test-forwarding selector %q", k)
+			return nil, fmt.Errorf("unknown test-forwarding selector %q", k)
 		}
 		if strings.ContainsAny(v, ",= \t\r\n") {
-			return TestForwardingSpec{}, fmt.Errorf("invalid value %q for selector %q", v, k)
+			return nil, fmt.Errorf("invalid value %q for selector %q", v, k)
 		}
 		seen[k] = true
-		if err := applyTestForwardingKV(&spec, &srcStr, &dstStr, &protoStr, k, v); err != nil {
+		out = append(out, TestForwardingSelectorPair{Key: k, Value: v})
+	}
+	if !seen["interface"] || !seen["source-ip"] || !seen["destination-ip"] {
+		return nil, fmt.Errorf("%s", TestForwardingUsage)
+	}
+	return out, nil
+}
+
+// ParseTestForwardingTopic parses the comma-separated `k=v` payload of a gRPC
+// `test-forwarding:<rest>` ShowText topic using the exact same strict grammar
+// and protocol table as ParseTestForwardingArgs (#20372, #20882).
+func ParseTestForwardingTopic(rest string) (TestForwardingSpec, error) {
+	decoded, err := DecodeTestForwardingTopicSelectors(rest)
+	if err != nil {
+		return TestForwardingSpec{}, err
+	}
+	var spec TestForwardingSpec
+	var srcStr, dstStr, protoStr string
+	pairs := make([]string, 0, len(decoded))
+	for _, p := range decoded {
+		if err := applyTestForwardingKV(&spec, &srcStr, &dstStr, &protoStr, p.Key, p.Value); err != nil {
 			return TestForwardingSpec{}, err
 		}
-		pairs = append(pairs, k+"="+v)
+		pairs = append(pairs, p.Key+"="+p.Value)
 	}
 	if err := finalizeTestForwardingSpec(&spec, srcStr, dstStr, protoStr); err != nil {
 		return TestForwardingSpec{}, err

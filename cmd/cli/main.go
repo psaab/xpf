@@ -562,8 +562,7 @@ func (c *ctl) handleCommit(args []string) error {
 		if len(args) < 2 {
 			return fmt.Errorf("usage: commit comment \"description\"")
 		}
-		desc := strings.Join(args[1:], " ")
-		desc = strings.Trim(desc, "\"'")
+		desc := cliterm.StripSurroundingQuotes(strings.Join(args[1:], " "))
 		resp, err := c.client.Commit(c.ctx(), &pb.CommitRequest{Comment: desc})
 		if err != nil {
 			return fmt.Errorf("commit failed: %w", err)
