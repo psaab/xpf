@@ -142,6 +142,52 @@ def score_rust_cargo_outputs(runs, target_pattern, *, timed_out=False):
     return "ESCAPED", [], []
 
 
+def _parse_python_unittest_verbose(out):
+    """Extract observed executed and skipped test names from `unittest -v` output (#20913).
+
+    Handles both single-line (`test_x (mod.Cls.test_x) ... ok`) and multi-line
+    docstring (`test_x (mod.Cls.test_x)\\nDocstring ... ok`) records. Names are
+    normalized to `Cls.test_x` (last two dot-separated components) to match
+    `FAIL:`/`ERROR:` headings and `expect_test`.
+    """
+    executed = set()
+    skipped = set()
+    pending_name = None
+    re_single = re.compile(
+        r"^\w+ \(([\w.]+)\) \.\.\. (ok|FAIL|ERROR|skipped\b.*|expected failure|unexpected success)\s*$"
+    )
+    re_header = re.compile(r"^\w+ \(([\w.]+)\)\s*$")
+    re_doc_outcome = re.compile(
+        r"^.* \.\.\. (ok|FAIL|ERROR|skipped\b.*|expected failure|unexpected success)\s*$"
+    )
+
+    def _record(qual, outcome):
+        short = ".".join(qual.split(".")[-2:])
+        if outcome.startswith("skipped"):
+            skipped.add(short)
+        else:
+            executed.add(short)
+
+    for line in out.splitlines():
+        m = re_single.match(line)
+        if m:
+            _record(m.group(1), m.group(2))
+            pending_name = None
+            continue
+        if pending_name is not None:
+            dm = re_doc_outcome.match(line)
+            if dm:
+                _record(pending_name, dm.group(1))
+                pending_name = None
+                continue
+        hm = re_header.match(line)
+        if hm:
+            pending_name = hm.group(1)
+        else:
+            pending_name = None
+    return executed, skipped
+
+
 def score_python_unittest_output(
     stdout,
     stderr,
@@ -162,17 +208,31 @@ def score_python_unittest_output(
         ".".join(q.split(".")[-2:])
         for q in re.findall(r"^(?:FAIL|ERROR): \w+ \(([\w.]+)\)", out, re.M)
     })
-    if "_FailedTest" in out or ran < min_tests:
-        return f"VOID(ran={ran} or load failure)", failed, ran
+    observed_executed, observed_skipped = _parse_python_unittest_verbose(out)
+    observed_executed.update(failed)
+    skip_m = re.search(r"^(?:OK|FAILED) \([^)]*skipped=(\d+)[^)]*\)", out, re.M)
+    summary_skipped = int(skip_m.group(1)) if skip_m else 0
+    skipped_count = max(summary_skipped, len(observed_skipped))
+    executed_count = max(0, ran - skipped_count)
+    if "_FailedTest" in out or executed_count < min_tests:
+        return (
+            f"VOID(executed={executed_count} ran={ran} skipped={skipped_count} or load failure)",
+            failed,
+            executed_count,
+        )
     if returncode != 0 and not failed:
-        return "VOID(crash: nonzero exit without test failure)", [], ran
+        return "VOID(crash: nonzero exit without test failure)", [], executed_count
     if expect_test is not None:
+        if expect_test in observed_skipped:
+            return f"VOID(target cell skipped: {expect_test})", failed, executed_count
         if expect_test in failed:
-            return "KILLED", failed, ran
+            return "KILLED", failed, executed_count
+        if expect_test not in observed_executed:
+            return f"VOID(target cell did not execute: {expect_test})", failed, executed_count
         if failed:
-            return f"ESCAPED(other tests failed: {' '.join(failed)})", failed, ran
-        return "ESCAPED", [], ran
-    return ("KILLED" if failed else "ESCAPED"), failed, ran
+            return f"ESCAPED(other tests failed: {' '.join(failed)})", failed, executed_count
+        return "ESCAPED", [], executed_count
+    return ("KILLED" if failed else "ESCAPED"), failed, executed_count
 
 
 def aggregate_final_verdict(verdicts):

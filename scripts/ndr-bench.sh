@@ -1605,6 +1605,56 @@ EOF
 		fail=1
 	fi
 
+	# 25. #20897: unrounded convergence test must not round [4899998, 5000000]
+	#     (span 2.00004% > 2%) down to 2.0000% and declare convergence.
+	#     With a 2-probe budget (ceiling=5000000 lossy, floor=4899998 clean),
+	#     stop_reason must be iteration-limit and converged=false; at the exact
+	#     2% bound [4900000, 5000000] it converges; with a 3-probe budget it
+	#     must probe the midpoint 4949999.
+	cat >"$tmp/sink_thresh.sh" <<'EOF'
+#!/usr/bin/env bash
+tmp=$1; thresh=$2; shift 2
+pps=$(cat "$tmp/probe25" 2>/dev/null || echo 0)
+if [ "$pps" -le "$thresh" ]; then
+	printf '{"recvPackets":%d,"validPackets":%d,"dup":0,"corrupt":0,"loss":0,"sinkDrops":0}\n' "$pps" "$pps"
+else
+	v=$((pps - 10)); [ "$v" -lt 0 ] && v=0
+	printf '{"recvPackets":%d,"validPackets":%d,"dup":0,"corrupt":0,"loss":10,"sinkDrops":0}\n' "$v" "$v"
+fi
+EOF
+	chmod +x "$tmp/sink_thresh.sh"
+	cat >"$tmp/gen_rec25.sh" <<'EOF'
+#!/usr/bin/env bash
+tmp=$1; shift; pps=0
+while [ $# -gt 0 ]; do case $1 in -pps) pps=$2; shift 2;; *) shift;; esac; done
+printf '%s\n' "$pps" >"$tmp/probe25.tmp" && mv "$tmp/probe25.tmp" "$tmp/probe25"
+printf '{"size":"64","sentPackets":%d,"seconds":1}\n' "$pps"
+EOF
+	chmod +x "$tmp/gen_rec25.sh"
+	"$self" \
+		--sink "$tmp/sink_thresh.sh $tmp 4899998 -json" \
+		--gen  "$tmp/gen_rec25.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --min 4899998 --max 5000000 --precision 2 --max-iterations 2 --settle 0 \
+		--json-out "$tmp/out25a.json" --quiet
+	"$self" \
+		--sink "$tmp/sink_thresh.sh $tmp 4900000 -json" \
+		--gen  "$tmp/gen_rec25.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --min 4900000 --max 5000000 --precision 2 --max-iterations 2 --settle 0 \
+		--json-out "$tmp/out25b.json" --quiet
+	"$self" \
+		--sink "$tmp/sink_thresh.sh $tmp 4899998 -json" \
+		--gen  "$tmp/gen_rec25.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --min 4899998 --max 5000000 --precision 2 --max-iterations 3 --settle 0 \
+		--json-out "$tmp/out25c.json" --quiet
+	if jq -e '.results[0] | .converged == false and .stop_reason == "iteration-limit"' "$tmp/out25a.json" >/dev/null \
+		&& jq -e '.results[0] | .converged == true and .stop_reason == "converged"' "$tmp/out25b.json" >/dev/null \
+		&& jq -e '.results[0] | (.probes | any(.pps == 4949999)) and .converged == true' "$tmp/out25c.json" >/dev/null; then
+		printf "PASS  %-42s 4899998!=conv 4900000=conv mid=4949999\n" "Y16 unrounded convergence (#20897)"
+	else
+		echo "FAIL  Y16 convergence check failed: a=$(jq -c '.results[0]|{converged,stop_reason}' "$tmp/out25a.json") b=$(jq -c '.results[0]|{converged,stop_reason}' "$tmp/out25b.json") c=$(jq -c '.results[0]|{converged,stop_reason,pps:[.probes[].pps]}' "$tmp/out25c.json")" >&2
+		fail=1
+	fi
+
 	if [ "$fail" -eq 0 ]; then
 		echo "ndr-bench selftest: ALL CHECKS PASSED"
 	else
@@ -2163,14 +2213,20 @@ run_search() {
 		esac
 	fi
 
+	# Exact unrounded bracket convergence test (#20897): (hi - lo) * 100 <= precision * hi.
+	# Reserve %.4f strictly for display so borderline intervals like [4899998, 5000000]
+	# (2.00004% > 2%) are never rounded down into false convergence.
+	ndr_bracket_converged() {
+		awk -v l="$1" -v h="$2" -v p="$3" 'BEGIN{print ((h - l) * 100.0 <= p * h) ? 1 : 0}'
+	}
+
 	if [ "$floor_failed" = "false" ] && [ "$ceiling_met" = "false" ]; then
 		while [ "$iter" -lt "$MAX_ITERATIONS" ]; do
-			local span done_yet mid
+			local done_yet mid
 			if [ "$hi" -le "$lo" ] || [ "$hi" -le 0 ]; then
 				break
 			fi
-			span=$(awk -v h="$hi" -v l="$lo" 'BEGIN{printf "%.4f", (h-l)*100.0/h}')
-			done_yet=$(awk -v s="$span" -v p="$PRECISION" 'BEGIN{print (s <= p) ? 1 : 0}')
+			done_yet=$(ndr_bracket_converged "$lo" "$hi" "$PRECISION")
 			[ "$done_yet" = "1" ] && break
 			mid=$(( (lo + hi) / 2 ))
 			[ "$mid" -le "$lo" ] && break
@@ -2210,9 +2266,7 @@ run_search() {
 	if [ "$hi" -le "$lo" ] || [ "$hi" -le 0 ] || [ $(( (lo + hi) / 2 )) -le "$lo" ]; then
 		bracket_met=true
 	else
-		local final_span
-		final_span=$(awk -v h="$hi" -v l="$lo" 'BEGIN{printf "%.4f", (h-l)*100.0/h}')
-		if [ "$(awk -v s="$final_span" -v p="$PRECISION" 'BEGIN{print (s <= p) ? 1 : 0}')" = "1" ]; then
+		if [ "$(ndr_bracket_converged "$lo" "$hi" "$PRECISION")" = "1" ]; then
 			bracket_met=true
 		fi
 	fi

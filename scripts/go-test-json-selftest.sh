@@ -1138,5 +1138,80 @@ case "$out" in
 esac
 rm -rf "$SG"
 
+# #20902: reader (tail) and observer (awk) errors in the timeout-check pipeline
+# must exit 2 (observer error) instead of falling through to rc[0] == 0, while
+# preserving FAIL(1) if host state changed.
+OBS=$(mktemp -d "${TMPDIR:-/tmp}/gtj-obs-20902.XXXXXX")
+mkdir -p "$OBS/bin_tail" "$OBS/bin_awk"
+cat > "$OBS/ok_json" <<'EOT'
+#!/usr/bin/env bash
+printf '{"Action":"output","Package":"fake/obs","Output":"PASS\\n"}\n{"Action":"pass","Package":"fake/obs"}\n'
+exit 0
+EOT
+chmod +x "$OBS/ok_json"
+cat > "$OBS/ok_txt" <<'EOT'
+#!/usr/bin/env bash
+printf 'ok  \tfake/obs\t0.001s\n'
+exit 0
+EOT
+chmod +x "$OBS/ok_txt"
+real_tail=$(command -v tail)
+real_awk=$(command -v awk)
+cat > "$OBS/bin_tail/tail" <<EOT
+#!/usr/bin/env bash
+case "\$*" in
+  *"obs.json"*)
+    echo "simulated tail readback failure" >&2
+    exit 1
+    ;;
+esac
+exec "$real_tail" "\$@"
+EOT
+chmod +x "$OBS/bin_tail/tail"
+cat > "$OBS/bin_awk/awk" <<EOT
+#!/usr/bin/env bash
+case "\$*" in
+  *"go-timeout-watch.awk"*)
+    cat >/dev/null
+    echo "simulated watcher failure" >&2
+    exit 2
+    ;;
+esac
+exec "$real_awk" "\$@"
+EOT
+chmod +x "$OBS/bin_awk/awk"
+
+jf="$OBS/obs.json"; : > "$jf"
+out=$(PATH="$OBS/bin_tail:$PATH" bash "$here/go-test-json.sh" "$jf" "$OBS/ok_json" ./... 2>&1); rc=$?
+check "#20902 JSON path: tail readback failure exits 2 (observer error)" "$rc" "2"
+case "$out" in
+*"observer error: tail failed"*) ok "#20902 JSON path: tail readback error reported" ;;
+*) bad "#20902 JSON path: expected tail observer error, got: $out" ;;
+esac
+
+jf2="$OBS/obs2.json"; : > "$jf2"
+out=$(PATH="$OBS/bin_awk:$PATH" bash "$here/go-test-json.sh" "$jf2" "$OBS/ok_json" ./... 2>&1); rc=$?
+check "#20902 JSON path: watcher exit 2 fails closed with exit 2" "$rc" "2"
+case "$out" in
+*"observer error: timeout watcher failed on "*"(rc=2)"*) ok "#20902 JSON path: watcher exit 2 reported" ;;
+*) bad "#20902 JSON path: expected watcher observer error, got: $out" ;;
+esac
+
+out=$(PATH="$OBS/bin_awk:$PATH" bash "$here/go-test-json.sh" "" "$OBS/ok_txt" ./... 2>&1); rc=$?
+check "#20902 text path: watcher exit 2 fails closed with exit 2" "$rc" "2"
+case "$out" in
+*"observer error: timeout watcher failed (rc=2)"*) ok "#20902 text path: watcher exit 2 reported" ;;
+*) bad "#20902 text path: expected text watcher observer error, got: $out" ;;
+esac
+
+out=$(PATH="$OBS/bin_awk:$PATH" bash "$here/go-test-watch.sh" "$OBS/ok_txt" ./... 2>&1); rc=$?
+check "#20902 go-test-watch.sh: watcher exit 2 fails closed with exit 2" "$rc" "2"
+case "$out" in
+*"observer error: timeout watcher failed (rc=2)"*) ok "#20902 go-test-watch.sh: watcher exit 2 reported" ;;
+*) bad "#20902 go-test-watch.sh: expected watch observer error, got: $out" ;;
+esac
+
+rm -rf "$OBS"
+
 printf '\ngo-test-json-selftest: passed=%d failed=%d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

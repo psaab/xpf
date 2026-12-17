@@ -177,7 +177,13 @@ class TestMutateScoreLib(unittest.TestCase):
 
         # Python unittest scorer: 9551
         mod9551 = _load_script("mutate-9551.py")
-        collateral_py = "FAIL: test_other (scripts.test_foo.Cls.test_other)\nRan 60 tests in 0.1s\nFAILED (failures=1)\n"
+        collateral_py = (
+            "test_target (scripts.test_foo.Cls.test_target) ... ok\n"
+            "test_other (scripts.test_foo.Cls.test_other) ... FAIL\n"
+            "FAIL: test_other (scripts.test_foo.Cls.test_other)\n"
+            "Ran 60 tests in 0.1s\n"
+            "FAILED (failures=1)\n"
+        )
         cp = subprocess.CompletedProcess(["python3"], 1, "", collateral_py)
         with mock.patch.object(mod9551.subprocess, "run", return_value=cp):
             v, _, _ = mod9551.run_cells(expect_test="Cls.test_target")
@@ -188,6 +194,51 @@ class TestMutateScoreLib(unittest.TestCase):
         with mock.patch.object(mod9551.subprocess, "run", return_value=cp):
             v, _, _ = mod9551.run_cells(expect_test="Cls.test_target")
         self.assertTrue(v.startswith("VOID(crash"), v)
+
+        # #20913: skipped or absent target cells and under-min executed count must VOID.
+        skipped_target_py = (
+            "test_target (scripts.test_foo.Cls.test_target) ... skipped 'env missing'\n"
+            "Ran 60 tests in 0.1s\n"
+            "OK (skipped=1)\n"
+        )
+        v, _, executed = lib.score_python_unittest_output(
+            "", skipped_target_py, 0, expect_test="Cls.test_target", min_tests=50
+        )
+        self.assertTrue(v.startswith("VOID(target cell skipped"), v)
+        self.assertEqual(executed, 59)
+
+        absent_target_py = (
+            "test_other (scripts.test_foo.Cls.test_other) ... ok\n"
+            "Ran 60 tests in 0.1s\n"
+            "OK\n"
+        )
+        v, _, _ = lib.score_python_unittest_output(
+            "", absent_target_py, 0, expect_test="Cls.test_target", min_tests=50
+        )
+        self.assertTrue(v.startswith("VOID(target cell did not execute"), v)
+
+        many_skips_py = (
+            "test_target (scripts.test_foo.Cls.test_target) ... ok\n"
+            "Ran 60 tests in 0.1s\n"
+            "OK (skipped=20)\n"
+        )
+        v, _, executed = lib.score_python_unittest_output(
+            "", many_skips_py, 0, expect_test="Cls.test_target", min_tests=50
+        )
+        self.assertTrue(v.startswith("VOID(executed=40"), v)
+        self.assertEqual(executed, 40)
+
+        observed_pass_py = (
+            "test_target (scripts.test_foo.Cls.test_target)\n"
+            "Docstring description ... ok\n"
+            "Ran 60 tests in 0.1s\n"
+            "OK\n"
+        )
+        v, _, executed = lib.score_python_unittest_output(
+            "", observed_pass_py, 0, expect_test="Cls.test_target", min_tests=50
+        )
+        self.assertEqual(v, "ESCAPED")
+        self.assertEqual(executed, 60)
 
 
 if __name__ == "__main__":

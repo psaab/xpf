@@ -913,24 +913,42 @@ if [ -f "$spec_19110" ]; then
 			[ "$p_label" = "M13-Compile-skips-refresh" ] && m13_old="$p_old"
 		fi
 	done < "$spec_19110"
-	ck "19110.tsv parses all 79 rows with non-empty target (#19572)" \
-		"79|0" "$r19110_total|$r19110_missing_target"
-	ck "19110.tsv yields all 7 empty-new deletion rows without shifting target into new (#19572)" \
-		"7" "$r19110_empty_new"
+	ck "19110.tsv parses all 81 rows with non-empty target (#19572)" \
+		"81|0" "$r19110_total|$r19110_missing_target"
+	ck "19110.tsv yields all 9 empty-new deletion rows without shifting target into new (#19572)" \
+		"9" "$r19110_empty_new"
 	ck "19110.tsv M13 old anchor preserves escaped \\t and \\n verbatim (#19572)" \
 		'\tm.refreshGenericDataMembers(cfg)\n' "$m13_old"
 	want_19110_del="$(cat <<'EOF'
 M13-Compile-skips-refresh|pkg/dataplane/userspace/manager_compile.go|TestCompileRefreshesGenericDataMembersAfterTheAttach19110|
 M15-mapper-loses-blocker|pkg/dataplane/userspace/manager_ha.go|TestGenericDataMemberBlocksTakeoverWhilePeerAlive19110|
 M16-occupied-falls-back-to-generic|pkg/dataplane/loader.go|TestPersistentOccupancyFailsWithoutGenericFallback19110|
-R15-disabled-member-blocks-under-a-stale-verdict|pkg/dataplane/userspace/missing_data_member_19110.go|TestMissingDataMemberDisabledMemberIsNotABlocker19110|under a stale verdict
-R19-status-loop-never-observes|pkg/dataplane/userspace/process_status.go|TestStatusLoopObservesAfterUnlock19110|does not call
+R15-disabled-member-blocks-under-a-stale-verdict|pkg/dataplane/userspace/member_shim_verdict_19140.go|TestMissingDataMemberDisabledMemberIsNotABlocker19110|under a stale verdict
+R19-status-loop-never-observes|pkg/dataplane/userspace/missing_data_member_19110.go|TestStatusLoopObservesAfterUnlock19110|does not call
+R19-status-loop-never-observes|pkg/dataplane/userspace/missing_data_member_19110.go|TestStatusLoopObservesAfterUnlock19110|does not call
+R27-refresh-never-bumps-the-generation|pkg/dataplane/userspace/manager_link_refresh.go|TestMissingDataMemberReplacedDeviceDropsTheExemption19110|within the freshness window
 R27-refresh-never-bumps-the-generation|pkg/dataplane/userspace/manager_link_refresh.go|TestMissingDataMemberReplacedDeviceDropsTheExemption19110|within the freshness window
 R33-compile-records-no-baseline|pkg/dataplane/userspace/generic_data_member_19110.go|TestMissingDataMemberUnrelatedLinkEventKeepsTheExemption19110|unrelated link event
 EOF
 )"
-	ck "19110.tsv all 7 empty-new rows preserve exact file, target, and expect (#19572)" \
+	ck "19110.tsv all 9 empty-new rows preserve exact file, target, and expect (#19572)" \
 		"$want_19110_del" "${r19110_summary%$'\n'}"
+	# #20862: ordered unique-anchor preflight across all 74 grouped labels (incl. M2 multi-edit)
+	# plus negative control with a planted stale R1 signature.
+	preflight_out=$(python3 "$here/../test/mutants/run_focused.py" --preflight --src "$here/.." --spec "$spec_19110" 2>&1)
+	preflight_rc=$?
+	ck "19110.tsv ordered unique-anchor preflight passes on live tree (#20862)" "0" "$preflight_rc"
+	sed 's/missingDataMemberReasonsForRGLocked(peerAlive, rgID)/missingDataMemberReasonsLocked(peerAlive)/' \
+		"$spec_19110" > "$W/stale-r1.tsv"
+	stale_out=$(python3 "$here/../test/mutants/run_focused.py" --preflight --src "$here/.." --spec "$W/stale-r1.tsv" 2>&1)
+	stale_rc=$?
+	ck "19110.tsv preflight rejects planted stale R1 row (#20862)" "1" "$stale_rc"
+	case "$stale_out" in
+		*"R1-readiness-ignores-a-missing-member"*)
+			ck "19110.tsv preflight names failed R1 row (#20862)" "1" "1" ;;
+		*)
+			ck "19110.tsv preflight names failed R1 row (#20862)" "contains R1" "$stale_out" ;;
+	esac
 else
 	echo "  FAIL test/mutants/19110.tsv missing at $spec_19110"
 	fails=$((fails + 1))

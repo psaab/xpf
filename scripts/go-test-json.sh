@@ -91,6 +91,20 @@ exit_void_unless_state_changed() {
 	esac
 }
 
+exit_observer_error() {
+	local detail=$1
+	case $(testguard_state_verdict "/proc/self/fd/$state_rfd") in
+	state-changed)
+		echo "go-test-json.sh: FAIL: $detail AND production state changed on the host; that is a FAIL (1) (#19090/#20902)" >&2
+		exit 1
+		;;
+	*)
+		echo "go-test-json.sh: observer error: $detail; cannot tell whether a package timed out (#20902)" >&2
+		exit 2
+		;;
+	esac
+}
+
 if [ -z "$json" ]; then
 	# -json in GOFLAGS silently switches this path to JSON, which the
 	# text-mode timeout watcher cannot recognize. Pin the gate's intended
@@ -101,6 +115,8 @@ if [ -z "$json" ]; then
 	rc=("${PIPESTATUS[@]}")
 	if [ "${rc[1]}" -eq 3 ]; then
 		exit_void_unless_state_changed
+	elif [ "${rc[1]}" -ne 0 ]; then
+		exit_observer_error "timeout watcher failed (rc=${rc[1]})"
 	fi
 	exit "${rc[0]}"
 fi
@@ -182,11 +198,15 @@ tail -c +"$((off + 1))" "$json" |
 	' |
 	awk -v TAGGED=1 -v SCOPED=1 -f "$here/go-timeout-watch.awk"
 wrc=("${PIPESTATUS[@]}")
+if [ "${wrc[0]}" -ne 0 ]; then
+	exit_observer_error "tail failed reading $json for timeout check (rc=${wrc[0]})"
+fi
 if [ "${wrc[1]}" -ne 0 ]; then
-	echo "go-test-json.sh: jq failed reading $json for the timeout check (rc=${wrc[1]}); cannot tell whether a package timed out" >&2
-	exit 2
+	exit_observer_error "jq failed reading $json for timeout check (rc=${wrc[1]})"
 fi
 if [ "${wrc[2]}" -eq 3 ]; then
 	exit_void_unless_state_changed
+elif [ "${wrc[2]}" -ne 0 ]; then
+	exit_observer_error "timeout watcher failed on $json (rc=${wrc[2]})"
 fi
 exit "${rc[0]}"

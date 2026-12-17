@@ -41,11 +41,26 @@ exit_void_unless_state_changed() {
 		;;
 	esac
 }
+exit_observer_error() {
+	local detail=$1
+	case $(testguard_state_verdict "/proc/self/fd/$state_rfd") in
+	state-changed)
+		echo "go-test-watch.sh: FAIL: $detail AND production state changed on the host; that is a FAIL (1) (#19090/#20902)" >&2
+		exit 1
+		;;
+	*)
+		echo "go-test-watch.sh: observer error: $detail; cannot tell whether a package timed out (#20902)" >&2
+		exit 2
+		;;
+	esac
+}
 # -json in GOFLAGS changes go's stdout format, so pin the text output this
 # watcher consumes. `go test` accepts this flag after packages and args.
 "$here/testguard-run.sh" "$@" -json=false {state_rfd}<&- | awk -f "$here/go-timeout-watch.awk"
 rc=("${PIPESTATUS[@]}")
 if [ "${rc[1]}" -eq 3 ]; then
 	exit_void_unless_state_changed
+elif [ "${rc[1]}" -ne 0 ]; then
+	exit_observer_error "timeout watcher failed (rc=${rc[1]})"
 fi
 exit "${rc[0]}"
