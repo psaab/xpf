@@ -179,9 +179,14 @@ type sender struct {
 	// leaving it "active" while it silently sends nothing.
 	sendDead atomic.Bool
 	// consecutiveSendFailures counts back-to-back ENODEV/ENXIO sendRA
-	// failures; any successful RA resets it. Owner-only (sendRA runs on the
-	// owner goroutine, and tests driving it hold no manager lock).
-	consecutiveSendFailures int
+	// failures; any successful RA resets it. Atomic so tests that drive
+	// sendRA() directly alongside a live startup burst stay race-free (#15214).
+	consecutiveSendFailures atomic.Int32
+	// macRefreshPending records refresh debt after a failed burst interface
+	// lookup (#20711). While true, subsequent periodic and solicitation sends
+	// retry interfaceByNameFn before building an RA and suppress stale SLLA
+	// options if the lookup still fails.
+	macRefreshPending atomic.Bool
 	// pref64LifetimeWarned limits the fallback-lifetime saturation warning to
 	// one per sender.
 	pref64LifetimeWarned atomic.Bool
@@ -491,13 +496,33 @@ func (s *sender) draining() bool { return s.mode.Load() != int32(modeNone) }
 // a known-stale SLLA (advertising a stale MAC is worse than sending nothing —
 // host NUD and the next successful refresh recover neighbor state).
 func (s *sender) refreshInterfaceForBurst() bool {
+	if s.sendDead.Load() {
+		return false
+	}
 	iface, err := interfaceByNameFn(s.iface.Name)
 	if err != nil {
+		s.macRefreshPending.Store(true)
 		slog.Warn("ra: failed to refresh interface before burst; skipping burst to avoid advertising a stale source link-layer address",
 			"interface", s.iface.Name, "err", err)
 		return false
 	}
+	oldIndex := 0
+	if s.iface != nil {
+		oldIndex = s.iface.Index
+	}
+	// #20711: if the interface was recreated with a new ifindex while a live
+	// NDP socket is bound to the old ifindex, keep s.iface and refresh debt
+	// untouched and mark the sender dead so Manager.HasDeadSenders() triggers
+	// a reopen on the new netdev instead of writing on the stale socket.
+	if s.conn != nil && oldIndex != 0 && iface.Index != oldIndex {
+		slog.Warn("ra: interface ifindex changed during refresh; marking sender dead for manager reopen",
+			"interface", s.iface.Name, "old_ifindex", oldIndex, "new_ifindex", iface.Index)
+		s.macRefreshPending.Store(true)
+		s.sendDead.Store(true)
+		return false
+	}
 	s.iface = iface
+	s.macRefreshPending.Store(false)
 	return true
 }
 
@@ -791,6 +816,14 @@ func (s *sender) setLastRA(t time.Time) {
 // sendRA sends a normal Router Advertisement to all-nodes multicast (ff02::1).
 // Owner-only.
 func (s *sender) sendRA() {
+	if s.sendDead.Load() {
+		return
+	}
+	if s.macRefreshPending.Load() {
+		if !s.refreshInterfaceForBurst() && s.sendDead.Load() {
+			return
+		}
+	}
 	ra := s.buildRA()
 	allNodes := netip.MustParseAddr("ff02::1")
 	s.conn.SetWriteDeadline(time.Now().Add(writeDeadline))
@@ -802,14 +835,13 @@ func (s *sender) sendRA() {
 		// the #6793 rebuild instead of reporting it "active" forever. Any
 		// other error is transient and leaves the sender alive.
 		if isDeviceGone(err) {
-			s.consecutiveSendFailures++
-			if s.consecutiveSendFailures >= maxConsecutiveDeviceGoneFailures {
+			if s.consecutiveSendFailures.Add(1) >= maxConsecutiveDeviceGoneFailures {
 				s.sendDead.Store(true)
 			}
 		}
 		return
 	}
-	s.consecutiveSendFailures = 0
+	s.consecutiveSendFailures.Store(0)
 	s.setLastRA(time.Now())
 	slog.Debug("ra: sent RA", "interface", s.cfg.Interface)
 }
@@ -900,10 +932,14 @@ func (s *sender) buildRA() *ndp.RouterAdvertisement {
 	}
 
 	// Source link-layer address (includes RETH virtual MAC).
-	ra.Options = append(ra.Options, &ndp.LinkLayerAddress{
-		Direction: ndp.Source,
-		Addr:      s.iface.HardwareAddr,
-	})
+	// #20711: suppress the cached SLLA option while a refresh is still pending
+	// so a failed burst refresh never advertises a stale MAC on later sends.
+	if !s.macRefreshPending.Load() && len(s.iface.HardwareAddr) > 0 {
+		ra.Options = append(ra.Options, &ndp.LinkLayerAddress{
+			Direction: ndp.Source,
+			Addr:      s.iface.HardwareAddr,
+		})
+	}
 
 	// Prefix Information options.
 	for _, pfx := range s.cfg.Prefixes {

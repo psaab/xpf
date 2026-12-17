@@ -55,6 +55,73 @@ type pendingConflict struct {
 	loggedRaise  bool
 }
 
+type pendingTransition struct {
+	link   Link
+	raised bool
+	detail string
+}
+
+func (m *Monitor) unarmedLinkNameLocked(parent string) string {
+	for _, u := range m.unarmed {
+		if u.link.Parent == parent {
+			return u.link.Name
+		}
+	}
+	return ""
+}
+
+// prunePendingConflictsLocked expires unarmed pending peer-MAC conflict
+// evidence older than AlarmHold using one shared age rule for observation,
+// status reads, and arming merges (#20821). Returned clear transitions must be
+// delivered outside m.mu.
+func (m *Monitor) prunePendingConflictsLocked(now time.Time) []pendingTransition {
+	if len(m.pendingConflicts) == 0 {
+		return nil
+	}
+	var clears []pendingTransition
+	for parent, pc := range m.pendingConflicts {
+		for key, rec := range pc.sources {
+			if now.Sub(rec.lastSeen) > AlarmHold {
+				delete(pc.sources, key)
+			}
+		}
+		if pc.overflow > 0 && now.Sub(pc.overflowLast) > AlarmHold {
+			pc.overflow = 0
+			pc.overflowLast = time.Time{}
+		}
+		if len(pc.sources) == 0 && pc.overflow == 0 {
+			delete(m.pendingConflicts, parent)
+			if pc.loggedRaise {
+				clears = append(clears, pendingTransition{
+					link: Link{
+						Name:    m.unarmedLinkNameLocked(parent),
+						Parent:  parent,
+						PeerMAC: pc.pinnedMAC,
+					},
+					raised: false,
+					detail: ClearConflictHoldExpired,
+				})
+			}
+		}
+	}
+	sort.Slice(clears, func(i, j int) bool {
+		if clears[i].link.Parent != clears[j].link.Parent {
+			return clears[i].link.Parent < clears[j].link.Parent
+		}
+		return clears[i].link.Name < clears[j].link.Name
+	})
+	return clears
+}
+
+func emitPendingTransitions(cb func(Link, bool, string), transitions []pendingTransition) {
+	if cb == nil {
+		return
+	}
+	for _, tr := range transitions {
+		cb(tr.link, tr.raised, tr.detail)
+	}
+}
+
 type monitored struct {
 	link    Link
 	tracker *Tracker
@@ -209,6 +276,8 @@ func (m *Monitor) Update(links []Link) {
 
 	m.mu.Lock()
 	now := m.now()
+	expiredPending := m.prunePendingConflictsLocked(now)
+	cb := m.transition
 	preserved := map[string]struct{}{}
 	for key, mon := range m.running {
 		if _, ok := want[key]; ok {
@@ -289,6 +358,7 @@ func (m *Monitor) Update(links []Link) {
 		}
 	}
 	m.mu.Unlock()
+	emitPendingTransitions(cb, expiredPending)
 
 	for _, e := range edges {
 		if e.unresolved {
@@ -463,10 +533,13 @@ func (m *Monitor) ObservePeerMACConflict(parent, peerIP string, pinnedMAC, compe
 	if m.pendingConflicts == nil {
 		m.pendingConflicts = map[string]*pendingConflict{}
 	}
+	expiredPending := m.prunePendingConflictsLocked(now)
 	pc, ok := m.pendingConflicts[parent]
 	if !ok {
 		if len(m.pendingConflicts) >= maxTrackedMACs {
+			cb := m.transition
 			m.mu.Unlock()
+			emitPendingTransitions(cb, expiredPending)
 			return
 		}
 		pc = &pendingConflict{
@@ -498,18 +571,13 @@ func (m *Monitor) ObservePeerMACConflict(parent, peerIP string, pinnedMAC, compe
 	var summary string
 	if fire {
 		pc.loggedRaise = true
-		linkName := ""
-		for _, u := range m.unarmed {
-			if u.link.Parent == parent {
-				linkName = u.link.Name
-				break
-			}
-		}
+		linkName := m.unarmedLinkNameLocked(parent)
 		fireLink = Link{Name: linkName, Parent: parent, PeerMAC: pc.pinnedMAC}
 		summary = formatConflictSummary(linkName, parent, pc.peerIP, pc.pinnedMAC, pc.sources, pc.overflow, pc.overflowLast, now)
 	}
 	cb := m.transition
 	m.mu.Unlock()
+	emitPendingTransitions(cb, expiredPending)
 	if fire && cb != nil {
 		cb(fireLink, true, summary)
 	}
@@ -568,16 +636,8 @@ func (m *Monitor) Alarms() []string {
 			unarmedWhy:   u.why,
 		})
 	}
+	expiredPending := m.prunePendingConflictsLocked(now)
 	for parent, pc := range m.pendingConflicts {
-		for key, rec := range pc.sources {
-			if now.Sub(rec.lastSeen) > AlarmHold {
-				delete(pc.sources, key)
-			}
-		}
-		if len(pc.sources) == 0 && (pc.overflow == 0 || now.Sub(pc.overflowLast) > AlarmHold) {
-			delete(m.pendingConflicts, parent)
-			continue
-		}
 		linkName := unarmedByParent[parent]
 		rows = append(rows, row{
 			name:            linkName,
@@ -585,7 +645,9 @@ func (m *Monitor) Alarms() []string {
 			pendingConflict: formatConflictSummary(linkName, parent, pc.peerIP, pc.pinnedMAC, pc.sources, pc.overflow, pc.overflowLast, now),
 		})
 	}
+	cb := m.transition
 	m.mu.Unlock()
+	emitPendingTransitions(cb, expiredPending)
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].name != rows[j].name {
 			return rows[i].name < rows[j].name
