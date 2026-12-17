@@ -17,12 +17,43 @@ const dpiProtocolsFileMaxLines = 4096
 // first parse error, customNames/customCats are registered ONLY when the entire
 // file parses cleanly with zero errors.
 func validateProtocolsFileContent20036(path, content string, customNames, customCats map[string]bool) []string {
+	return validateProtocolsFileContentWithState(path, content, customNames, customCats, nil)
+}
+
+func validateProtocolsFileContentWithState(path, content string, customNames, customCats map[string]bool, state *appIDAdmissionState) []string {
 	if len(content) > dpiProtocolsFileMaxBytes {
 		return []string{fmt.Sprintf("services application-identification protocols-file %q exceeds maximum size (%d bytes)", path, dpiProtocolsFileMaxBytes)}
 	}
 	var issues []string
 	pendingNames := make(map[string]bool)
 	pendingCats := make(map[string]bool)
+	fileSeenAppID := make(map[AssignedAppID]string)
+	fileOwnerDisplay := make(map[string]string)
+	fileOwnerCategory := make(map[string]string)
+	inlineCount := 0
+	if state != nil {
+		inlineCount = state.inlineCount
+	}
+	lookupOwner := func(id AssignedAppID) (lower string, display string, ok bool) {
+		if state != nil {
+			if l, exists := state.seenAppID[id]; exists {
+				return l, state.ownerDisplay[l], true
+			}
+		}
+		if l, exists := fileSeenAppID[id]; exists {
+			return l, fileOwnerDisplay[l], true
+		}
+		return "", "", false
+	}
+	lookupCategory := func(lower string) (string, bool) {
+		if state != nil {
+			if c, exists := state.ownerCategory[lower]; exists {
+				return c, true
+			}
+		}
+		c, exists := fileOwnerCategory[lower]
+		return c, exists
+	}
 	activeLines := 0
 	compiledRules := 0
 
@@ -62,8 +93,23 @@ lineLoop:
 			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d has invalid application name %q", path, lineNo, appName))
 			continue
 		}
-		atoms := splitProtocolsFileCommasOutsideQuotes(lhs)
+		if appName == ReservedApplicationName {
+			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d application %q is reserved for the AppID unclassified-session sentinel (#20651)", path, lineNo, appName))
+			continue
+		}
+		lowerName := strings.ToLower(appName)
+		candID := CustomL7CandidateID(appName)
+		effCat := effectiveDPICustomCategory(cat)
 		lineOK := true
+		if prevLower, prevDisplay, exists := lookupOwner(candID); exists && prevLower != lowerName {
+			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d application %q collides with %q on custom L7 AppID %d; rename one application to preserve stable AppIDs (#20626)", path, lineNo, appName, prevDisplay, candID))
+			lineOK = false
+		}
+		if prevCat, exists := lookupCategory(lowerName); exists && prevCat != effCat {
+			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d application %q declares conflicting category %q (already associated with %q; #20631)", path, lineNo, appName, effCat, prevCat))
+			lineOK = false
+		}
+		atoms := splitProtocolsFileCommasOutsideQuotes(lhs)
 		for _, atom := range atoms {
 			atom = strings.TrimSpace(atom)
 			if atom == "" {
@@ -72,8 +118,13 @@ lineLoop:
 				continue
 			}
 			compiledRules++
-			if compiledRules > MaxDPICustomApps {
-				issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d exceeds maximum %d compiled rules", path, lineNo, MaxDPICustomApps))
+			totalRules := inlineCount + compiledRules
+			if totalRules > MaxDPICustomApps {
+				if inlineCount > 0 {
+					issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d brings combined custom DPI signatures to %d (%d inline + %d file), exceeding shared limit %d (#20619)", path, lineNo, totalRules, inlineCount, compiledRules, MaxDPICustomApps))
+				} else {
+					issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d exceeds maximum %d compiled rules", path, lineNo, MaxDPICustomApps))
+				}
 				break lineLoop
 			}
 			if err := validateProtocolsFileAtom20036(atom); err != nil {
@@ -82,7 +133,16 @@ lineLoop:
 			}
 		}
 		if lineOK {
-			pendingNames[strings.ToLower(appName)] = true
+			if _, exists := fileSeenAppID[candID]; !exists {
+				fileSeenAppID[candID] = lowerName
+			}
+			if _, exists := fileOwnerDisplay[lowerName]; !exists {
+				fileOwnerDisplay[lowerName] = appName
+			}
+			if _, exists := fileOwnerCategory[lowerName]; !exists {
+				fileOwnerCategory[lowerName] = effCat
+			}
+			pendingNames[lowerName] = true
 			if lowerCat := strings.ToLower(cat); lowerCat != "" {
 				pendingCats[lowerCat] = true
 			}
@@ -237,32 +297,38 @@ func unquoteProtocolsFileVal20036(val string) (string, error) {
 	return trimmed, nil
 }
 
-// validateProtocolsFileHostPattern20036 mirrors Rust HostPattern::parse
-// (userspace-dp/src/dpi/catalog.rs) so any host:/sni: pattern that the Rust
-// DPI catalog would discard (e.g. "**", ".", "   ", "* *") is rejected at
-// strict commit instead of leaving a referencing deny inert (#20036).
+// validateProtocolsFileHostPattern20036 mirrors pkg/appid.ValidateHostPattern
+// and Rust HostPattern::parse (userspace-dp/src/dpi/catalog.rs) so any
+// host:/sni: pattern that the runtime parser or Rust DPI catalog would reject
+// (e.g. "foo*bar", "*", "**", ".", "*a*b*", "*.a*b") is rejected at strict
+// commit with its line number (#20036, #20610).
 func validateProtocolsFileHostPattern20036(raw string) error {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), ".")
-	if trimmed == "" {
-		return fmt.Errorf("empty host/SNI pattern %q", raw)
+	if len(trimmed) == 0 || len(trimmed) > 255 || trimmed == "*" {
+		return fmt.Errorf("empty or wildcard-only host/SNI pattern %q", raw)
 	}
-	if len(trimmed) >= 2 && strings.HasPrefix(trimmed, "*") && strings.HasSuffix(trimmed, "*") {
-		if strings.TrimSpace(trimmed[1:len(trimmed)-1]) == "" {
-			return fmt.Errorf("empty substring host/SNI pattern %q", raw)
+	if strings.HasPrefix(trimmed, "*") && strings.HasSuffix(trimmed, "*") {
+		inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+		if len(inner) == 0 || strings.Contains(inner, "*") {
+			return fmt.Errorf("invalid substring host/SNI pattern %q", raw)
 		}
 		return nil
 	}
 	if rest, ok := strings.CutPrefix(trimmed, "*."); ok {
-		if strings.TrimLeft(rest, ".") == "" {
-			return fmt.Errorf("empty suffix host/SNI pattern %q", raw)
+		rest = strings.TrimLeft(rest, ".")
+		if len(rest) == 0 || strings.Contains(rest, "*") {
+			return fmt.Errorf("invalid suffix host/SNI pattern %q", raw)
 		}
 		return nil
 	}
 	if rest, ok := strings.CutPrefix(trimmed, "."); ok {
-		if rest == "" {
-			return fmt.Errorf("empty suffix host/SNI pattern %q", raw)
+		if len(rest) == 0 || strings.Contains(rest, "*") {
+			return fmt.Errorf("invalid leading-dot suffix host/SNI pattern %q", raw)
 		}
 		return nil
+	}
+	if strings.Contains(trimmed, "*") {
+		return fmt.Errorf("unexpected wildcard in exact host/SNI pattern %q", raw)
 	}
 	return nil
 }

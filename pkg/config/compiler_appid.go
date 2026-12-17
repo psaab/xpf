@@ -172,10 +172,19 @@ func (c *appIDCompiler) applyCustomAppField(app *AppIDCustomApp, field string, v
 	}
 }
 
-func (c *appIDCompiler) applyCustomAppTokenRun(app *AppIDCustomApp, tokens []string) {
+func (c *appIDCompiler) applyCustomAppTokenRun(app *AppIDCustomApp, tokens []string, quoted, bracketed []bool) {
+	isProtectedValue := func(idx int) bool {
+		if idx >= 0 && idx < len(quoted) && quoted[idx] {
+			return true
+		}
+		if idx >= 0 && idx < len(bracketed) && bracketed[idx] {
+			return true
+		}
+		return false
+	}
 	for i := 0; i < len(tokens); {
 		field := tokens[i]
-		if !isCustomAppFieldKeyword(field) {
+		if isProtectedValue(i) || !isCustomAppFieldKeyword(field) {
 			i++
 			continue
 		}
@@ -183,7 +192,7 @@ func (c *appIDCompiler) applyCustomAppTokenRun(app *AppIDCustomApp, tokens []str
 		switch field {
 		case "hostname", "sni":
 			start := i
-			for i < len(tokens) && !isCustomAppFieldKeyword(tokens[i]) {
+			for i < len(tokens) && (isProtectedValue(i) || !isCustomAppFieldKeyword(tokens[i])) {
 				i++
 			}
 			if i > start {
@@ -198,12 +207,26 @@ func (c *appIDCompiler) applyCustomAppTokenRun(app *AppIDCustomApp, tokens []str
 	}
 }
 
+func sliceMaskFrom(mask []bool, offset, n int) []bool {
+	if len(mask) < offset+n {
+		return nil
+	}
+	return mask[offset : offset+n]
+}
+
 func (c *appIDCompiler) compileCustomAppBody(app *AppIDCustomApp, prop *Node) {
 	if prop == nil {
 		return
 	}
+	// Multi-value hostname/sni leaves own their entire value tail (#20730);
+	// read authored values directly without re-splitting on field keywords
+	// (such as a hostname literally named "category").
+	if prop.Name() == "hostname" || prop.Name() == "sni" {
+		c.applyCustomAppField(app, prop.Name(), firewallMatchValues(prop))
+		return
+	}
 	if len(prop.Keys) > 2 && isCustomAppFieldKeyword(prop.Name()) {
-		c.applyCustomAppTokenRun(app, prop.Keys)
+		c.applyCustomAppTokenRun(app, prop.Keys, prop.KeysQuoted, prop.KeysBracketed)
 		for _, child := range prop.Children {
 			c.applyCustomAppField(app, child.Name(), firewallMatchValues(child))
 		}
@@ -223,7 +246,10 @@ func (c *appIDCompiler) compileCustomAppNode(appNode *Node, appSchema *schemaNod
 			}
 			app := c.ensureCustomApp(named.Keys[0])
 			if len(named.Keys) >= 3 {
-				c.applyCustomAppTokenRun(app, named.Keys[1:])
+				toks := named.Keys[1:]
+				c.applyCustomAppTokenRun(app, toks,
+					sliceMaskFrom(named.KeysQuoted, 1, len(toks)),
+					sliceMaskFrom(named.KeysBracketed, 1, len(toks)))
 			}
 			for _, prop := range hoistAndSplitRun8939(named.Children, appSchema) {
 				c.compileCustomAppBody(app, prop)
@@ -233,14 +259,17 @@ func (c *appIDCompiler) compileCustomAppNode(appNode *Node, appSchema *schemaNod
 	}
 	app := c.ensureCustomApp(appNode.Keys[1])
 	if len(appNode.Keys) >= 4 {
-		c.applyCustomAppTokenRun(app, appNode.Keys[2:])
+		toks := appNode.Keys[2:]
+		c.applyCustomAppTokenRun(app, toks,
+			sliceMaskFrom(appNode.KeysQuoted, 2, len(toks)),
+			sliceMaskFrom(appNode.KeysBracketed, 2, len(toks)))
 	}
 	for _, prop := range hoistAndSplitRun8939(appNode.Children, appSchema) {
 		c.compileCustomAppBody(app, prop)
 	}
 }
 
-func (c *appIDCompiler) applyTokens(tokens []string) {
+func (c *appIDCompiler) applyTokens(tokens []string, quoted, bracketed []bool) {
 	for i := 0; i < len(tokens); {
 		switch tokens[i] {
 		case "max-packets":
@@ -287,7 +316,10 @@ func (c *appIDCompiler) applyTokens(tokens []string) {
 			if i+1 < len(tokens) {
 				app := c.ensureCustomApp(tokens[i+1])
 				if i+2 < len(tokens) {
-					c.applyCustomAppTokenRun(app, tokens[i+2:])
+					toks := tokens[i+2:]
+					c.applyCustomAppTokenRun(app, toks,
+						sliceMaskFrom(quoted, i+2, len(toks)),
+						sliceMaskFrom(bracketed, i+2, len(toks)))
 				}
 				return
 			}
@@ -300,6 +332,9 @@ func (c *appIDCompiler) applyTokens(tokens []string) {
 
 // compileServicesAppID compiles `services application-identification` presence,
 // DPI budget parameters, and custom L7 application signature overlays (#19583).
+// When multiple top-level `services` roots exist, compilation seeds from the
+// existing svc.AppID so earlier budget fields and custom apps are preserved
+// while later roots apply author-order overrides (#20725).
 func compileServicesAppID(servicesNode *Node, svc *ServicesConfig) {
 	if servicesNode == nil || svc == nil {
 		return
@@ -316,24 +351,30 @@ func compileServicesAppID(servicesNode *Node, svc *ServicesConfig) {
 	}
 	svc.ApplicationIdentification = true
 
-	comp := &appIDCompiler{}
+	comp := &appIDCompiler{cfg: svc.AppID}
 	appIDSchema := schemaForPath("services", "application-identification")
 	appSchema := schemaForPath("services", "application-identification", "application")
 
 	if packedPresence && len(servicesNode.Keys) > 2 {
-		comp.applyTokens(servicesNode.Keys[2:])
+		toks := servicesNode.Keys[2:]
+		comp.applyTokens(toks,
+			sliceMaskFrom(servicesNode.KeysQuoted, 2, len(toks)),
+			sliceMaskFrom(servicesNode.KeysBracketed, 2, len(toks)))
 	}
 	for _, n := range appIDNodes {
 		if len(n.Keys) > 1 {
-			comp.applyTokens(n.Keys[1:])
+			toks := n.Keys[1:]
+			comp.applyTokens(toks,
+				sliceMaskFrom(n.KeysQuoted, 1, len(toks)),
+				sliceMaskFrom(n.KeysBracketed, 1, len(toks)))
 		}
 		for _, sub := range hoistAndSplitRun8939(n.Children, appIDSchema) {
 			switch sub.Name() {
 			case "max-packets", "max-bytes", "pending-action", "protocols-file":
 				if len(sub.Keys) > 2 {
-					comp.applyTokens(sub.Keys)
+					comp.applyTokens(sub.Keys, sub.KeysQuoted, sub.KeysBracketed)
 				} else {
-					comp.applyTokens([]string{sub.Name(), nodeVal(sub)})
+					comp.applyTokens([]string{sub.Name(), nodeVal(sub)}, nil, nil)
 				}
 			case "application":
 				comp.compileCustomAppNode(sub, appSchema)
@@ -369,6 +410,33 @@ func validateServicesAppID(cfg *Config, tolerant bool) ([]string, error) {
 	return nil, fmt.Errorf("%s", issues[0])
 }
 
+const defaultDPICustomCategory = "custom"
+
+func effectiveDPICustomCategory(raw string) string {
+	if c := strings.ToLower(strings.TrimSpace(raw)); c != "" {
+		return c
+	}
+	return defaultDPICustomCategory
+}
+
+// appIDAdmissionState carries combined inline + protocols-file capacity,
+// candidate-ID ownership, and per-owner effective category across both custom
+// L7 declaration sources (#20619, #20626, #20631).
+type appIDAdmissionState struct {
+	inlineCount   int
+	seenAppID     map[AssignedAppID]string // candidateID -> lower owner name
+	ownerDisplay  map[string]string        // lower owner name -> first display name
+	ownerCategory map[string]string        // lower owner name -> effective lowercase category
+}
+
+func newAppIDAdmissionState(inlineHint int) *appIDAdmissionState {
+	return &appIDAdmissionState{
+		seenAppID:     make(map[AssignedAppID]string, inlineHint),
+		ownerDisplay:  make(map[string]string, inlineHint),
+		ownerCategory: make(map[string]string, inlineHint),
+	}
+}
+
 func validateAppIDConfigBlock(appCfg *AppIDConfig, customNames, customCats map[string]bool) []string {
 	var issues []string
 	issues = append(issues, appCfg.parseErrors...)
@@ -381,15 +449,6 @@ func validateAppIDConfigBlock(appCfg *AppIDConfig, customNames, customCats map[s
 	if appCfg.PendingAction != "" && appCfg.PendingAction != "permit" && appCfg.PendingAction != "deny" {
 		issues = append(issues, fmt.Sprintf("services application-identification pending-action %q must be \"permit\" or \"deny\"", appCfg.PendingAction))
 	}
-	if appCfg.ProtocolsFile != "" {
-		if strings.ContainsAny(appCfg.ProtocolsFile, "\x00\r\n") || strings.Contains(appCfg.ProtocolsFile, "..") {
-			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q contains forbidden path sequence or control character", appCfg.ProtocolsFile))
-		} else if !filepath.IsAbs(appCfg.ProtocolsFile) {
-			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q must be an absolute path", appCfg.ProtocolsFile))
-		} else {
-			issues = append(issues, validateProtocolsFileIfPresent(appCfg.ProtocolsFile, customNames, customCats)...)
-		}
-	}
 	if len(appCfg.CustomApps) > dpiMaxCustomApps {
 		issues = append(issues, fmt.Sprintf("services application-identification defines %d custom applications, exceeding limit %d", len(appCfg.CustomApps), dpiMaxCustomApps))
 	}
@@ -398,13 +457,18 @@ func validateAppIDConfigBlock(appCfg *AppIDConfig, customNames, customCats map[s
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	state := newAppIDAdmissionState(len(names))
 	seenNorm := make(map[string]string, len(names))
-	seenAppID := make(map[AssignedAppID]string, len(names))
 	for _, name := range names {
 		app := appCfg.CustomApps[name]
-		lower := strings.ToLower(strings.TrimSpace(name))
+		trimmed := strings.TrimSpace(name)
+		lower := strings.ToLower(trimmed)
 		if lower == "" {
 			issues = append(issues, fmt.Sprintf("services application-identification application %q must have a non-empty name", name))
+			continue
+		}
+		if trimmed == ReservedApplicationName {
+			issues = append(issues, fmt.Sprintf("services application-identification application %q is reserved for the AppID unclassified-session sentinel; rename the custom application (#20651)", name))
 			continue
 		}
 		if builtinL7DPIProtocolNames[lower] {
@@ -414,17 +478,20 @@ func validateAppIDConfigBlock(appCfg *AppIDConfig, customNames, customCats map[s
 			issues = append(issues, fmt.Sprintf("services application-identification application %q duplicates %q after case-folding", name, prev))
 		} else {
 			seenNorm[lower] = name
+			state.ownerDisplay[lower] = name
 			candID := CustomL7CandidateID(name)
-			if prev, dup := seenAppID[candID]; dup {
-				issues = append(issues, fmt.Sprintf("services application-identification application %q collides with %q on custom L7 AppID %d; rename one application to preserve stable AppIDs", name, prev, candID))
+			if prevLower, dup := state.seenAppID[candID]; dup && prevLower != lower {
+				issues = append(issues, fmt.Sprintf("services application-identification application %q collides with %q on custom L7 AppID %d; rename one application to preserve stable AppIDs", name, state.ownerDisplay[prevLower], candID))
 			} else {
-				seenAppID[candID] = name
+				state.seenAppID[candID] = lower
 			}
 		}
+		state.inlineCount++
 		customNames[lower] = true
 		if app == nil {
 			continue
 		}
+		state.ownerCategory[lower] = effectiveDPICustomCategory(app.Category)
 		if cat := strings.ToLower(strings.TrimSpace(app.Category)); cat != "" {
 			customCats[cat] = true
 		}
@@ -444,6 +511,15 @@ func validateAppIDConfigBlock(appCfg *AppIDConfig, customNames, customCats map[s
 		}
 		if app.Protocol == "" && app.DestinationPort == 0 && len(app.Hostnames) == 0 && len(app.SNIs) == 0 && app.PayloadPrefix == "" {
 			issues = append(issues, fmt.Sprintf("services application-identification application %q must specify at least one signature criterion (protocol, destination-port, hostname, sni, or payload-prefix)", name))
+		}
+	}
+	if appCfg.ProtocolsFile != "" {
+		if strings.ContainsAny(appCfg.ProtocolsFile, "\x00\r\n") || strings.Contains(appCfg.ProtocolsFile, "..") {
+			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q contains forbidden path sequence or control character", appCfg.ProtocolsFile))
+		} else if !filepath.IsAbs(appCfg.ProtocolsFile) {
+			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q must be an absolute path", appCfg.ProtocolsFile))
+		} else {
+			issues = append(issues, validateProtocolsFileIfPresentWithState(appCfg.ProtocolsFile, customNames, customCats, state)...)
 		}
 	}
 	return issues
@@ -575,6 +651,10 @@ const (
 // its declared `@AppName[:category]` entries into customNames/customCats so
 // dynamic-application and application-category policies validate cleanly (#19812).
 func validateProtocolsFileIfPresent(path string, customNames, customCats map[string]bool) []string {
+	return validateProtocolsFileIfPresentWithState(path, customNames, customCats, nil)
+}
+
+func validateProtocolsFileIfPresentWithState(path string, customNames, customCats map[string]bool, state *appIDAdmissionState) []string {
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
@@ -598,7 +678,7 @@ func validateProtocolsFileIfPresent(path string, customNames, customCats map[str
 	if len(raw) > dpiProtocolsFileMaxBytes {
 		return []string{fmt.Sprintf("services application-identification protocols-file %q exceeds maximum size (%d bytes)", path, dpiProtocolsFileMaxBytes)}
 	}
-	return validateProtocolsFileContent20036(path, string(raw), customNames, customCats)
+	return validateProtocolsFileContentWithState(path, string(raw), customNames, customCats, state)
 }
 
 func stripProtocolsFileComment(line string) string {
