@@ -66,6 +66,13 @@ var errReconcileSuperseded = errors.New("vrrp: stale-VIP reconcile superseded by
 func (vi *vrrpInstance) removeVIPsIfBackup(wantGen uint64) error {
 	vi.vipMu.Lock()
 	defer vi.vipMu.Unlock()
+	// #20697: abort once retirement has begun so a retired BACKUP instance can
+	// never issue AddrDel after a replacement group takes over the VIP.
+	select {
+	case <-vi.stopCh:
+		return errReconcileSuperseded
+	default:
+	}
 	// Recheck under the lock: setState bumps ownerGen independently of vipMu, so
 	// a demotion/re-promotion that raced in is observed here even though it
 	// happened while we held vipMu (identical to reconcileVIP's revalidation).
@@ -97,7 +104,9 @@ func (vi *vrrpInstance) scheduleVIPRemoveReconcile() {
 	// Identity of the BACKUP tenure that failed its synchronous removal. The
 	// reconcile deletes VIPs on behalf of THIS tenure only.
 	gen := vi.ownerGen.Load()
+	vi.reconcileWG.Add(1)
 	go func() {
+		defer vi.reconcileWG.Done()
 		for attempt := 1; attempt <= vipRemoveReconcileMax; attempt++ {
 			select {
 			case <-vi.stopCh:

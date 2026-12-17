@@ -345,7 +345,38 @@ func (vi *vrrpInstance) receiverAfPacket() {
 		default:
 		}
 
-		n, oobn, flags, from, err := afPacketRecvmsg(vi.afPacketFD, buf, oob, 0)
+		if vi.afPacketWake.active {
+			pollFDs := []unix.PollFd{
+				{Fd: int32(vi.afPacketFD), Events: unix.POLLIN},
+				{Fd: int32(vi.afPacketWake.r), Events: unix.POLLIN},
+			}
+			for {
+				nReady, perr := afPacketPoll(pollFDs, -1)
+				if perr != nil {
+					select {
+					case <-vi.stopCh:
+						return
+					default:
+						if perr != unix.EINTR {
+							slog.Debug("vrrp: af_packet poll error", "key", vi.key(), "err", perr)
+						}
+						continue
+					}
+				}
+				if nReady > 0 && pollFDs[1].Revents != 0 {
+					return
+				}
+				if nReady > 0 && pollFDs[0].Revents != 0 {
+					break
+				}
+			}
+		}
+
+		recvFlags := 0
+		if vi.afPacketWake.active {
+			recvFlags = unix.MSG_DONTWAIT
+		}
+		n, oobn, flags, from, err := afPacketRecvmsg(vi.afPacketFD, buf, oob, recvFlags)
 		if err != nil {
 			select {
 			case <-vi.stopCh:
@@ -701,6 +732,10 @@ func (vi *vrrpInstance) warnRXTruncated(n, bufLen int) {
 // the #6560 self-frame drop, which live in the loop and not in the
 // parsers — deterministically and without CAP_NET_RAW.
 var afPacketRecvmsg = unix.Recvmsg
+
+// afPacketPoll is the poll(2) seam used by receiverAfPacket when the wakeup
+// pipe is active (#20899).
+var afPacketPoll = unix.Poll
 
 // afPacketFrameIsOutgoing reports whether a frame the AF_PACKET capture socket
 // delivered is one this host TRANSMITTED, using the sll_pkttype the kernel

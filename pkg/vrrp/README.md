@@ -177,6 +177,9 @@ never deletes an address this package installs, because those carry no stamp.
 - `manager_transfer.go` — cross-group VIP transfer coordination (#19895)
   and typed pending-rebind helpers (#19899) (`withdrawTransferredVIPsLocked`,
   `liveVIPIndex`, `sortedDesiredKeys`, `hasPendingRebindLocked`).
+- `vip_pending_removal.go` — retained failed VIP withdrawals from retired
+  instances, ownership-checked reconciliation, and operator status/readiness
+  reporting (#20692).
 - `instance.go` — per-instance state machine core: the `vrrpInstance`
   struct, `newInstance`, `updateConfigHeld`, the timer arms
   (`armAdvertTimer`/`armMasterDownTimer`), the `run` loop, `stepBackup`/

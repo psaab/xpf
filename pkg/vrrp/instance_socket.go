@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
@@ -149,6 +150,7 @@ func (vi *vrrpInstance) openSocketWith(
 			"key", vi.key(), "err", err)
 	} else {
 		vi.afPacketFD = fd
+		vi.initAfPacketWakePipe()
 	}
 
 	// Resolve our local IPv4 address (primary IP, not a VIP) for:
@@ -199,6 +201,40 @@ func (vi *vrrpInstance) closeSockets() {
 	vi.clearSocketRefs()
 }
 
+// afPacketWakePipe wakes receiverAfPacket() immediately on stop() via unix.Poll
+// without closing afPacketFD before the receiver exits (#20899).
+type afPacketWakePipe struct {
+	r      int
+	w      int
+	active bool
+	once   sync.Once
+}
+
+func (vi *vrrpInstance) initAfPacketWakePipe() {
+	var fds [2]int
+	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		slog.Warn("vrrp: af_packet wakeup pipe creation failed; falling back to SO_RCVTIMEO stop join",
+			"key", vi.key(), "err", err)
+		return
+	}
+	vi.afPacketWake = afPacketWakePipe{
+		r:      fds[0],
+		w:      fds[1],
+		active: true,
+	}
+}
+
+func (vi *vrrpInstance) wakeAfPacketReceiver() {
+	vi.afPacketWake.once.Do(func() {
+		if vi.afPacketWake.active && vi.afPacketWake.w >= 0 {
+			_, _ = unix.Write(vi.afPacketWake.w, []byte{1})
+		}
+	})
+}
+
+// afPacketClose is the close(2) seam for AF_PACKET descriptors (#20899).
+var afPacketClose = unix.Close
+
 func (vi *vrrpInstance) closeSocketDescriptors() {
 	vi.socketMu.Lock()
 	defer vi.socketMu.Unlock()
@@ -209,7 +245,18 @@ func (vi *vrrpInstance) closeSocketDescriptors() {
 		vi.ipv6Conn.Close()
 	}
 	if vi.afPacketFD >= 0 {
-		unix.Close(vi.afPacketFD)
+		afPacketClose(vi.afPacketFD)
+	}
+	if vi.afPacketWake.active {
+		if vi.afPacketWake.r >= 0 {
+			_ = unix.Close(vi.afPacketWake.r)
+		}
+		if vi.afPacketWake.w >= 0 {
+			_ = unix.Close(vi.afPacketWake.w)
+		}
+		vi.afPacketWake.active = false
+		vi.afPacketWake.r = -1
+		vi.afPacketWake.w = -1
 	}
 }
 
@@ -220,4 +267,5 @@ func (vi *vrrpInstance) clearSocketRefs() {
 	vi.ipv6FD = -1
 	vi.ipv6Send = nil
 	vi.afPacketFD = -1
+	vi.afPacketWake = afPacketWakePipe{r: -1, w: -1}
 }

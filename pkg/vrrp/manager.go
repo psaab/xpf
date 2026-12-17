@@ -212,7 +212,8 @@ type Manager struct {
 	// independent of diagnostic wording in unbuiltDesired so any replacement
 	// failure (resolve, MTU capacity, socket open) persists across subsequent
 	// transient probe failures (#19899). Guarded by mu.
-	pendingRebind map[instanceKey]string
+	pendingRebind      map[instanceKey]string
+	pendingVIPRemovals map[vipClaimKey]*pendingVIPRemovalRecord
 
 	// resolveLinkName maps a kernel ifindex to its current link NAME. The
 	// addr-watcher (#2707) calls it ONLY on a cached-ifindex miss — when an
@@ -342,6 +343,7 @@ func (m *Manager) Stop() {
 	// reuse; the next UpdateInstances recomputes it wholesale.
 	m.unbuiltDesired = make(map[instanceKey]string)
 	m.pendingRebind = make(map[instanceKey]string)
+	m.pendingVIPRemovals = nil
 	// Capture a CONSISTENT once/channel pair (and the channel) under the lock
 	// so the close below operates on a matched generation. This keeps the
 	// realistic sequential reuse correct: Stop() closes generation N's
@@ -680,7 +682,9 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			continue
 		}
 		slog.Info("vrrp: removing instance", "key", vi.key())
-		vi.stop()
+		if stopErr := vi.stop(); stopErr != nil {
+			m.recordPendingVIPRemovalLocked(vi, stopErr)
+		}
 		delete(m.instances, key)
 		delete(m.pendingRebind, key)
 	}
@@ -1028,6 +1032,9 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 		// for the same key (no double-run).
 		if ok {
 			m.stopInstance(existing)
+			if stopErr := existing.staleVIPResignErr(); stopErr != nil {
+				m.recordPendingVIPRemovalLocked(existing, stopErr)
+			}
 		}
 		m.instances[key] = vi
 		m.runInstance(vi)
@@ -1058,6 +1065,7 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 		}
 	}
 	m.unbuiltDesired = unbuilt
+	m.reconcilePendingVIPRemovalsLocked(liveVIPs)
 
 	return nil
 }
@@ -1211,11 +1219,11 @@ func (m *Manager) ForceRGMaster(rgID int) {
 // operations that may remove addresses (e.g. programRethMAC link down/up).
 func (m *Manager) ReconcileVIPs() {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
 	for _, vi := range m.instances {
 		vi.reconcileVIP()
 	}
+	m.mu.RUnlock()
+	m.reconcilePendingVIPRemovals()
 }
 
 // ReconcileVIPsForRG re-adds VIPs and forces a GARP/NA burst on MASTER
@@ -1326,6 +1334,7 @@ func (m *Manager) RGVRRPReady(rgID int, hasRETH bool) (bool, []string) {
 				key.iface, vrid, reason))
 		}
 	}
+	unready = append(unready, m.pendingVIPRemovalReasonsForRGLocked(vrid)...)
 	if len(unready) > 0 {
 		sort.Strings(unready) // deterministic reasons for logs/tests
 		return false, unready
@@ -1428,7 +1437,7 @@ func (m *Manager) Status() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	if len(m.instances) == 0 && len(m.unbuiltDesired) == 0 {
+	if len(m.instances) == 0 && len(m.unbuiltDesired) == 0 && len(m.pendingVIPRemovals) == 0 {
 		return "VRRP: no instances configured\n"
 	}
 
@@ -1484,6 +1493,7 @@ func (m *Manager) Status() string {
 		appendAdvertTXStatus(&sb, vi)
 	}
 	m.appendUnbuiltStatusLocked(&sb)
+	m.appendPendingVIPRemovalsStatusLocked(&sb)
 
 	return sb.String()
 }

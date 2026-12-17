@@ -350,9 +350,12 @@ type vrrpInstance struct {
 	configUpdatedCh chan struct{} // signals updateConfigHeld mutated cfg (#2900 hold re-validate)
 	mtuStateCh      chan struct{} // signals out-of-band MTU demotion or recovery (#19453)
 
-	rxCh    chan *VRRPPacket
-	stopCh  chan struct{}
-	stopped chan struct{}
+	rxCh         chan *VRRPPacket
+	stopCh       chan struct{}
+	stopped      chan struct{}
+	reconcileWG  sync.WaitGroup   // joins async BACKUP stale-VIP removal retries (#20697)
+	afPacketWG   sync.WaitGroup   // joins receiverAfPacket before closing afPacketFD (#20899)
+	afPacketWake afPacketWakePipe // deterministic wakeup pipe for receiverAfPacket stop() (#20899)
 
 	// RX backpressure counters (atomic).
 	rxDrops       atomic.Uint64 // packets dropped due to full rxCh
@@ -1201,7 +1204,11 @@ func (vi *vrrpInstance) run() {
 	// same starter and per-family once flags, so run startup racing an address
 	// commit cannot launch duplicate receiver goroutines.
 	if vi.afPacketFD >= 0 {
-		go vi.receiverAfPacket()
+		vi.afPacketWG.Add(1)
+		go func() {
+			defer vi.afPacketWG.Done()
+			vi.receiverAfPacket()
+		}()
 	} else {
 		vi.startFallbackReceivers()
 	}
@@ -1393,24 +1400,28 @@ func (vi *vrrpInstance) resignForShutdown() {
 	vi.notifyResigned(nil)
 }
 
-// stop signals the instance goroutine to stop and waits for it to finish.
-func (vi *vrrpInstance) stop() {
+// stop signals the instance goroutine to stop, joins in-flight stale-VIP
+// removal retries and the raw AF_PACKET receiver before closing socket
+// descriptors, and returns any unremoved-VIP error (#20692, #20697, #20899).
+func (vi *vrrpInstance) stop() error {
 	close(vi.stopCh)
 
 	// #20237: wait for run() to finish (including a MASTER's VIP removal and
 	// RFC 5798 priority-0 resignation burst) BEFORE closing descriptors so
-	// graceful stop transmits priority-0 adverts on open sockets. Then close
-	// descriptors to unblock receiver syscalls while keeping pointer/fd fields
-	// stable for receiver goroutines that are not separately joined.
+	// graceful stop transmits priority-0 adverts on open sockets.
 	<-vi.stopped
+	// #20697: join any detached BACKUP stale-VIP removal retry before a
+	// replacement instance can take ownership of the same VIP.
+	vi.reconcileWG.Wait()
+	// #20899: wake receiverAfPacket deterministically before joining it so
+	// stop() never stalls up to 1s on SO_RCVTIMEO, and close afPacketFD only
+	// after the receiver has exited.
+	vi.wakeAfPacketReceiver()
+	vi.afPacketWG.Wait()
 	vi.closeSocketDescriptors()
-	// #6177: the run loop has exited. Anything armed after its final release
-	// (or armed against an instance that was never MASTER) will never be
-	// reported by the loop, so report it here rather than leaving the caller's
-	// fence to burn its timeout. The instance is retired: it holds no VIP
-	// tenure, so a clean verdict is honest unless a removal is known to have
-	// failed and not been reconciled.
-	vi.notifyResigned(vi.staleVIPResignErr())
+	stopErr := vi.staleVIPResignErr()
+	vi.notifyResigned(stopErr)
+	return stopErr
 }
 
 // clampConfigPriority bounds a CONFIGURED VRRP priority to the domain the wire

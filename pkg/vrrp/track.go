@@ -257,6 +257,15 @@ func (m *Manager) runLinkWatcher(stop chan struct{}) {
 			if attrs == nil {
 				continue
 			}
+			// #20705: AF_BRIDGE link updates (e.g. bridge-port detach) are not
+			// physical netdev deletions. Preserve the ifindex->name cache and
+			// re-read physical carrier state when a name is present.
+			if u.IfInfomsg.Family == unix.AF_BRIDGE {
+				if attrs.Name != "" && m.isInterfaceTracked(attrs.Name) {
+					m.reevaluateTrackedName(attrs.Name)
+				}
+				continue
+			}
 			del := u.Header.Type == unix.RTM_DELLINK
 			up := !del && linkAttrsUp(attrs)
 			m.applyLinkEvent(attrs.Index, attrs.Name, del, up)
@@ -364,6 +373,17 @@ func (m *Manager) applyLinkEvent(ifindex int, name string, del, up bool) {
 	if hadPrev && prev != "" && prev != name {
 		m.reevaluateTrackedName(prev)
 	}
+}
+
+func (m *Manager) isInterfaceTracked(ifName string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, vi := range m.instances {
+		if name, _ := vi.trackedSnapshot(); name == ifName {
+			return true
+		}
+	}
+	return false
 }
 
 // reevaluateTrackedName queries current kernel state for a single interface
