@@ -163,10 +163,14 @@ func NewIpsecCapturePipeline(cfg IpsecCapturePipelineConfig) (*IpsecCapturePipel
 	return actor, nil
 }
 
-// ipsecCapturePacketVerdict issues the capture sink's one terminal syscall.
-// It is a variable only so hermetic tests can observe the verdict without a
-// kernel queue.
-var ipsecCapturePacketVerdict = (*nfqueue.Packet).Verdict
+// ipsecCapturePacketVerdict, ipsecCaptureQueueRecv, and ipsecCaptureQueueClose
+// issue the capture sink's and queue's kernel syscalls. They are variables only
+// so hermetic tests can observe verdict/close ordering without a kernel queue.
+var (
+	ipsecCapturePacketVerdict = (*nfqueue.Packet).Verdict
+	ipsecCaptureQueueRecv     = (*nfqueue.Queue).Recv
+	ipsecCaptureQueueClose    = (*nfqueue.Queue).Close
+)
 
 // Verdict keeps the packet-only sink contract for isolated callers. Active
 // capture uses VerdictFrame so all immutable queue/snapshot identities reach
@@ -387,7 +391,7 @@ func (a *IpsecCapturePipeline) receiveQueue(ctx context.Context, captureQueue Ip
 			return
 		default:
 		}
-		packet, err := captureQueue.Queue.Recv(time.Now().Add(10 * time.Millisecond))
+		packet, err := ipsecCaptureQueueRecv(captureQueue.Queue, time.Now().Add(10*time.Millisecond))
 		if err != nil {
 			if errors.Is(err, nfqueue.ErrTimeout) {
 				continue
@@ -440,8 +444,10 @@ func (a *IpsecCapturePipeline) Enqueue(frame nfqueue.CaptureFrame) error {
 	return a.pipeline.Enqueue(frame)
 }
 
-// Stop joins the poller and receive loops, closes owned queues, then closes
-// the bounded pipeline. Queue.Close is only called after Recv has returned.
+// Stop joins the poller and receive loops, closes the bounded pipeline so any
+// pending verdict retries can finish while capture queues remain open, then
+// closes all owned queues. Queue.Close is only called after Recv has returned
+// and pipeline.Close has completed (#20737).
 func (a *IpsecCapturePipeline) Stop() error {
 	if a == nil {
 		return nil
@@ -464,13 +470,18 @@ func (a *IpsecCapturePipeline) Stop() error {
 		<-done
 	}
 	var firstErr error
-	for _, captureQueue := range queues {
-		if err := captureQueue.Queue.Close(); err != nil && firstErr == nil {
+	if a.pipeline != nil {
+		if err := a.pipeline.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	if err := a.pipeline.Close(); err != nil && firstErr == nil {
-		firstErr = err
+	for _, captureQueue := range queues {
+		if captureQueue.Queue == nil {
+			continue
+		}
+		if err := ipsecCaptureQueueClose(captureQueue.Queue); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	return firstErr
 }

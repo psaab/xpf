@@ -785,6 +785,12 @@ func buildSNMPIfDataWith(withReth bool, tracker *lastChangeTracker, speedCache *
 			ifType = 131 // tunnel
 		case "veth":
 			ifType = 53
+		case "tuntap":
+			// #20840: layer-3 TUN anchors (WireGuard, Tailscale, GRE) are
+			// tunnels rather than Ethernet; layer-2 TAP preserves ethernetCsmacd.
+			if tun, ok := link.(*netlink.Tuntap); ok && tun.Mode == netlink.TUNTAP_MODE_TUN {
+				ifType = 131 // tunnel
+			}
 		}
 		if attrs.Name == "lo" {
 			ifType = 24 // softwareLoopback
