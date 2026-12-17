@@ -17,6 +17,10 @@ import (
 // remaining string matchers continue to work during the transition.
 var ErrPathNotFound = errors.New("path not found")
 
+// ErrAmbiguousPath is returned when a destination parent prefix matches
+// multiple siblings without an exact identity match (#20650).
+var ErrAmbiguousPath = errors.New("ambiguous path")
+
 // rekeyBracketProvenance carries a copied/renamed node's bracket mask across
 // its new identity (parent-review MEDIUM on #9881). Bracket provenance has
 // two roles and they re-key differently:
@@ -214,7 +218,14 @@ func (t *ConfigTree) CopyPath(src, dst []string) error {
 	// non-first same-keyword sibling parent is reached by full identity (#5822).
 	dstParent, err := t.childrenAtPath(dstParentPath)
 	if err != nil {
+		if errors.Is(err, ErrAmbiguousPath) {
+			return fmt.Errorf("destination parent %s: %w", strings.Join(dstParentPath, " "), err)
+		}
 		return fmt.Errorf("%w: destination parent %s", ErrPathNotFound, strings.Join(dstParentPath, " "))
+	}
+	// Reject copying a node into itself or any descendant (#20599).
+	if nodeSubtreeContainsChildrenSlice(srcNode, dstParent) {
+		return fmt.Errorf("cannot copy %s into its own subtree: %s", strings.Join(src, " "), strings.Join(dst, " "))
 	}
 	// Collision guard: reject a copy onto an existing same-identity target rather
 	// than silently duplicating it. Checked BEFORE any mutation.
@@ -268,7 +279,16 @@ func (t *ConfigTree) RenamePath(src, dst []string) error {
 	dstParentPath := BareDestinationParent(src, dst, nk)
 	dstParent, err := t.childrenAtPath(dstParentPath)
 	if err != nil {
+		if errors.Is(err, ErrAmbiguousPath) {
+			return fmt.Errorf("destination parent %s: %w", strings.Join(dstParentPath, " "), err)
+		}
 		return fmt.Errorf("destination parent not found: %s", strings.Join(dstParentPath, " "))
+	}
+	// Reject renaming a node into itself or any descendant (#20599); unlinking
+	// srcNode from its real parent and appending under its own subtree would
+	// silently detach the entire subtree from the root.
+	if nodeSubtreeContainsChildrenSlice(srcNode, dstParent) {
+		return fmt.Errorf("cannot rename %s into its own subtree: %s", strings.Join(src, " "), strings.Join(dst, " "))
 	}
 	// Collision guard: reject a rename whose new identity duplicates an
 	// existing sibling under the destination parent (excluding the node being
@@ -304,11 +324,30 @@ func (t *ConfigTree) RenamePath(src, dst []string) error {
 	return nil
 }
 
+// nodeSubtreeContainsChildrenSlice reports whether target is &root.Children or
+// the Children slice of any descendant under root (#20599).
+func nodeSubtreeContainsChildrenSlice(root *Node, target *[]*Node) bool {
+	if root == nil || target == nil {
+		return false
+	}
+	if &root.Children == target {
+		return true
+	}
+	for _, child := range root.Children {
+		if nodeSubtreeContainsChildrenSlice(child, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // childrenAtPath navigates to the node identified by path and returns a pointer
 // to its children slice. An empty path returns the tree root's children. Like
 // findNodeWithParent it resolves each level by FULL identity
 // (matchNodeKeysFull, #15195 A01-06) so a destination parent in a rename/copy
-// is never reached by descending through a first-key partial match.
+// is never reached by descending through a first-key partial match. When a
+// truncated prefix matches multiple siblings equally (#20650), it refuses with
+// ErrAmbiguousPath rather than silently selecting the first sibling.
 func (t *ConfigTree) childrenAtPath(path []string) (*[]*Node, error) {
 	children := &t.Children
 	pos := 0
@@ -316,6 +355,7 @@ func (t *ConfigTree) childrenAtPath(path []string) (*[]*Node, error) {
 		var bestChild *Node
 		bestConsumed := 0
 		bestExact := false
+		bestCount := 0
 		for _, child := range *children {
 			consumed := matchNodeKeysFull(child, path, pos)
 			if consumed == 0 {
@@ -323,11 +363,17 @@ func (t *ConfigTree) childrenAtPath(path []string) (*[]*Node, error) {
 			}
 			exact := consumed == len(child.Keys)
 			if bestChild == nil || (exact && !bestExact) || (exact == bestExact && consumed > bestConsumed) {
-				bestChild, bestConsumed, bestExact = child, consumed, exact
+				bestChild, bestConsumed, bestExact, bestCount = child, consumed, exact, 1
+			} else if exact == bestExact && consumed == bestConsumed {
+				bestCount++
 			}
 		}
 		if bestChild == nil {
 			return nil, fmt.Errorf("path element %q not found", path[pos])
+		}
+		if !bestExact && bestCount > 1 {
+			return nil, fmt.Errorf("%w: %q matches %d siblings",
+				ErrAmbiguousPath, strings.Join(path[:pos+bestConsumed], " "), bestCount)
 		}
 		children = &bestChild.Children
 		pos += bestConsumed

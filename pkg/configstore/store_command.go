@@ -336,6 +336,10 @@ func (s *Store) CopyAsPlantClass(sessionID, plantClass string, srcPath, dstPath 
 	if err := s.candidate.CopyPath(srcPath, dstPath); err != nil {
 		return err
 	}
+	if s.candidate.NodeCount() > config.MaxParseNodes {
+		s.candidate = before
+		return fmt.Errorf("config exceeds node budget %d (#15999)", config.MaxParseNodes)
+	}
 	config.StampChangedEventPlantClasses(before, s.candidate, plantClass)
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation

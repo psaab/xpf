@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -761,46 +760,10 @@ func purgeAPIAuthArchives(dir string) {
 // isXPFConfigArchiveSnapshot recognizes the current sequenced filename,
 // the legacy pre-sequence nanosecond timestamp filename, and the
 // seconds-only timestamp filename written by 2026-02-14..06-28 builds
-// (#16487); foreign config-*.conf names are left untouched.
+// (#16487, #20606); foreign config-*.conf names are left untouched.
 func isXPFConfigArchiveSnapshot(name string) bool {
-	if !strings.HasPrefix(name, "config-") || !strings.HasSuffix(name, ".conf") {
-		return false
-	}
-	core := strings.TrimSuffix(name, ".conf")
-	stampAndSequence := core[len("config-"):]
-	// Seconds-only legacy (#16487): config-YYYYMMDD-HHMMSS.conf, no dot.
-	// time.Parse is exact here: the layout has no fractional field, so
-	// any trailing ".N" suffix fails the parse instead of matching.
-	if !strings.ContainsRune(stampAndSequence, '.') {
-		_, err := time.Parse("20060102-150405", stampAndSequence)
-		return err == nil
-	}
-	// Legacy pre-sequence nanosecond stamp. The length guard matters:
-	// time.Parse accepts a variable-length fraction for a trailing
-	// fractional layout, so config-<stamp>.1.conf would otherwise be
-	// mis-recognized; a real nanosecond stamp is exactly 9 digits.
-	if len(stampAndSequence) == len("20060102-150405.000000000") {
-		_, err := time.Parse("20060102-150405.000000000", stampAndSequence)
-		return err == nil
-	}
-	// Current sequenced: config-<stamp>.<20-digit seq>.conf.
-	sequenceDot := strings.LastIndexByte(stampAndSequence, '.')
-	if sequenceDot < 0 || len(stampAndSequence[sequenceDot+1:]) != 20 {
-		return false
-	}
-	if len(stampAndSequence[:sequenceDot]) != len("20060102-150405.000000000") {
-		return false
-	}
-	if _, err := time.Parse("20060102-150405.000000000", stampAndSequence[:sequenceDot]); err != nil {
-		return false
-	}
-	for _, digit := range stampAndSequence[sequenceDot+1:] {
-		if digit < '0' || digit > '9' {
-			return false
-		}
-	}
-	_, err := strconv.ParseUint(stampAndSequence[sequenceDot+1:], 10, 64)
-	return err == nil
+	kind, _ := parseXPFConfigArchiveSnapshot(name)
+	return kind != archiveSnapshotForeign
 }
 
 // absentActiveHasRecoveryMarkers reports whether an absent active.json is
@@ -2160,34 +2123,12 @@ func (s *Store) ensureArchiveSeededLocked() bool {
 }
 
 // parseArchiveSeq extracts the monotonic sequence number from a current-format
-// archive filename of the form config-<ts>.<seq>.conf. The ts itself embeds a
-// dot (seconds.nanoseconds), so the seq is the LAST dot-delimited field before
-// the .conf suffix. Returns (0, false) for legacy snapshots and other names;
-// rotation treats legacy snapshots as oldest after filtering for XPF ownership.
+// archive filename of the form config-<ts>.<20-digit seq>.conf via the shared
+// strict archive decoder (#6396, #20804). Returns (0, false) for legacy
+// snapshots and foreign names so reseeding and rotation agree on ownership.
 func parseArchiveSeq(name string) (uint64, bool) {
-	if !strings.HasPrefix(name, "config-") || !strings.HasSuffix(name, ".conf") {
-		return 0, false
-	}
-	core := strings.TrimSuffix(name, ".conf")
-	dot := strings.LastIndexByte(core, '.')
-	if dot < 0 {
-		return 0, false
-	}
-	// #6396: a current-format archive is config-<ts>.<seq>.conf where <ts>
-	// itself embeds a dot (seconds.nanoseconds), so core has TWO dots and the
-	// portion before the seq dot still contains one. A legacy pre-#3441
-	// config-<ts>.conf name has only the ts's single dot, whose trailing
-	// nanoseconds ("20240101-120000.123456789") would otherwise be mis-read as
-	// a huge sequence — corrupting the seq-ordered retention of a MIXED
-	// legacy+current archive dir. Require the ts dot to be present so a legacy
-	// name is treated as unparseable (oldest, pruned first, lexical-by-ts among
-	// its peers), matching a config-<ts>.conf with no subsecond ts (which has
-	// no dot in core and already returns false).
-	if strings.IndexByte(core[:dot], '.') < 0 {
-		return 0, false
-	}
-	seq, err := strconv.ParseUint(core[dot+1:], 10, 64)
-	if err != nil {
+	kind, seq := parseXPFConfigArchiveSnapshot(name)
+	if kind != archiveSnapshotSequenced {
 		return 0, false
 	}
 	return seq, true

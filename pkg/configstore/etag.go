@@ -189,7 +189,10 @@ func etagHeaderLineMatches(line, currentETag string, strongOnly bool) bool {
 	return false
 }
 
+var activeETagComputeCount atomic.Int64
+
 func (s *Store) activeETagLocked() string {
+	activeETagComputeCount.Add(1)
 	return ConfigTreeETag(s.active)
 }
 
@@ -405,6 +408,12 @@ type CommitReceipt struct {
 func (s *Store) CommitWithDescriptionGenReceiptAs(
 	authority CommitAuthority, description string, expectedGen uint64,
 ) (CommitReceipt, error) {
+	return s.commitWithDescriptionGenReceiptAs(authority, description, expectedGen, true)
+}
+
+func (s *Store) commitWithDescriptionGenReceiptAs(
+	authority CommitAuthority, description string, expectedGen uint64, wantReceipt bool,
+) (CommitReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.verifyCommitAuthorityLocked(authority); err != nil {
@@ -418,10 +427,11 @@ func (s *Store) CommitWithDescriptionGenReceiptAs(
 	if err != nil {
 		return CommitReceipt{}, err
 	}
-	return CommitReceipt{
-		Compiled: compiled,
-		ETag:     s.activeETagLocked(),
-	}, nil
+	receipt := CommitReceipt{Compiled: compiled}
+	if wantReceipt {
+		receipt.ETag = s.activeETagLocked()
+	}
+	return receipt, nil
 }
 
 // CommitConfirmedGenAndConfirmReceiptAs promotes the candidate with an
@@ -431,11 +441,11 @@ func (s *Store) CommitWithDescriptionGenReceiptAs(
 func (s *Store) CommitConfirmedGenAndConfirmReceiptAs(
 	authority CommitAuthority, minutes int, expectedCandidateGen, expectedConfirmGen uint64,
 ) (CommitReceipt, error) {
-	return s.commitConfirmedGenReceiptAs(authority, minutes, expectedCandidateGen, expectedConfirmGen, true)
+	return s.commitConfirmedGenReceiptAs(authority, minutes, expectedCandidateGen, expectedConfirmGen, true, true)
 }
 
 func (s *Store) commitConfirmedGenReceiptAs(
-	authority CommitAuthority, minutes int, expectedCandidateGen, expectedConfirmGen uint64, bindConfirmGen bool,
+	authority CommitAuthority, minutes int, expectedCandidateGen, expectedConfirmGen uint64, bindConfirmGen, wantReceipt bool,
 ) (CommitReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -454,8 +464,9 @@ func (s *Store) commitConfirmedGenReceiptAs(
 	if err != nil {
 		return CommitReceipt{}, err
 	}
-	return CommitReceipt{
-		Compiled: compiled,
-		ETag:     s.activeETagLocked(),
-	}, nil
+	receipt := CommitReceipt{Compiled: compiled}
+	if wantReceipt {
+		receipt.ETag = s.activeETagLocked()
+	}
+	return receipt, nil
 }

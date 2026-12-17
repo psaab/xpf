@@ -277,7 +277,7 @@ func (s *Store) CommitWithDescriptionGen(description string, expectedGen uint64)
 func (s *Store) CommitWithDescriptionGenAs(
 	authority CommitAuthority, description string, expectedGen uint64,
 ) (*config.Config, error) {
-	receipt, err := s.CommitWithDescriptionGenReceiptAs(authority, description, expectedGen)
+	receipt, err := s.commitWithDescriptionGenReceiptAs(authority, description, expectedGen, false)
 	return receipt.Compiled, err
 }
 
@@ -624,7 +624,7 @@ func (s *Store) CommitConfirmedGenAndConfirmAs(
 func (s *Store) commitConfirmedGenAs(
 	authority CommitAuthority, minutes int, expectedCandidateGen, expectedConfirmGen uint64, bindConfirmGen bool,
 ) (*config.Config, error) {
-	receipt, err := s.commitConfirmedGenReceiptAs(authority, minutes, expectedCandidateGen, expectedConfirmGen, bindConfirmGen)
+	receipt, err := s.commitConfirmedGenReceiptAs(authority, minutes, expectedCandidateGen, expectedConfirmGen, bindConfirmGen, false)
 	return receipt.Compiled, err
 }
 
