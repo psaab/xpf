@@ -86,40 +86,65 @@ func (s *Server) GetStatus(ctx context.Context, _ *pb.GetStatusRequest) (*pb.Get
 	// peerMarkerUnaryInterceptor(false) strips xpf-no-peer without promoting
 	// it) continues to report live SessionCount.
 	isFabricProbe := fabricAuthUnaryContext(ctx) || peerMarkersFromContext(ctx).noPeer
-	if resp.DataplaneLoaded && !isFabricProbe {
-		if release, err := sessionWalkLimiter.Acquire(); err == nil {
-			defer release()
-			budget := statusSessionCountBudget
-			if deadline, ok := ctx.Deadline(); ok {
-				if rem := time.Until(deadline); rem > 0 {
-					if half := rem / 2; half < budget {
-						budget = half
-					}
-				} else {
-					budget = 0
-				}
+	if !resp.DataplaneLoaded || isFabricProbe {
+		// #20691: explicitly distinguish skipped session counts (fabric probes
+		// and unloaded dataplanes) from measured zero while keeping legacy
+		// SessionCount=0 and zero latency on fabric probes.
+		resp.SessionCountStatus = pb.SessionCountStatus_SESSION_COUNT_STATUS_SKIPPED
+		return resp, nil
+	}
+
+	release, acqErr := sessionWalkLimiter.Acquire()
+	if acqErr != nil {
+		resp.SessionCountStatus = pb.SessionCountStatus_SESSION_COUNT_STATUS_UNAVAILABLE
+		return resp, nil
+	}
+	defer release()
+
+	budget := statusSessionCountBudget
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem > 0 {
+			if half := rem / 2; half < budget {
+				budget = half
 			}
-			if budget > 0 {
-				walkCtx, cancel := context.WithTimeout(ctx, budget)
-				v4, v6, err := backendSessionCountContext(walkCtx, s.dp)
-				cancel()
-				if err != nil {
-					if ctxErr := ctx.Err(); ctxErr != nil {
-						return nil, status.FromContextError(ctxErr).Err()
-					}
-					if errors.Is(err, dataplane.ErrNotPublished) {
-						return nil, sessionCountStatus(ctx, err)
-					}
-					// #20464: degrade walk errors (e.g. ErrIterationAborted,
-					// map read failures, or sub-budget timeout) like limiter
-					// saturation so GetStatus never refuses CLI/SSH logins.
-					slog.Warn("GetStatus session count degraded", "err", err)
-				} else {
-					resp.SessionCount = int32(v4 + v6)
-				}
-			}
+		} else {
+			budget = 0
 		}
 	}
+	if budget <= 0 {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, status.FromContextError(ctxErr).Err()
+		}
+		resp.SessionCountStatus = pb.SessionCountStatus_SESSION_COUNT_STATUS_TIMEOUT
+		return resp, nil
+	}
+
+	walkCtx, cancel := context.WithTimeout(ctx, budget)
+	v4, v6, err := backendSessionCountContext(walkCtx, s.dp)
+	walkTimedOut := errors.Is(walkCtx.Err(), context.DeadlineExceeded)
+	cancel()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, status.FromContextError(ctxErr).Err()
+		}
+		if errors.Is(err, dataplane.ErrNotPublished) {
+			return nil, sessionCountStatus(ctx, err)
+		}
+		// #20464/#20691: degrade walk errors (e.g. ErrIterationAborted,
+		// map read failures, or sub-budget timeout) like limiter
+		// saturation so GetStatus never refuses CLI/SSH logins, while
+		// encoding TIMEOUT vs UNAVAILABLE distinctly from MEASURED zero.
+		if walkTimedOut || errors.Is(err, context.DeadlineExceeded) {
+			resp.SessionCountStatus = pb.SessionCountStatus_SESSION_COUNT_STATUS_TIMEOUT
+		} else {
+			resp.SessionCountStatus = pb.SessionCountStatus_SESSION_COUNT_STATUS_UNAVAILABLE
+		}
+		slog.Warn("GetStatus session count degraded", "err", err)
+		return resp, nil
+	}
+
+	resp.SessionCount = int32(v4 + v6)
+	resp.SessionCountStatus = pb.SessionCountStatus_SESSION_COUNT_STATUS_MEASURED
 	return resp, nil
 }
 

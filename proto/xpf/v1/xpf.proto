@@ -199,6 +199,14 @@ message HistoryEntry {
 
 // --- Operational messages ---
 
+enum SessionCountStatus {
+  SESSION_COUNT_STATUS_UNSPECIFIED = 0; // legacy daemon without status field
+  SESSION_COUNT_STATUS_MEASURED = 1;    // live count measured from loaded dataplane (including 0)
+  SESSION_COUNT_STATUS_SKIPPED = 2;     // intentionally skipped (fabric probe or dataplane not loaded)
+  SESSION_COUNT_STATUS_TIMEOUT = 3;     // walk exceeded sub-budget timeout
+  SESSION_COUNT_STATUS_UNAVAILABLE = 4; // walk degraded (limiter saturation or iterator/map error)
+}
+
 message GetStatusRequest {}
 message GetStatusResponse {
   string uptime = 1;
@@ -209,6 +217,10 @@ message GetStatusResponse {
   // Cluster status (empty string if not in a cluster)
   string cluster_role = 6;  // "primary" or "secondary"
   int32 cluster_node_id = 7; // node ID (0, 1, ...)
+  // #20691: presence-safe measurement status distinguishing measured zero
+  // from skipped, timed-out, or failed session counts while retaining the
+  // legacy scalar session_count.
+  SessionCountStatus session_count_status = 8;
 }
 
 message GetD11AttestationLedgerRequest {}
@@ -1017,9 +1029,18 @@ message ClearDHCPClientIdentifierResponse {
 }
 
 message GetRoutesRequest {}
+message RouteFamilyError {
+  string family = 1; // "inet", "inet6", or "unknown"
+  string error = 2;  // sanitized dump error message
+}
 message GetRoutesResponse {
   repeated RouteInfo routes = 1;
   bool truncated = 2;
+  // #20667: per-address-family dump failures when one family failed while
+  // another family still yielded routes. Empty when all dumped families
+  // succeeded (including genuinely empty families); cap-only truncated
+  // semantics are unchanged.
+  repeated RouteFamilyError family_errors = 3;
 }
 message RouteInfo {
   string destination = 1;

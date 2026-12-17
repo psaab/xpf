@@ -93,14 +93,47 @@ func (s *Server) GetRoutes(ctx context.Context, _ *pb.GetRoutesRequest) (*pb.Get
 	if err != nil {
 		// A total failure (no routes: every family's dump failed) stays a
 		// hard gRPC error. A partial per-family failure still has usable
-		// routes; the response now marks only cap truncation, so surface the
-		// family failure via logging and return its successful routes (#5125).
+		// routes; keep Truncated strictly for cap stops while exposing the
+		// failed family(ies) structurally in FamilyErrors (#5125, #20667).
 		if len(resp.Routes) == 0 {
 			return nil, frrStatusErr("get routes", err)
 		}
+		resp.FamilyErrors = routeFamilyErrorsFromErr(err)
 		slog.Warn("GetRoutes returning partial route dump", "error", err)
 	}
 	return resp, nil
+}
+
+func routeFamilyErrorsFromErr(err error) []*pb.RouteFamilyError {
+	if err == nil {
+		return nil
+	}
+	var subs []error
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		subs = joined.Unwrap()
+	}
+	if len(subs) == 0 {
+		subs = []error{err}
+	}
+	out := make([]*pb.RouteFamilyError, 0, len(subs))
+	for _, sub := range subs {
+		if sub == nil {
+			continue
+		}
+		msg := termsafe.SanitizeBlockForDisplay(sub.Error())
+		family := "unknown"
+		switch {
+		case strings.HasPrefix(msg, "inet6 "), strings.Contains(msg, "inet6 "):
+			family = "inet6"
+		case strings.HasPrefix(msg, "inet "), strings.Contains(msg, "inet "):
+			family = "inet"
+		}
+		out = append(out, &pb.RouteFamilyError{
+			Family: family,
+			Error:  msg,
+		})
+	}
+	return out
 }
 
 func (s *Server) GetOSPFStatus(ctx context.Context, req *pb.GetOSPFStatusRequest) (*pb.GetOSPFStatusResponse, error) {
