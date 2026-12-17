@@ -113,6 +113,11 @@ type asyncAuditWriter struct {
 	// warnRateLimited(), preventing a concurrent Close() or scrape from losing
 	// a drop or observing QueueDrops > DroppedWrites (#19508).
 	ownerDropped *atomic.Uint64
+	// lateDropped, when attached by a retirement tracker (e.g.
+	// TraceWriterStatsTracker), receives stopped-queue rejections directly so
+	// late callbacks waking up after writer eviction still increment exported
+	// totals without keeping the retired writer alive in memory (#20853).
+	lateDropped  *atomic.Uint64
 	dropped      atomic.Uint64
 	lastWarnMu   sync.Mutex
 	lastWarnTime time.Time
@@ -183,6 +188,14 @@ func (a *asyncAuditWriter) handle(it auditItem) {
 	a.write(it)
 }
 
+// setLateDroppedCounter attaches or clears a tracker-owned atomic counter for
+// post-retirement stopped-queue rejections under a.mu (#20853).
+func (a *asyncAuditWriter) setLateDroppedCounter(c *atomic.Uint64) {
+	a.mu.Lock()
+	a.lateDropped = c
+	a.mu.Unlock()
+}
+
 // enqueue offers a line to the writer WITHOUT BLOCKING. False means the queue
 // was full and the caller must count a drop.
 //
@@ -195,9 +208,13 @@ func (a *asyncAuditWriter) enqueue(it auditItem) bool {
 	a.mu.Lock()
 	if a.stopped.Load() {
 		// Retired: the goroutine is gone, so anything accepted here would never
-		// be written. Count into ownerDropped under a.mu so a concurrent scrape
-		// or retired-pending fold sees the drop immediately (#19508).
-		if a.ownerDropped != nil {
+		// be written. When a tracker-owned lateDropped counter is attached,
+		// record directly into it (rather than ownerDropped) so drops arriving
+		// after writer eviction are still exported without double-counting
+		// during the pre-eviction grace window (#19508, #20853).
+		if a.lateDropped != nil {
+			a.lateDropped.Add(1)
+		} else if a.ownerDropped != nil {
 			a.ownerDropped.Add(1)
 		}
 		a.mu.Unlock()

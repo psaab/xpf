@@ -117,6 +117,14 @@ func (a *syslogDropAccumulator) foldFor(c *SyslogClient, st SyslogDropStat) {
 	a.foldedByClient[c] = cur
 }
 
+// evictFinalizedClient drops a closed, finalized client pointer from
+// foldedByClient while preserving its cumulative totals in byKey so repeated
+// destination reloads never retain closed *SyslogClient objects or their
+// 128-slot event queues for daemon lifetime (#20793).
+func (a *syslogDropAccumulator) evictFinalizedClient(c *SyslogClient) {
+	delete(a.foldedByClient, c)
+}
+
 // forgetClient subtracts a reinstalled client's folded contribution:
 // the client is live again, so its counters are read from the client
 // itself and must not also remain in the retired totals. No-op when
@@ -218,6 +226,7 @@ func (p *retiredPending) foldInto(acc *syslogDropAccumulator) {
 		stable := delta.Writes == 0 && delta.Dials == 0 && delta.Cooldown == 0
 		if finalClaimed && stable {
 			delete(*p, c)
+			acc.evictFinalizedClient(c)
 		} else {
 			// Not final yet: advance the snapshot so the remainder is
 			// folded later, never twice, never lost.

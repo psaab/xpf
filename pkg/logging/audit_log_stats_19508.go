@@ -108,6 +108,23 @@ func auditLogStatFromWriter(sink string, w auditLogWriter) AuditLogStat {
 type auditLogAccumulator struct {
 	byKey          map[auditLogKey]*AuditLogStat
 	foldedByWriter map[auditLogWriter]AuditLogStat
+	// lateDropped holds one stable atomic counter per retired (sink, path) so
+	// post-eviction stopped-queue rejections from late callbacks remain
+	// visible in exported totals while retired writers are freed (#20853).
+	lateDropped map[auditLogKey]*atomic.Uint64
+}
+
+func (a *auditLogAccumulator) lateDroppedCounter(sink, path string) *atomic.Uint64 {
+	if a.lateDropped == nil {
+		a.lateDropped = make(map[auditLogKey]*atomic.Uint64)
+	}
+	k := auditLogKey{sink: sink, path: path}
+	c := a.lateDropped[k]
+	if c == nil {
+		c = &atomic.Uint64{}
+		a.lateDropped[k] = c
+	}
+	return c
 }
 
 // retireSnapshot folds a single pre-captured writer snapshot into the retired
@@ -246,10 +263,10 @@ func (p *auditLogRetiredPending) foldInto(acc *auditLogAccumulator) {
 }
 
 func (a *auditLogAccumulator) merge(live []AuditLogStat) []AuditLogStat {
-	if len(live) == 0 && len(a.byKey) == 0 {
+	if len(live) == 0 && len(a.byKey) == 0 && len(a.lateDropped) == 0 {
 		return nil
 	}
-	byKey := make(map[auditLogKey]AuditLogStat, len(live)+len(a.byKey))
+	byKey := make(map[auditLogKey]AuditLogStat, len(live)+len(a.byKey)+len(a.lateDropped))
 	for _, st := range live {
 		k := auditLogKey{sink: st.Sink, path: st.Path}
 		cur, ok := byKey[k]
@@ -267,6 +284,23 @@ func (a *auditLogAccumulator) merge(live []AuditLogStat) []AuditLogStat {
 			continue
 		}
 		cur.addCounts(*retired)
+		byKey[k] = cur
+	}
+	for k, late := range a.lateDropped {
+		n := late.Load()
+		if n == 0 {
+			continue
+		}
+		cur, ok := byKey[k]
+		if !ok {
+			byKey[k] = AuditLogStat{
+				Sink:          k.sink,
+				Path:          k.path,
+				DroppedWrites: n,
+			}
+			continue
+		}
+		cur.DroppedWrites += n
 		byKey[k] = cur
 	}
 	out := make([]AuditLogStat, 0, len(byKey))
@@ -320,10 +354,12 @@ func (t *TraceWriterStatsTracker) Swap(ptr *atomic.Pointer[TraceWriter], next *T
 	t.mu.Lock()
 	old := ptr.Swap(next)
 	if next != nil {
+		next.attachLateDroppedCounter(nil)
 		t.retired.forgetWriter(next)
 		t.pending.recordForget(next)
 	}
 	if old != nil && old != next {
+		old.attachLateDroppedCounter(t.retired.lateDroppedCounter(AuditLogSinkFlowTrace, old.Path()))
 		st := auditLogStatFromWriter(AuditLogSinkFlowTrace, old)
 		t.retired.retireSnapshot(old, st)
 		t.pending.recordSnapshot(old, st)

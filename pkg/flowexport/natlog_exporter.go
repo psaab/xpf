@@ -59,6 +59,17 @@ type NATAttributionExporter struct {
 	nowFn            func() time.Time
 	lastTemplate     time.Time
 	seq              atomic.Uint32
+	// sendMu serializes IPFIX template decisions, sequence reservation, and
+	// ordered template/data writes across concurrent Run() and FlushBatch()
+	// callers without holding e.mu across network writes or serializing syslog
+	// (#20728). Lock order: sendMu -> e.mu.
+	sendMu sync.Mutex
+
+	// admitMu + admitClosed atomically retire Enqueue admission before Run's
+	// final drain so an in-flight drain arriving after cancellation is either
+	// flushed before Run exits or rejected and counted in dropped (#20736).
+	admitMu     sync.RWMutex
+	admitClosed bool
 
 	eventsCh chan NATAttributionEvent
 	stopOnce sync.Once
@@ -515,12 +526,20 @@ func (e *NATAttributionExporter) closeConnsLocked() {
 }
 
 // Enqueue submits an event without blocking. Drops and increments Dropped if
-// the bounded queue is full.
+// the bounded queue is full or admission has been retired by shutdown (#20736).
 func (e *NATAttributionExporter) Enqueue(ev NATAttributionEvent) bool {
+	e.admitMu.RLock()
+	if e.admitClosed {
+		e.admitMu.RUnlock()
+		e.dropped.Add(1)
+		return false
+	}
 	select {
 	case e.eventsCh <- ev:
+		e.admitMu.RUnlock()
 		return true
 	default:
+		e.admitMu.RUnlock()
 		e.dropped.Add(1)
 		return false
 	}
@@ -554,6 +573,12 @@ func (e *NATAttributionExporter) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			// Atomically close admission BEFORE the final drain so every
+			// already-admitted event is flushed and every post-retirement
+			// Enqueue is rejected and counted in dropped (#20736).
+			e.admitMu.Lock()
+			e.admitClosed = true
+			e.admitMu.Unlock()
 			for {
 				select {
 				case ev := <-e.eventsCh:
@@ -590,6 +615,9 @@ func (e *NATAttributionExporter) Close() {
 	if e == nil {
 		return
 	}
+	e.admitMu.Lock()
+	e.admitClosed = true
+	e.admitMu.Unlock()
 	e.mu.Lock()
 	e.closed = true
 	e.dialGen++
@@ -622,6 +650,11 @@ func (e *NATAttributionExporter) flushBatch(events []NATAttributionEvent, allowR
 		return 0, 0
 	}
 	now := e.now().UTC()
+
+	// Serialize IPFIX template decision, sequence reservation, and ordered
+	// template/data writes across concurrent Run() and FlushBatch() callers
+	// without holding e.mu across network writes or serializing syslog (#20728).
+	e.sendMu.Lock()
 	e.mu.Lock()
 	hostname := e.hostname
 	obsDomain := e.obsDomainID
@@ -642,16 +675,13 @@ func (e *NATAttributionExporter) flushBatch(events []NATAttributionEvent, allowR
 	}
 	var seqStart uint32
 	if len(ipfixConns) > 0 {
-		// Reserve a contiguous sequence range under e.mu so concurrent Run()
-		// and TestNATLogging() flushes never emit overlapping IPFIX seqs.
+		// Reserve a contiguous sequence range under sendMu+e.mu so concurrent
+		// Run(), interim, and TestNATLogging() flushes emit ordered,
+		// template-first, non-overlapping IPFIX sequences (#20728).
 		seqStart = e.seq.Load()
 		e.seq.Add(uint32(len(events)))
 	}
 	e.mu.Unlock()
-
-	if allowRedial && (missingIPFIX > 0 || len(missingSyslogMinSev) > 0) {
-		e.maybeScheduleRedial()
-	}
 
 	ipfixSent := 0
 	if len(ipfixConns) > 0 {
@@ -682,7 +712,20 @@ func (e *NATAttributionExporter) flushBatch(events []NATAttributionEvent, allowR
 			e.sendFailed.Add(uint64(missingIPFIX * nPkts))
 		}
 	} else if missingIPFIX > 0 {
-		e.sendFailed.Add(uint64(missingIPFIX * len(events)))
+		// Packetize once with the same RFC 8158 encoder used for connected
+		// targets so SendFailed uses consistent datagram units regardless of
+		// whether a healthy sibling collector is connected (#20849).
+		pkts, _ := EncodeNATAttributionPackets(obsDomain, 0, events, now)
+		nPkts := len(pkts)
+		if nPkts == 0 {
+			nPkts = len(events)
+		}
+		e.sendFailed.Add(uint64(missingIPFIX * nPkts))
+	}
+	e.sendMu.Unlock()
+
+	if allowRedial && (missingIPFIX > 0 || len(missingSyslogMinSev) > 0) {
+		e.maybeScheduleRedial()
 	}
 
 	syslogSent := 0

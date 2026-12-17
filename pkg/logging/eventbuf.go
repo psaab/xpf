@@ -118,6 +118,12 @@ func (r EventRecord) TotalSessionCounters() (pkts, bytes uint64) {
 
 // EventBuffer is a thread-safe circular buffer for recent events.
 type EventBuffer struct {
+	// pubMu serializes concurrent Add publishers from BufSeq assignment through
+	// nonblocking subscriber fan-out so live subscribers observe strictly
+	// increasing BufSeq order matching the retained ring without blocking
+	// Latest/Subscribe readers (#20766). Lock order: pubMu -> mu, pubMu -> subMu.RLock.
+	pubMu sync.Mutex
+
 	mu    sync.RWMutex
 	buf   []EventRecord
 	size  int
@@ -128,6 +134,9 @@ type EventBuffer struct {
 	subMu   sync.RWMutex
 	subs    map[*Subscription]struct{}
 	maxSubs int // cap on concurrent subscribers (0 = unbounded)
+
+	// Test-only hook invoked after ring append and before subscriber fan-out (#20766).
+	beforeFanoutHook func(seq uint64)
 
 	// droppedTotal counts records lost across ALL subscribers because a
 	// subscriber's channel was full when Add fanned out (#5064). It is the
@@ -232,6 +241,9 @@ func NewEventBuffer(size int) *EventBuffer {
 // records were shed. A forensic consumer can no longer mistake a gapped
 // stream for a complete one.
 func (eb *EventBuffer) Add(rec EventRecord) {
+	eb.pubMu.Lock()
+	defer eb.pubMu.Unlock()
+
 	eb.mu.Lock()
 	eb.seq++
 	rec.BufSeq = eb.seq
@@ -243,6 +255,10 @@ func (eb *EventBuffer) Add(rec EventRecord) {
 		eb.evictedTotal.Add(1)
 	}
 	eb.mu.Unlock()
+
+	if eb.beforeFanoutHook != nil {
+		eb.beforeFanoutHook(rec.BufSeq)
+	}
 
 	eb.subMu.RLock()
 	for sub := range eb.subs {

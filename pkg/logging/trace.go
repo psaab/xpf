@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +23,12 @@ import (
 // errFileUnavailable is the cause attributed to a dropped audit-log line when
 // the writer's file handle is nil because a prior rotation reopen failed
 // (#3478 item 1). Shared by TraceWriter and LocalLogWriter.
-var errFileUnavailable = errors.New("audit log file unavailable (failed rotation)")
+var (
+	errFileUnavailable = errors.New("audit log file unavailable (failed rotation)")
+	// Test seams for deterministic rotation/reopen fault injection (#20742, #20748).
+	traceOpenFileFn   = openTraceFile
+	traceRemoveFileFn = os.Remove
+)
 
 // traceLogDir is the directory persistent flow-trace files are written to. It
 // is a dedicated, root-owned (0700) namespace UNDER /var/log rather than
@@ -441,6 +447,13 @@ func NewTraceWriter(opts *config.FlowTraceoptions) (*TraceWriter, error) {
 	if info, statErr := f.Stat(); statErr == nil {
 		tw.written = info.Size()
 	}
+	// Reconcile pre-existing excess numeric archive generations under the
+	// shared lock so lowering FileCount prunes stale .N..(.old-1) archives
+	// immediately rather than stranding them forever (#20748).
+	if pruneErr := pruneExcessTraceArchives(tw.path, tw.maxFiles); pruneErr != nil {
+		slog.Warn("flow-trace initial excess archive prune failed", "path", tw.path, "err", pruneErr)
+		tw.failedRotations.Add(1)
+	}
 	tw.seenRotateGen = lock.RotateGen()
 	lock.UnlockWrite()
 
@@ -449,6 +462,16 @@ func NewTraceWriter(opts *config.FlowTraceoptions) (*TraceWriter, error) {
 	tw.async = newAsyncAuditWriter(func(it auditItem) { tw.writeLine(it.line) }, &tw.droppedWrites)
 
 	return tw, nil
+}
+
+// attachLateDroppedCounter binds a tracker-owned post-retirement drop counter
+// to this writer's async queue so late callbacks arriving after writer eviction
+// still contribute to exported totals without retaining *TraceWriter (#20853).
+func (tw *TraceWriter) attachLateDroppedCounter(counter *atomic.Uint64) {
+	if tw == nil || tw.async == nil {
+		return
+	}
+	tw.async.setLateDroppedCounter(counter)
 }
 
 // Close closes the trace file.
@@ -698,6 +721,14 @@ func (tw *TraceWriter) rotate() error {
 		}
 	}
 	renameErr := os.Rename(tw.path, tw.path+".1")
+	if renameErr == nil && tw.lock != nil {
+		// Advance the shared rotation generation IMMEDIATELY on successful
+		// active-file rename while still holding tw.lock.LockWrite() so a
+		// sibling replacement writer never keeps appending to the rolled `.1`
+		// inode even if our own fresh reopen below fails (#20742). Keep
+		// tw.seenRotateGen tied to our own descriptor until reopen succeeds.
+		tw.lock.NoteRotation()
+	}
 
 	// #9057: ONE directory fsync covering the whole generational shift, the
 	// near-verbatim sibling of locallog.go's. The two writers were hardened
@@ -713,19 +744,21 @@ func (tw *TraceWriter) rotate() error {
 		tw.failedRotations.Add(1)
 	}
 
-	// Remove excess archive at .maxFiles (best-effort) so total retained files
-	// stay bounded at tw.maxFiles (active + .1..(.maxFiles-1), #20558).
-	if tw.maxFiles >= 2 {
-		excess := fmt.Sprintf("%s.%d", tw.path, tw.maxFiles)
-		if err := os.Remove(excess); err != nil && !os.IsNotExist(err) {
-			slog.Debug("trace rotate excess removal failed", "path", excess, "err", err)
+	// Reconcile ALL owned numeric archive generations >= tw.maxFiles so total
+	// retained files stay bounded at tw.maxFiles (active + .1..(.maxFiles-1))
+	// even after FileCount is lowered from a larger prior value (#20558, #20748).
+	if pruneErr := pruneExcessTraceArchives(tw.path, tw.maxFiles); pruneErr != nil {
+		slog.Debug("trace rotate excess archive prune failed", "path", tw.path, "err", pruneErr)
+		tw.failedRotations.Add(1)
+		if shiftErr == nil {
+			shiftErr = pruneErr
 		}
 	}
 
 	// Open fresh file (O_NOFOLLOW, regular-file checked, 0600). When the
 	// primary rename succeeded the active path no longer exists, so this
 	// creates a new empty file.
-	f, err := openTraceFile(tw.name)
+	f, err := traceOpenFileFn(tw.name)
 	if err != nil {
 		tw.failedRotations.Add(1)
 		return fmt.Errorf("reopen after rotate: %w", err)
@@ -741,15 +774,59 @@ func (tw *TraceWriter) rotate() error {
 		return fmt.Errorf("rotate rename %s: %w", tw.path, renameErr)
 	}
 	// The active file rotated cleanly (fresh empty file); reset the byte count
-	// and advance the shared rotation generation so any same-process reloaded
-	// writer reopens the fresh active file instead of the rolled `.1` inode
-	// (#20557). shiftErr is non-nil only when a retained generation could not
-	// be shifted; surface it so the caller warns, but the active rotation
-	// itself succeeded.
+	// and sync our descriptor's seenRotateGen to the generation already
+	// published when rename succeeded (#20557, #20742). shiftErr is non-nil
+	// only when a retained generation could not be shifted or pruned; surface
+	// it so the caller warns, while the active rotation itself succeeded.
 	tw.written = 0
 	if tw.lock != nil {
-		tw.lock.NoteRotation()
 		tw.seenRotateGen = tw.lock.RotateGen()
 	}
 	return shiftErr
+}
+
+// pruneExcessTraceArchives removes every owned numeric archive generation
+// `<base>.<N>` with N >= maxFiles (leaving unrelated similarly-prefixed names
+// untouched) under the caller's trace write lock (#20748).
+func pruneExcessTraceArchives(path string, maxFiles int) error {
+	if maxFiles < 2 {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	prefix := filepath.Base(path) + "."
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read trace dir for excess prune %s: %w", dir, err)
+	}
+	var firstErr error
+	removedAny := false
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		suffix := name[len(prefix):]
+		n, convErr := strconv.Atoi(suffix)
+		if convErr != nil || n < maxFiles || strconv.Itoa(n) != suffix {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		if rerr := traceRemoveFileFn(full); rerr != nil {
+			if os.IsNotExist(rerr) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = fmt.Errorf("remove excess trace archive %s: %w", full, rerr)
+			}
+		} else {
+			removedAny = true
+		}
+	}
+	if removedAny {
+		_ = fsatomic.SyncDir(dir)
+	}
+	return firstErr
 }
