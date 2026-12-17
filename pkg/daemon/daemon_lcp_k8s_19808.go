@@ -714,11 +714,12 @@ func (d *Daemon) syncK8sServiceGroupsToLB() {
 	groups := cloneK8sServiceGroups(d.k8sLastServiceGroups)
 	d.k8sMu.Unlock()
 
-	// Use EffectiveProgram() rather than State() so K8s Service sync never
-	// triggers an unnecessary lb_stats dataplane RPC (#20168).
-	prog := lbMgr.EffectiveProgram()
-	vipExists := make(map[string]struct{}, len(prog.VIPs))
-	for _, v := range prog.VIPs {
+	// Use ConfiguredVIPs() rather than State()/EffectiveProgram() so K8s
+	// Service sync never triggers an lb_stats RPC (#20168) or an extra full
+	// LB program build before batching updates (#20772).
+	vips := lbMgr.ConfiguredVIPs()
+	vipExists := make(map[string]struct{}, len(vips))
+	for _, v := range vips {
 		vipExists[v.Name] = struct{}{}
 	}
 
@@ -728,7 +729,7 @@ func (d *Daemon) syncK8sServiceGroupsToLB() {
 	}
 	claimsByVIP := make(map[string]map[k8sServiceOwner][]lb.BackendInput)
 	for _, g := range groups {
-		vipName := matchK8sServiceToVIP(prog.VIPs, g)
+		vipName := matchK8sServiceToVIP(vips, g)
 		if vipName == "" {
 			continue
 		}
@@ -833,36 +834,57 @@ func (d *Daemon) syncK8sServiceGroupsToLB() {
 		}
 	}
 
-	vipNames := make([]string, 0, len(byVIP))
-	for vipName := range byVIP {
-		vipNames = append(vipNames, vipName)
-	}
-	sort.Strings(vipNames)
-	degradedVIPs := make(map[string]string)
-	for _, vipName := range vipNames {
-		if err := lbMgr.SyncBackends(k8sLBAgentName, vipName, byVIP[vipName]); err != nil {
-			if errors.Is(err, lb.ErrTooManyBackends) {
-				// Pre-mutation capacity rejection leaves the previous agent
-				// overlay intact in lb.Manager; withdraw the obsolete backend
-				// set, drop active ownership so heartbeats do not keep stale
-				// endpoints alive indefinitely, and record degraded state while
-				// retaining desired groups for subsequent retries (#20603).
-				slog.Error("k8s: LB backend count exceeds capacity; withdrawing obsolete agent backends and marking VIP degraded",
-					"vip", vipName, "backends", len(byVIP[vipName]), "max", lb.MaxBackendsPerVIP, "err", err)
-				degradedVIPs[vipName] = err.Error()
-				delete(nextOwned, vipName)
-				if werr := lbMgr.SyncBackends(k8sLBAgentName, vipName, nil); werr != nil {
-					slog.Warn("k8s: failed to withdraw obsolete LB backends for oversized VIP", "vip", vipName, "err", werr)
-				}
-				continue
-			}
-			slog.Warn("k8s: failed to sync LB backends for VIP", "vip", vipName, "err", err)
-		}
+	batch := make(map[string][]lb.BackendInput, len(byVIP)+len(vanished))
+	for vipName, inputs := range byVIP {
+		batch[vipName] = inputs
 	}
 	// Withdraw backends for any previously K8s-owned VIP whose Service was deleted (#19808).
 	for _, vipName := range vanished {
-		if err := lbMgr.SyncBackends(k8sLBAgentName, vipName, nil); err != nil {
-			slog.Warn("k8s: failed to withdraw LB backends for deleted service VIP", "vip", vipName, "err", err)
+		batch[vipName] = nil
+	}
+
+	degradedVIPs := make(map[string]string)
+	if len(batch) > 0 {
+		perVIPErrs, err := lbMgr.SyncBackendsBatch(k8sLBAgentName, batch)
+		if err != nil {
+			slog.Warn("k8s: failed to push batched LB backends", "vips", len(batch), "err", err)
+		}
+		if len(perVIPErrs) > 0 {
+			errVIPs := make([]string, 0, len(perVIPErrs))
+			for vipName := range perVIPErrs {
+				errVIPs = append(errVIPs, vipName)
+			}
+			sort.Strings(errVIPs)
+			var withdrawOversized map[string][]lb.BackendInput
+			for _, vipName := range errVIPs {
+				verr := perVIPErrs[vipName]
+				if errors.Is(verr, lb.ErrTooManyBackends) {
+					// Pre-mutation capacity rejection leaves the previous agent
+					// overlay intact in lb.Manager; withdraw the obsolete backend
+					// set, drop active ownership so heartbeats do not keep stale
+					// endpoints alive indefinitely, and record degraded state while
+					// retaining desired groups for subsequent retries (#20603).
+					slog.Error("k8s: LB backend count exceeds capacity; withdrawing obsolete agent backends and marking VIP degraded",
+						"vip", vipName, "backends", len(byVIP[vipName]), "max", lb.MaxBackendsPerVIP, "err", verr)
+					degradedVIPs[vipName] = verr.Error()
+					delete(nextOwned, vipName)
+					if withdrawOversized == nil {
+						withdrawOversized = make(map[string][]lb.BackendInput)
+					}
+					withdrawOversized[vipName] = nil
+					continue
+				}
+				slog.Warn("k8s: failed to sync LB backends for VIP", "vip", vipName, "err", verr)
+			}
+			if len(withdrawOversized) > 0 {
+				wErrs, wErr := lbMgr.SyncBackendsBatch(k8sLBAgentName, withdrawOversized)
+				if wErr != nil {
+					slog.Warn("k8s: failed to push withdrawal for oversized LB VIPs", "err", wErr)
+				}
+				for vipName, verr := range wErrs {
+					slog.Warn("k8s: failed to withdraw obsolete LB backends for oversized VIP", "vip", vipName, "err", verr)
+				}
+			}
 		}
 	}
 

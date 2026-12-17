@@ -95,21 +95,22 @@ func ValidateAgentName(name string) error {
 // committed ONLY after `pushFn` succeeds. `ifIndexResolve` is always invoked
 // outside `mu`.
 type Manager struct {
-	mu               sync.Mutex
-	pushMu           sync.Mutex
-	cfg              *config.LoadBalancerConfig
-	agents           map[string]*agentEntry
-	pushFn           PushFunc
-	statsFn          StatsFunc
-	ifIndexResolve   IfIndexResolver
-	onAgentChange    func(AgentSyncSnapshot)
-	onAgentNotify    func()
-	agentSyncSeq     uint64
-	agentExportCount atomic.Uint64
-	lastDigest       string
-	syncPending      bool
-	dnatDrainPending bool
-	nowFn            func() time.Time
+	mu                sync.Mutex
+	pushMu            sync.Mutex
+	cfg               *config.LoadBalancerConfig
+	agents            map[string]*agentEntry
+	pushFn            PushFunc
+	statsFn           StatsFunc
+	ifIndexResolve    IfIndexResolver
+	onAgentChange     func(AgentSyncSnapshot)
+	onAgentNotify     func()
+	agentSyncSeq      uint64
+	agentExportCount  atomic.Uint64
+	programBuildCount atomic.Uint64
+	lastDigest        string
+	syncPending       bool
+	dnatDrainPending  bool
+	nowFn             func() time.Time
 
 	stopCh  chan struct{}
 	stopped chan struct{}
@@ -707,6 +708,7 @@ type effectiveSnapshot struct {
 // lock and clock sample (#19822), and resolves configured backend interface
 // names OUTSIDE m.mu.
 func (m *Manager) snapshotEffectiveProgram() effectiveSnapshot {
+	m.programBuildCount.Add(1)
 	m.mu.Lock()
 	now := m.now()
 	cfgCopy := cloneConfig(m.cfg)
