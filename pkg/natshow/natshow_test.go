@@ -367,12 +367,14 @@ func TestRenderPersistentDetailLoadedGolden(t *testing.T) {
 	// recovers it.
 	var ip4 [4]byte
 	copy(ip4[:], netip.MustParseAddr("203.0.113.1").AsSlice())
+	var portBE [2]byte
+	binary.BigEndian.PutUint16(portBE[:], 40000)
 	dp := &fakeReader{
 		pnat: pnat,
 		v4: []dataplane.SessionValue{
 			{Flags: dataplane.SessFlagSNAT, IsReverse: 0,
 				NATSrcIP:   binary.NativeEndian.Uint32(ip4[:]),
-				NATSrcPort: 40000},
+				NATSrcPort: binary.NativeEndian.Uint16(portBE[:])},
 		},
 	}
 	var b strings.Builder

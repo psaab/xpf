@@ -113,6 +113,13 @@ func (c *CLI) showNATSource(cfg *config.Config, args []string) error {
 		fmt.Println("Address-persistent: enabled")
 		fmt.Println()
 	}
+	// #20774: acquire one applied-verdict snapshot per display so every pool
+	// and rule row observes a consistent generation without taking the manager
+	// lock per row.
+	var runtimeVerdicts dpuserspace.AppliedNATSnapshotVerdicts
+	if cfg != nil && (len(cfg.Security.NAT.SourcePools) > 0 || len(cfg.Security.NAT.Source) > 0) {
+		runtimeVerdicts = c.natRuntimeVerdicts()
+	}
 	// Show configured source NAT pools
 	if cfg != nil && len(cfg.Security.NAT.SourcePools) > 0 {
 		fmt.Println("Source NAT pools:")
@@ -124,7 +131,7 @@ func (c *CLI) showNATSource(cfg *config.Config, args []string) error {
 			// `sourceNATPoolNotInstalled`, the detail view via
 			// `SourceNATPoolReportablePorts`' reason — and this one, the view an
 			// operator reaches by typing the shortest command, did not.
-			if line := natNotInstalledLine(c.sourceNATPoolNotInstalledRuntime(cfg, pool, name, c.natRuntimeVerdicts()), true); line != "" {
+			if line := natNotInstalledLine(c.sourceNATPoolNotInstalledRuntime(cfg, pool, name, runtimeVerdicts), true); line != "" {
 				fmt.Println(line)
 			}
 			for _, addr := range pool.Addresses {
@@ -159,7 +166,7 @@ func (c *CLI) showNATSource(cfg *config.Config, args []string) error {
 				action := natshow.SourceRuleAction(rule)
 				fmt.Printf("  Rule: %s -> %s\n", rule.Name, action)
 				fmt.Printf("    Match source-address: %s\n", natshow.RuleMatchSource(rule))
-				if line := natNotInstalledLine(c.sourceNATRuleNotInstalledRuntime(cfg, rs.Name, rule, c.natRuntimeVerdicts()), true); line != "" {
+				if line := natNotInstalledLine(c.sourceNATRuleNotInstalledRuntime(cfg, rs.Name, rule, runtimeVerdicts), true); line != "" {
 					fmt.Println(line)
 				}
 			}
@@ -280,23 +287,28 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 			config.ZoneQuarantineExcludedReason(rs.ToZone, cfg) != ""
 	}
 
-	// Interface-mode pools (count from rules, deduplicated by zone pair).
-	ifacePoolSeen := make(map[ruleSetKey]struct{})
+	// Interface-mode pools: deduplicate displayed rows by typed configured
+	// scope (zone, interface, routing-instance, default, any) so distinct
+	// interface- or routing-instance-scoped rule-sets sharing zone fields do
+	// not collapse (#20659). Keep ruleSetKey{FromZone, ToZone} solely for
+	// measured zone-pair session lookups below.
+	ifacePoolSeen := make(map[natshow.NATScopeKey]struct{})
 	for _, rs := range cfg.Security.NAT.Source {
-		key := ruleSetKey{from: rs.FromZone, to: rs.ToZone}
+		scopeKey := natshow.NATRuleSetScopeKey(rs)
+		zoneKey := ruleSetKey{from: rs.FromZone, to: rs.ToZone}
 		for _, rule := range rs.Rules {
 			if rule.Then.Interface {
-				if _, exists := ifacePoolSeen[key]; exists {
+				if _, exists := ifacePoolSeen[scopeKey]; exists {
 					continue
 				}
-				ifacePoolSeen[key] = struct{}{}
+				ifacePoolSeen[scopeKey] = struct{}{}
 				pools = append(pools, poolInfo{
 					name:            fmt.Sprintf("%s (interface)", natshow.NATScopeSlashLabelCLI(rs)),
 					address:         "interface",
 					isIface:         true,
 					zoneScoped:      natshow.NATRuleSetZoneScoped(rs, false),
 					pairQuarantined: sourcePairQuarantined(rs),
-					key:             key,
+					key:             zoneKey,
 				})
 			}
 		}
@@ -379,6 +391,11 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 		}
 	}
 
+	// #20774: read applied NAT verdicts once for the whole summary table.
+	var summaryVerdicts dpuserspace.AppliedNATSnapshotVerdicts
+	if len(cfg.Security.NAT.SourcePools) > 0 {
+		summaryVerdicts = c.natRuntimeVerdicts()
+	}
 	fmt.Printf("Total active translations: %d\n", totalSNAT)
 	fmt.Printf("Total pools: %d\n", len(pools))
 	fmt.Println()
@@ -390,7 +407,7 @@ func (c *CLI) showNATSourceSummary(cfg *config.Config) error {
 		// live capacity.
 		poolDisarm := ""
 		if pl, ok := cfg.Security.NAT.SourcePools[p.name]; ok {
-			poolDisarm = c.sourceNATPoolNotInstalledRuntime(cfg, pl, p.name, c.natRuntimeVerdicts())
+			poolDisarm = c.sourceNATPoolNotInstalledRuntime(cfg, pl, p.name, summaryVerdicts)
 		}
 		ports := "N/A"
 		avail := "N/A"
@@ -524,6 +541,8 @@ func (c *CLI) showNATSourcePool(cfg *config.Config, poolName string) error {
 	detailOccupancy := c.sourceNATPoolOccupancy()
 
 	detailOverBudget := config.SourceNATAggregateOverBudgetPools(cfg)
+	// #20774: read applied NAT verdicts once for the pool detail display.
+	detailVerdicts := c.natRuntimeVerdicts()
 	for _, name := range sortedInstanceNames(cfg.Security.NAT.SourcePools) {
 		pool := cfg.Security.NAT.SourcePools[name]
 		if !showAll && name != poolName {
@@ -542,10 +561,8 @@ func (c *CLI) showNATSourcePool(cfg *config.Config, poolName string) error {
 		// #16547: fold in the runtime quarantine so the Unusable line and
 		// the counter gate below see it. Config verdict wins.
 		unusable := cfgUnusable
-		if unusable == "" {
-			if v := c.natRuntimeVerdicts(); v.Available {
-				unusable = v.SourceNATPools[name]
-			}
+		if unusable == "" && detailVerdicts.Available {
+			unusable = detailVerdicts.SourceNATPools[name]
 		}
 		totalPorts := int(ports)
 		portUtilizationNA := pool.PortNoTranslation
@@ -651,6 +668,8 @@ func (c *CLI) showNATSourceRuleSet(cfg *config.Config, rsName string) error {
 		}
 		fmt.Printf("Rule-set: %s\n", rs.Name)
 		fmt.Printf("  %s\n", natshow.NATScopeHeaderCLI(rs, cfg, false))
+		// #20774: acquire one applied-verdict snapshot for the rule-set listing.
+		rsVerdicts := c.natRuntimeVerdicts()
 		for _, rule := range rs.Rules {
 			// #8580: one shared computation for every surface — see
 			// natshow.SourceRuleAction. This copy defaulted to "interface",
@@ -664,7 +683,7 @@ func (c *CLI) showNATSourceRuleSet(cfg *config.Config, rsName string) error {
 			srcMatch := natshow.RuleMatchSource(rule)
 			dstMatch := natshow.RuleMatchDestination(rule)
 			fmt.Printf("    Match: source %s destination %s\n", srcMatch, dstMatch)
-			excludedReason := c.sourceNATRuleNotInstalledRuntime(cfg, rs.Name, rule, c.natRuntimeVerdicts())
+			excludedReason := c.sourceNATRuleNotInstalledRuntime(cfg, rs.Name, rule, rsVerdicts)
 			if line := natNotInstalledLine(excludedReason, true); line != "" {
 				fmt.Println("  " + line)
 			}
@@ -702,6 +721,8 @@ func (c *CLI) showNATSourceRuleAll(cfg *config.Config, ruleName string) error {
 	}
 
 	cr := c.applyResult()
+	// #20774: acquire one applied-verdict snapshot for the whole rule listing.
+	allRuleVerdicts := c.natRuntimeVerdicts()
 	totalRules := 0
 	for _, rs := range cfg.Security.NAT.Source {
 		for _, rule := range rs.Rules {
@@ -723,7 +744,7 @@ func (c *CLI) showNATSourceRuleAll(cfg *config.Config, ruleName string) error {
 			fmt.Printf("Rule-set: %-20s Rule: %-12s %s  Action: %s\n",
 				rs.Name, rule.Name, natshow.NATScopeLabelCLI(rs, false), action)
 			fmt.Printf("  Match: source %s destination %s\n", srcMatch, dstMatch)
-			excludedReason := c.sourceNATRuleNotInstalledRuntime(cfg, rs.Name, rule, c.natRuntimeVerdicts())
+			excludedReason := c.sourceNATRuleNotInstalledRuntime(cfg, rs.Name, rule, allRuleVerdicts)
 			if line := natNotInstalledLine(excludedReason, true); line != "" {
 				fmt.Println(line)
 			}
@@ -904,11 +925,9 @@ func (c *CLI) showNATDestinationSummary(cfg *config.Config) error {
 		return name
 	}
 
-	// Count active DNAT sessions per pool and per rule-set
+	// Count active DNAT sessions per pool and per ingress zone (#20885).
 	poolHits := make(map[string]int)
 	totalDNAT := 0
-	type ruleSetKey struct{ from, to string }
-	rsSessions := make(map[ruleSetKey]int)
 	fromZoneSessions := make(map[string]int)
 
 	var cr *dataplane.ApplyResult
@@ -940,23 +959,23 @@ func (c *CLI) showNATDestinationSummary(cfg *config.Config) error {
 		errV4 := c.dp.IterateSessions(func(_ dataplane.SessionKey, val dataplane.SessionValue) bool {
 			if val.IsReverse == 0 && val.Flags&dataplane.SessFlagDNAT != 0 {
 				totalDNAT++
-				fromZone := zoneByID[val.IngressZone]
-				rsSessions[ruleSetKey{fromZone, zoneByID[val.EgressZone]}]++
-				fromZoneSessions[fromZone]++
+				fromZoneSessions[zoneByID[val.IngressZone]]++
 			}
 			return true
 		})
 		errV6 := c.dp.IterateSessionsV6(func(_ dataplane.SessionKeyV6, val dataplane.SessionValueV6) bool {
 			if val.IsReverse == 0 && val.Flags&dataplane.SessFlagDNAT != 0 {
 				totalDNAT++
-				fromZone := zoneByID[val.IngressZone]
-				rsSessions[ruleSetKey{fromZone, zoneByID[val.EgressZone]}]++
-				fromZoneSessions[fromZone]++
+				fromZoneSessions[zoneByID[val.IngressZone]]++
 			}
 			return true
 		})
 		warnSessionScan(errV4, errV6)
 	}
+
+	// #20776: compute per-pool installation labels in a single rule pass rather
+	// than rescanning all rules per pool.
+	poolNotInstalled := destNATPoolsNotInstalled(cfg)
 
 	fmt.Printf("Total active translations: %d\n", totalDNAT)
 	fmt.Printf("Total pools: %d\n", len(dnat.Pools))
@@ -975,13 +994,13 @@ func (c *CLI) showNATDestinationSummary(cfg *config.Config) error {
 		// #7473: a pool whose every referencing rule is excluded is not
 		// translating, and the Hits column above would otherwise read as
 		// "no traffic" rather than "not installed".
-		if reason := destNATPoolNotInstalled(cfg, name); reason != "" {
+		if reason := poolNotInstalled[name]; reason != "" {
 			fmt.Println(natNotInstalledLine(reason, false))
 		}
 	}
 
-	// Per-rule-set session counts
-	showZonePairs := len(rsSessions) > 0
+	// Per-rule-set session counts (#20885: gated on ingress-zone tally).
+	showZonePairs := len(fromZoneSessions) > 0
 	if !showZonePairs {
 		for _, rs := range dnat.RuleSets {
 			if config.ZoneQuarantineExcludedReason(rs.FromZone, cfg) != "" ||
@@ -995,7 +1014,6 @@ func (c *CLI) showNATDestinationSummary(cfg *config.Config) error {
 		fmt.Println()
 		fmt.Printf("%-30s %-12s\n", "Rule-set (from -> to)", "Sessions")
 		for _, rs := range dnat.RuleSets {
-			key := ruleSetKey{rs.FromZone, rs.ToZone}
 			if !natshow.NATRuleSetZoneScoped(rs, true) {
 				continue
 			}
@@ -1006,14 +1024,7 @@ func (c *CLI) showNATDestinationSummary(cfg *config.Config) error {
 					config.ZoneQuarantineLiveCountersUnavailable)
 				continue
 			}
-			if rs.ToZone == "" {
-				if cnt := fromZoneSessions[rs.FromZone]; cnt > 0 {
-					fmt.Printf("%-30s %-12d\n",
-						fmt.Sprintf("%s -> %s", zoneLabel(rs.FromZone), zoneLabel(rs.ToZone)), cnt)
-				}
-				continue
-			}
-			if cnt, ok := rsSessions[key]; ok {
+			if cnt := fromZoneSessions[rs.FromZone]; cnt > 0 {
 				fmt.Printf("%-30s %-12d\n",
 					fmt.Sprintf("%s -> %s", zoneLabel(rs.FromZone), zoneLabel(rs.ToZone)), cnt)
 			}

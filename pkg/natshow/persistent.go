@@ -66,6 +66,112 @@ func RenderPersistent(w io.Writer, dp Reader) {
 	}
 }
 
+type persistentNATKey struct {
+	addr          netip.Addr
+	port          uint16
+	protocol      uint8
+	routingDomain uint32
+}
+
+type persistentNATEndpointKey struct {
+	addr netip.Addr
+	port uint16
+}
+
+// natSessionPortHostOrder decodes a BPF/Rust-mirrored __be16 port stored in
+// native-endian uint16 form into host byte order (#20646). Matches the
+// native-endian byte recovery used for SessionValue.NATSrcIP above and
+// ntohs(val.NATSrcPort) in pkg/cli/cli_show_flow.go.
+func natSessionPortHostOrder(raw uint16) uint16 {
+	var b [2]byte
+	binary.NativeEndian.PutUint16(b[:], raw)
+	return binary.BigEndian.Uint16(b[:])
+}
+
+// tallyPersistentSessions counts active forward SNAT sessions matching the
+// requested persistent NAT bindings. Maps are preseeded with only the target
+// keys derived from bindings so unrelated translated endpoints are never
+// retained (#20773), and mirrored session ports are decoded from network order
+// once at the walk boundary (#20646).
+func tallyPersistentSessions(ctx context.Context, dp Reader, bindings []*dataplane.PersistentNATBinding) (map[persistentNATKey]int, map[persistentNATEndpointKey]int, error) {
+	var legacySessionCounts map[persistentNATEndpointKey]int
+	sessionCounts := make(map[persistentNATKey]int)
+	for _, b := range bindings {
+		if b.Protocol == 0 && b.RoutingScope == 0 {
+			if legacySessionCounts == nil {
+				legacySessionCounts = make(map[persistentNATEndpointKey]int)
+			}
+			legacySessionCounts[persistentNATEndpointKey{b.NatIP, b.NatPort}] = 0
+			continue
+		}
+		sessionCounts[persistentNATKey{
+			addr:          b.NatIP,
+			port:          b.NatPort,
+			protocol:      b.Protocol,
+			routingDomain: persistentRoutingScopeWire(b.RoutingScope),
+		}] = 0
+	}
+	scanErr := walkSessionEntries(ctx, dp,
+		func(key dataplane.SessionKey, val dataplane.SessionValue) {
+			if val.IsReverse == 0 && val.Flags&dataplane.SessFlagSNAT != 0 {
+				// SessionValue.NATSrcIP is a `uint32` holding the IP's
+				// network-order bytes in native-endian word form (the
+				// BPF `__be32` is serialized as native-endian uint32 by
+				// cilium/ebpf; see CLAUDE.md "Byte Order"). Recover the
+				// original 4 bytes via NativeEndian.PutUint32 to match
+				// conntrack/gc.go:277-279's storage path. Do NOT use
+				// BigEndian here — that would re-swap the bytes.
+				var ip4 [4]byte
+				binary.NativeEndian.PutUint32(ip4[:], val.NATSrcIP)
+				addr := netip.AddrFrom4(ip4)
+				port := natSessionPortHostOrder(val.NATSrcPort)
+				if legacySessionCounts != nil {
+					ek := persistentNATEndpointKey{addr, port}
+					if _, ok := legacySessionCounts[ek]; ok {
+						legacySessionCounts[ek]++
+					}
+				}
+				if len(sessionCounts) > 0 {
+					nk := persistentNATKey{
+						addr:          addr,
+						port:          port,
+						protocol:      key.Protocol,
+						routingDomain: persistentRoutingScopeWire(val.RoutingDomain),
+					}
+					if _, ok := sessionCounts[nk]; ok {
+						sessionCounts[nk]++
+					}
+				}
+			}
+		},
+		func(key dataplane.SessionKeyV6, val dataplane.SessionValueV6) {
+			if val.IsReverse == 0 && val.Flags&dataplane.SessFlagSNAT != 0 {
+				// Match conntrack/gc.go:397 — no Unmap, the binding
+				// stores the 16-byte form for v6 NAT.
+				addr := netip.AddrFrom16(val.NATSrcIP)
+				port := natSessionPortHostOrder(val.NATSrcPort)
+				if legacySessionCounts != nil {
+					ek := persistentNATEndpointKey{addr, port}
+					if _, ok := legacySessionCounts[ek]; ok {
+						legacySessionCounts[ek]++
+					}
+				}
+				if len(sessionCounts) > 0 {
+					nk := persistentNATKey{
+						addr:          addr,
+						port:          port,
+						protocol:      key.Protocol,
+						routingDomain: persistentRoutingScopeWire(val.RoutingDomain),
+					}
+					if _, ok := sessionCounts[nk]; ok {
+						sessionCounts[nk]++
+					}
+				}
+			}
+		})
+	return sessionCounts, legacySessionCounts, scanErr
+}
+
 // RenderPersistentDetail renders per-binding detail for persistent-NAT
 // bindings, including current session counts per translated endpoint,
 // protocol and routing scope. ctx is the admission-lease context (#7315);
@@ -82,74 +188,7 @@ func RenderPersistentDetail(ctx context.Context, w io.Writer, dp Reader) {
 		io.WriteString(w, "No persistent NAT bindings\n")
 		return
 	}
-	// natKey uses a unified `netip.Addr` so v4 and v6 NAT IPs share
-	// one map. v4 sessions are stored via `netip.AddrFrom4` and v6
-	// sessions via `netip.AddrFrom16` — matching the producer side
-	// in conntrack/gc.go (Save calls). Persistent-NAT bindings store
-	// `netip.Addr` directly. Protocol comes from the session 5-tuple;
-	// session RoutingDomain 0 and helper wire marker 1 both represent
-	// the default scope and are normalized before joining.
-	type natKey struct {
-		addr          netip.Addr
-		port          uint16
-		protocol      uint8
-		routingDomain uint32
-	}
-	type natEndpointKey struct {
-		addr netip.Addr
-		port uint16
-	}
-	// Pre-#16647 bindings have neither protocol nor routing scope. Preserve
-	// their historical endpoint-only tally without paying for a second map
-	// when every binding has a complete lease identity.
-	var legacySessionCounts map[natEndpointKey]int
-	for _, b := range bindings {
-		if b.Protocol == 0 && b.RoutingScope == 0 {
-			legacySessionCounts = make(map[natEndpointKey]int)
-			break
-		}
-	}
-	sessionCounts := make(map[natKey]int)
-	scanErr := walkSessionEntries(ctx, dp,
-		func(key dataplane.SessionKey, val dataplane.SessionValue) {
-			if val.IsReverse == 0 && val.Flags&dataplane.SessFlagSNAT != 0 {
-				// SessionValue.NATSrcIP is a `uint32` holding the IP's
-				// network-order bytes in native-endian word form (the
-				// BPF `__be32` is serialized as native-endian uint32 by
-				// cilium/ebpf; see CLAUDE.md "Byte Order"). Recover the
-				// original 4 bytes via NativeEndian.PutUint32 to match
-				// conntrack/gc.go:277-279's storage path. Do NOT use
-				// BigEndian here — that would re-swap the bytes.
-				var ip4 [4]byte
-				binary.NativeEndian.PutUint32(ip4[:], val.NATSrcIP)
-				addr := netip.AddrFrom4(ip4)
-				if legacySessionCounts != nil {
-					legacySessionCounts[natEndpointKey{addr, val.NATSrcPort}]++
-				}
-				sessionCounts[natKey{
-					addr:          addr,
-					port:          val.NATSrcPort,
-					protocol:      key.Protocol,
-					routingDomain: persistentRoutingScopeWire(val.RoutingDomain),
-				}]++
-			}
-		},
-		func(key dataplane.SessionKeyV6, val dataplane.SessionValueV6) {
-			if val.IsReverse == 0 && val.Flags&dataplane.SessFlagSNAT != 0 {
-				// Match conntrack/gc.go:397 — no Unmap, the binding
-				// stores the 16-byte form for v6 NAT.
-				addr := netip.AddrFrom16(val.NATSrcIP)
-				if legacySessionCounts != nil {
-					legacySessionCounts[natEndpointKey{addr, val.NATSrcPort}]++
-				}
-				sessionCounts[natKey{
-					addr:          addr,
-					port:          val.NATSrcPort,
-					protocol:      key.Protocol,
-					routingDomain: persistentRoutingScopeWire(val.RoutingDomain),
-				}]++
-			}
-		})
+	sessionCounts, legacySessionCounts, scanErr := tallyPersistentSessions(ctx, dp, bindings)
 
 	noteSessionScanError(w, scanErr)
 	fmt.Fprintf(w, "Total persistent NAT bindings: %d\n\n", len(bindings))
@@ -163,9 +202,9 @@ func RenderPersistentDetail(ctx context.Context, w io.Writer, dp Reader) {
 		}
 		var sessions int
 		if b.Protocol == 0 && b.RoutingScope == 0 {
-			sessions = legacySessionCounts[natEndpointKey{b.NatIP, b.NatPort}]
+			sessions = legacySessionCounts[persistentNATEndpointKey{b.NatIP, b.NatPort}]
 		} else {
-			sessions = sessionCounts[natKey{
+			sessions = sessionCounts[persistentNATKey{
 				addr:          b.NatIP,
 				port:          b.NatPort,
 				protocol:      b.Protocol,

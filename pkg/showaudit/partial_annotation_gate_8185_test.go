@@ -386,7 +386,7 @@ func detectPartialAnnotations(t *testing.T) []string {
 // callsLocalVerdictHelper reports whether `rec` reaches a family predicate
 // through a same-package callee, i.e. by a path other than the discarded call.
 func callsLocalVerdictHelper(p *parsedPkg, rec *fnRec, preds []string) bool {
-	for _, callee := range calleeNames(rec.fd) {
+	for _, callee := range localCalleeKeys(p, rec.fd) {
 		cr, ok := p.funcs[callee]
 		if !ok {
 			continue

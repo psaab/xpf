@@ -573,7 +573,7 @@ func TestSixAnnotatedNATRenderersCoveredByNATCensuses19566(t *testing.T) {
 			key:        "showNATDestinationSummary",
 			id:         "pkg/cli/cli_show_nat.go:showNATDestinationSummary",
 			familyName: familyDestinationNAT,
-			stripCalls: []string{"destNATRuleNotInstalled", "destNATPoolNotInstalled"},
+			stripCalls: []string{"destNATRuleNotInstalled", "destNATPoolsNotInstalled"},
 		},
 		{
 			dir:        "pkg/natshow",

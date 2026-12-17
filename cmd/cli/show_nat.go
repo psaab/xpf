@@ -269,15 +269,30 @@ func (c *ctl) showNATSourceSummary() error {
 		"Pool", "Address", "Ports", "Used", "Available", "Utilization")
 	for _, p := range resp.Pools {
 		ports := "N/A"
+		used := fmt.Sprintf("%d", p.UsedPorts)
 		avail := "N/A"
 		util := "N/A"
 		if !p.IsInterface {
 			ports = fmt.Sprintf("%d", p.TotalPorts)
-			avail = fmt.Sprintf("%d", p.AvailablePorts)
 			util = p.Utilization
+			// #20662: when occupancy is unknown, do not render the wire
+			// fallback UsedPorts=0 / AvailablePorts=TotalPorts as full
+			// availability alongside Utilization="unknown". Configured capacity
+			// (ports) remains numeric, and address-only "NOT APPLICABLE" is
+			// preserved.
+			if p.Utilization == "unknown" {
+				used = "unknown"
+				avail = "unknown"
+			} else if p.Utilization == "NOT APPLICABLE" {
+				ports = "NOT APPLICABLE"
+				used = "N/A"
+				avail = "NOT APPLICABLE"
+			} else {
+				avail = fmt.Sprintf("%d", p.AvailablePorts)
+			}
 		}
-		fmt.Printf("%-20s %-20s %-8s %-8d %-12s %-12s\n",
-			p.Name, p.Address, ports, p.UsedPorts, avail, util)
+		fmt.Printf("%-20s %-20s %-8s %-8s %-12s %-12s\n",
+			p.Name, p.Address, ports, used, avail, util)
 		if line := remoteNATNotInstalledLine(p.NotInstalled, p.NotInstalledReason); line != "" {
 			fmt.Println(line)
 		}
@@ -324,9 +339,22 @@ func (c *ctl) showNATPoolStats(name string) error {
 		fmt.Printf("Pool name: %s\n", p.Name)
 		fmt.Printf("  Address: %s\n", p.Address)
 		if !p.IsInterface {
-			fmt.Printf("  Ports allocated: %d\n", p.UsedPorts)
-			fmt.Printf("  Ports available: %d\n", p.AvailablePorts)
-			fmt.Printf("  Utilization: %s\n", p.Utilization)
+			switch p.Utilization {
+			case "unknown":
+				// #20662: honor unknown occupancy instead of printing full
+				// numeric availability from the wire fallback.
+				fmt.Printf("  Ports allocated: unknown\n")
+				fmt.Printf("  Ports available: unknown\n")
+				fmt.Printf("  Utilization: %s\n", p.Utilization)
+			case "NOT APPLICABLE":
+				fmt.Printf("  Ports allocated: NOT APPLICABLE\n")
+				fmt.Printf("  Ports available: NOT APPLICABLE\n")
+				fmt.Printf("  Utilization: %s\n", p.Utilization)
+			default:
+				fmt.Printf("  Ports allocated: %d\n", p.UsedPorts)
+				fmt.Printf("  Ports available: %d\n", p.AvailablePorts)
+				fmt.Printf("  Utilization: %s\n", p.Utilization)
+			}
 		} else {
 			fmt.Printf("  Active sessions: %d\n", p.UsedPorts)
 		}
@@ -474,6 +502,9 @@ func (c *ctl) showNATDestinationSummary() error {
 		names = append(names, name)
 	}
 	slices.Sort(names)
+	// #20776: compute derived pool not-installed labels once in a single pass
+	// over resp.Rules rather than rescanning all rules per pool.
+	poolNotInstalled := remoteDestPoolsNotInstalled(resp.Rules)
 	for _, name := range names {
 		p := pools[name]
 		portStr := "-"
@@ -484,7 +515,7 @@ func (c *ctl) showNATDestinationSummary() error {
 		// #15773: a pool every referencing rule was refused for is not
 		// merely quiet. resp.Pools carries no verdict, so derive it from
 		// the rule rows: all referencing rules NotInstalled.
-		if reason := remoteDestPoolNotInstalled(resp.Rules, name); reason != "" {
+		if reason := poolNotInstalled[name]; reason != "" {
 			fmt.Println("  NOT INSTALLED — " + reason)
 		}
 	}
@@ -568,12 +599,24 @@ func (c *ctl) showNATDestinationPool(poolName string) error {
 	return nil
 }
 
-// remoteDestPoolNotInstalled returns a reason when every rule referencing
-// poolName is NotInstalled, mirroring the local CLI's derived pool verdict.
-func remoteDestPoolNotInstalled(rules []*pb.NATDestInfo, poolName string) string {
-	referencing, excluded := 0, 0
-	reason := ""
+// remoteDestPoolsNotInstalled folds referencing/excluded counts and reasons
+// per pool in a single pass over rules, preserving the legacy TranslateIp
+// fallback (#20776).
+func remoteDestPoolsNotInstalled(rules []*pb.NATDestInfo) map[string]string {
+	return reduceRemoteDestPoolsNotInstalled(rules, nil)
+}
+
+func reduceRemoteDestPoolsNotInstalled(rules []*pb.NATDestInfo, onRuleVisit func()) map[string]string {
+	type poolTally struct {
+		referencing int
+		excluded    int
+		reason      string
+	}
+	tallies := make(map[string]*poolTally)
 	for _, r := range rules {
+		if onRuleVisit != nil {
+			onRuleVisit()
+		}
 		if r == nil {
 			continue
 		}
@@ -581,19 +624,36 @@ func remoteDestPoolNotInstalled(rules []*pb.NATDestInfo, poolName string) string
 		if name == "" {
 			name = r.TranslateIp
 		}
-		if name != poolName {
+		if name == "" {
 			continue
 		}
-		referencing++
+		t := tallies[name]
+		if t == nil {
+			t = &poolTally{}
+			tallies[name] = t
+		}
+		t.referencing++
 		if r.NotInstalled {
-			excluded++
-			reason = r.NotInstalledReason
+			t.excluded++
+			t.reason = r.NotInstalledReason
 		}
 	}
-	if referencing > 0 && referencing == excluded {
-		return reason
+	reasons := make(map[string]string)
+	for name, t := range tallies {
+		if t.referencing > 0 && t.referencing == t.excluded {
+			reasons[name] = t.reason
+		}
 	}
-	return ""
+	return reasons
+}
+
+// remoteDestPoolNotInstalled returns a reason when every rule referencing
+// poolName is NotInstalled, mirroring the local CLI's derived pool verdict.
+func remoteDestPoolNotInstalled(rules []*pb.NATDestInfo, poolName string) string {
+	if poolName == "" {
+		return ""
+	}
+	return remoteDestPoolsNotInstalled(rules)[poolName]
 }
 
 func (c *ctl) showNATDNATRuleStats(ruleSet, rule string) error {

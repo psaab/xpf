@@ -36,8 +36,9 @@ func RenderDestRuleDetail(ctx context.Context, w io.Writer, cfg *config.Config, 
 	if crFn != nil {
 		cr = crFn()
 	}
-	type ruleSetKey struct{ from, to string }
-	rsSessions := make(map[ruleSetKey]int)
+	// #20885: eligible destination rule-sets carry no `to` scope
+	// (NATRuleSetZoneScoped requires empty ToZone/ToInterface/ToRoutingInstance),
+	// so only ingress-zone totals can reach output.
 	fromZoneSessions := make(map[string]int)
 	var scanErr error
 	// #7423 rows 3+4: ONE armed predicate. The session scan already had this
@@ -62,16 +63,12 @@ func RenderDestRuleDetail(ctx context.Context, w io.Writer, cfg *config.Config, 
 		scanErr = walkSessionValues(ctx, dp,
 			func(val dataplane.SessionValue) {
 				if val.IsReverse == 0 && val.Flags&dataplane.SessFlagDNAT != 0 {
-					fromZone := zoneByID[val.IngressZone]
-					rsSessions[ruleSetKey{fromZone, zoneByID[val.EgressZone]}]++
-					fromZoneSessions[fromZone]++
+					fromZoneSessions[zoneByID[val.IngressZone]]++
 				}
 			},
 			func(val dataplane.SessionValueV6) {
 				if val.IsReverse == 0 && val.Flags&dataplane.SessFlagDNAT != 0 {
-					fromZone := zoneByID[val.IngressZone]
-					rsSessions[ruleSetKey{fromZone, zoneByID[val.EgressZone]}]++
-					fromZoneSessions[fromZone]++
+					fromZoneSessions[zoneByID[val.IngressZone]]++
 				}
 			})
 	}
@@ -207,12 +204,8 @@ func RenderDestRuleDetail(ctx context.Context, w io.Writer, cfg *config.Config, 
 			fmt.Fprintf(w, "  Rule-set %s: sessions for this zone pair: %s\n\n",
 				rs.Name, natScopeNATCounterUnmeasured)
 		} else if armed {
-			count := rsSessions[ruleSetKey{rs.FromZone, rs.ToZone}]
-			if rs.ToZone == "" {
-				count = fromZoneSessions[rs.FromZone]
-			}
 			fmt.Fprintf(w, "  Rule-set %s: sessions for this zone pair: %d\n\n",
-				rs.Name, count)
+				rs.Name, fromZoneSessions[rs.FromZone])
 		} else if dp != nil {
 			fmt.Fprintf(w, "  Rule-set %s: sessions for this zone pair: %s\n\n",
 				rs.Name, natCounterUnarmed)

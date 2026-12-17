@@ -108,6 +108,8 @@ var exemptRenderers = map[rendererExemptionKey]string{
 	{renderer: "pkg/api/api.go:interfaceZoneMap", family: familySecurityZone}:                           "#10530 adjacency — internal interface->zone lookup emits no zone value; consumers annotate",
 	{renderer: "pkg/api/interfaces.go:writeInterfacesTerse", family: familySecurityZone}:                "#10530 adjacency — terse text view emits no zone value",
 	{renderer: "pkg/api/metrics_counters.go:collectInterfaceCounters", family: familySecurityZone}:      "#10530 adjacency — per-interface telemetry emits counters, not zone identity",
+	{renderer: "pkg/api/metrics_counters.go:collectInterfaceHWDrops", family: familySecurityZone}:       "#20874/#10530 adjacency — per-interface HW-drop telemetry emits counters, not zone identity",
+	{renderer: "pkg/api/rates.go:collectRateRows", family: familySecurityZone}:                          "#20874/#10530 adjacency — per-interface rate telemetry emits counters, not zone identity",
 	{renderer: "pkg/cli/apply.go:syslogZoneNameMap", family: familySecurityZone}:                        "#10530 adjacency — internal syslog ID map emits no zone text",
 	{renderer: "pkg/grpcapi/server_helpers.go:allInterfaceNames", family: familySecurityZone}:           "#10530 adjacency — internal interface-name lookup emits no zone value",
 	{renderer: "pkg/grpcapi/server_show_interfaces.go:showInterfacesTerse", family: familySecurityZone}: "#10530 adjacency — terse text view emits no zone value",
@@ -121,6 +123,8 @@ var exemptRenderers = map[rendererExemptionKey]string{
 	{renderer: "pkg/api/api.go:interfaceZoneMap", family: familySecurityZoneInterface}:                                    "#16556 adjacency — internal interface->zone lookup emits no zone membership; consumers annotate",
 	{renderer: "pkg/api/interfaces.go:writeInterfacesTerse", family: familySecurityZoneInterface}:                         "#16556 adjacency — terse text view emits no zone membership",
 	{renderer: "pkg/api/metrics_counters.go:collectInterfaceCounters", family: familySecurityZoneInterface}:               "#16556 adjacency — per-interface telemetry emits counters, not zone membership or enforcement state",
+	{renderer: "pkg/api/metrics_counters.go:collectInterfaceHWDrops", family: familySecurityZoneInterface}:                "#20874/#16556 adjacency — per-interface HW-drop telemetry emits counters, not zone membership",
+	{renderer: "pkg/api/rates.go:collectRateRows", family: familySecurityZoneInterface}:                                   "#20874/#16556 adjacency — per-interface rate telemetry emits counters, not zone membership",
 	{renderer: "pkg/api/metrics_counters.go:collectZoneCounters", family: familySecurityZoneInterface}:                    "#16556 adjacency — per-zone counter gauge emits no interface membership",
 	{renderer: "pkg/cli/apply.go:syslogZoneNameMap", family: familySecurityZoneInterface}:                                 "#16556 adjacency — internal syslog ID map emits no interface membership",
 	{renderer: "pkg/cli/cli_show_security_screen.go:showScreen", family: familySecurityZoneInterface}:                     "#16556 adjacency — screen renderer qualifies zone names, emits no interface membership",
@@ -808,11 +812,22 @@ func reachesPredicate(p *parsedPkg, key string, preds []string, depth int, seen 
 	return reachesPredicateWithHelpers(p, key, preds, depth, seen, collectionReaderHelpers)
 }
 
-func reachesPredicateWithHelpers(p *parsedPkg, key string, preds []string, depth int, seen map[string]bool, skipHelpers map[string]bool) bool {
-	if depth < 0 || seen[key] {
+func reachesPredicateWithHelpers(p *parsedPkg, key string, preds []string, depth int, _ map[string]bool, skipHelpers map[string]bool) bool {
+	bestDepth := make(map[string]int)
+	return reachesPredicateAtDepth(p, key, preds, depth, bestDepth, skipHelpers)
+}
+
+func reachesPredicateAtDepth(p *parsedPkg, key string, preds []string, depth int, bestDepth map[string]int, skipHelpers map[string]bool) bool {
+	if depth < 0 {
 		return false
 	}
-	seen[key] = true
+	// #20877: track the greatest remaining hop budget explored for each
+	// function so a deeper/longer branch exhausting budget at a shared helper
+	// cannot block a later shorter branch with remaining hops.
+	if prev, ok := bestDepth[key]; ok && prev >= depth {
+		return false
+	}
+	bestDepth[key] = depth
 	rec := p.funcs[key]
 	if rec == nil {
 		return false
@@ -829,21 +844,74 @@ func reachesPredicateWithHelpers(p *parsedPkg, key string, preds []string, depth
 			return true
 		}
 	}
-	for _, callee := range calleeNames(rec.fd) {
-		if cRec := p.funcs[callee]; cRec != nil {
+	for _, calleeKey := range localCalleeKeys(p, rec.fd) {
+		if cRec := p.funcs[calleeKey]; cRec != nil {
 			cID := p.dir + "/" + filepath.Base(cRec.file) + ":" + cRec.fd.Name.Name
 			if skipHelpers[cID] {
 				continue
 			}
 		}
-		if reachesPredicateWithHelpers(p, callee, preds, depth-1, seen, skipHelpers) {
+		if reachesPredicateAtDepth(p, calleeKey, preds, depth-1, bestDepth, skipHelpers) {
 			return true
 		}
 	}
 	return false
 }
 
-func calleeNames(fd *ast.FuncDecl) []string {
+func funcReceiverInfo(fd *ast.FuncDecl) (paramName, typeName string) {
+	if fd == nil || fd.Recv == nil || len(fd.Recv.List) == 0 {
+		return "", ""
+	}
+	field := fd.Recv.List[0]
+	if len(field.Names) > 0 && field.Names[0] != nil {
+		paramName = field.Names[0].Name
+	}
+	expr := field.Type
+	for {
+		switch t := expr.(type) {
+		case *ast.StarExpr:
+			expr = t.X
+		case *ast.IndexExpr:
+			expr = t.X
+		case *ast.IndexListExpr:
+			expr = t.X
+		case *ast.Ident:
+			return paramName, t.Name
+		default:
+			return paramName, ""
+		}
+	}
+}
+
+// localCalleeKeys returns the exact p.funcs keys for provably same-package
+// calls inside fd (#20874):
+//   - unqualified `Foo(...)` resolves only to a package-level function (no
+//     receiver) declared in p;
+//   - receiver-scoped `r.Bar(...)` where `r` is fd's own receiver parameter
+//     resolves only to a method named `Bar` declared on that exact receiver
+//     type in p.
+//
+// Imported-package selectors (e.g. `other.Format()`) and methods on unrelated
+// receiver types are never collapsed to bare names, preventing false
+// annotation credit on name collisions.
+func localCalleeKeys(p *parsedPkg, fd *ast.FuncDecl) []string {
+	recvParam, recvType := funcReceiverInfo(fd)
+	funcByName := make(map[string]string, len(p.funcs))
+	methodByRecv := make(map[string]map[string]string)
+	for k, rec := range p.funcs {
+		if rec == nil || rec.fd == nil {
+			continue
+		}
+		_, rt := funcReceiverInfo(rec.fd)
+		if rt == "" {
+			funcByName[rec.fd.Name.Name] = k
+		} else {
+			if methodByRecv[rt] == nil {
+				methodByRecv[rt] = make(map[string]string)
+			}
+			methodByRecv[rt][rec.fd.Name.Name] = k
+		}
+	}
 	var out []string
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
 		ce, ok := n.(*ast.CallExpr)
@@ -852,9 +920,18 @@ func calleeNames(fd *ast.FuncDecl) []string {
 		}
 		switch f := ce.Fun.(type) {
 		case *ast.Ident:
-			out = append(out, f.Name)
+			if k, ok := funcByName[f.Name]; ok {
+				out = append(out, k)
+			}
 		case *ast.SelectorExpr:
-			out = append(out, f.Sel.Name)
+			if recvParam == "" || recvType == "" {
+				return true
+			}
+			if id, ok := f.X.(*ast.Ident); ok && id.Name == recvParam {
+				if k, ok := methodByRecv[recvType][f.Sel.Name]; ok {
+					out = append(out, k)
+				}
+			}
 		}
 		return true
 	})

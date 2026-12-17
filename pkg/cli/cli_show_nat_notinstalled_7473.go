@@ -130,6 +130,52 @@ func natNotInstalledLine(reason string, expand bool) string {
 	return "  NOT INSTALLED — " + reason
 }
 
+// destNATPoolsNotInstalled computes the not-installed reason for every
+// destination NAT pool in a single pass over all destination rule-sets and
+// rules (#20776). A pool is reported not-installed iff at least one rule
+// references it and every referencing rule is excluded.
+func destNATPoolsNotInstalled(cfg *config.Config) map[string]string {
+	return reduceDestNATPoolsNotInstalled(cfg, nil)
+}
+
+func reduceDestNATPoolsNotInstalled(cfg *config.Config, onRuleVisit func()) map[string]string {
+	if cfg == nil || cfg.Security.NAT.Destination == nil {
+		return nil
+	}
+	dnat := cfg.Security.NAT.Destination
+	type poolTally struct {
+		referencing int
+		excluded    int
+	}
+	tallies := make(map[string]*poolTally, len(dnat.Pools))
+	for _, rs := range dnat.RuleSets {
+		for _, rule := range rs.Rules {
+			if onRuleVisit != nil {
+				onRuleVisit()
+			}
+			if rule.Then.PoolName == "" {
+				continue
+			}
+			t := tallies[rule.Then.PoolName]
+			if t == nil {
+				t = &poolTally{}
+				tallies[rule.Then.PoolName] = t
+			}
+			t.referencing++
+			if config.DestinationNATRuleExcludedReason(dnat, rule) != "" {
+				t.excluded++
+			}
+		}
+	}
+	reasons := make(map[string]string)
+	for poolName, t := range tallies {
+		if t.referencing > 0 && t.excluded == t.referencing {
+			reasons[poolName] = "every referencing rule is excluded"
+		}
+	}
+	return reasons
+}
+
 // destNATPoolNotInstalled reports a reason when EVERY rule referencing the pool
 // is excluded, or "" otherwise.
 //
@@ -141,24 +187,8 @@ func natNotInstalledLine(reason string, expand bool) string {
 // it", and conflating them would put a NOT INSTALLED banner on a pool the
 // operator simply has not wired up yet.
 func destNATPoolNotInstalled(cfg *config.Config, poolName string) string {
-	if cfg == nil || cfg.Security.NAT.Destination == nil || poolName == "" {
+	if poolName == "" {
 		return ""
 	}
-	dnat := cfg.Security.NAT.Destination
-	referencing, excluded := 0, 0
-	for _, rs := range dnat.RuleSets {
-		for _, rule := range rs.Rules {
-			if rule.Then.PoolName != poolName {
-				continue
-			}
-			referencing++
-			if config.DestinationNATRuleExcludedReason(dnat, rule) != "" {
-				excluded++
-			}
-		}
-	}
-	if referencing == 0 || excluded < referencing {
-		return ""
-	}
-	return "every referencing rule is excluded"
+	return destNATPoolsNotInstalled(cfg)[poolName]
 }

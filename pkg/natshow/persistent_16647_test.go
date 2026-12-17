@@ -114,19 +114,23 @@ func persistentBinding17737(srcPort uint16, protocol uint8, scope uint32, natIP 
 func snatSession17737(natIP netip.Addr, natPort uint16, routingDomain uint32) dataplane.SessionValue {
 	var ip4 [4]byte
 	copy(ip4[:], natIP.AsSlice())
+	var portBE [2]byte
+	binary.BigEndian.PutUint16(portBE[:], natPort)
 	return dataplane.SessionValue{
 		Flags:         dataplane.SessFlagSNAT,
 		NATSrcIP:      binary.NativeEndian.Uint32(ip4[:]),
-		NATSrcPort:    natPort,
+		NATSrcPort:    binary.NativeEndian.Uint16(portBE[:]),
 		RoutingDomain: routingDomain,
 	}
 }
 
 func snatSessionV617737(natIP netip.Addr, natPort uint16, routingDomain uint32) dataplane.SessionValueV6 {
+	var portBE [2]byte
+	binary.BigEndian.PutUint16(portBE[:], natPort)
 	return dataplane.SessionValueV6{
 		Flags:         dataplane.SessFlagSNAT,
 		NATSrcIP:      natIP.As16(),
-		NATSrcPort:    natPort,
+		NATSrcPort:    binary.NativeEndian.Uint16(portBE[:]),
 		RoutingDomain: routingDomain,
 	}
 }

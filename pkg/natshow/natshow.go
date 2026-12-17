@@ -284,6 +284,42 @@ func NATRuleSetZoneScoped(rs *config.NATRuleSet, dest bool) bool {
 	return rs.ToZone != ""
 }
 
+// NATScopeKey is a typed configured-scope key carrying explicit kind and value
+// on both from and to axes (distinguishing zone, interface, routing-instance,
+// explicit default routing-instance, and match-any) so interface-mode pool
+// deduplication never collapses distinct interface or routing-instance scopes
+// that share empty zone fields (#20659).
+type NATScopeKey struct {
+	FromKind  string
+	FromValue string
+	ToKind    string
+	ToValue   string
+}
+
+// NATRuleSetScopeKey returns the typed configured-scope key for rs (#20659).
+func NATRuleSetScopeKey(rs *config.NATRuleSet) NATScopeKey {
+	axis := func(zone, iface, ri string, riDefault bool) (string, string) {
+		switch {
+		case iface != "":
+			return "interface", iface
+		case ri != "":
+			return "routing-instance", ri
+		case riDefault:
+			return "routing-instance-default", "default"
+		case zone != "":
+			return "zone", zone
+		default:
+			return "any", ""
+		}
+	}
+	if rs == nil {
+		return NATScopeKey{FromKind: "any", ToKind: "any"}
+	}
+	fk, fv := axis(rs.FromZone, rs.FromInterface, rs.FromRoutingInstance, rs.FromRoutingInstanceDefault)
+	tk, tv := axis(rs.ToZone, rs.ToInterface, rs.ToRoutingInstance, rs.ToRoutingInstanceDefault)
+	return NATScopeKey{FromKind: fk, FromValue: fv, ToKind: tk, ToValue: tv}
+}
+
 // natScopePart is one rendered scope side: a kind label and its value.
 type natScopePart struct {
 	label string

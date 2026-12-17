@@ -343,14 +343,16 @@ func (c *CLI) showFlowSession(args []string) error {
 
 	count := 0
 
-	// #16110: this node's translated source port per forward tuple, for
-	// the divergence check against the peer's view below. Local rows are
-	// streamed before the peer fetch, so they are recorded here and
-	// compared when the peer rows render.
-	localNAT := make(map[sessionTupleKey]localTranslatedPort)
-
 	// In cluster mode, print node header before local sessions.
 	clusterMode := c.cluster != nil
+	// #16110/#20783: this node's translated source port per forward tuple, for
+	// the divergence check against the peer's view below. Allocate and
+	// populate only in cluster detail mode; standalone, brief, and summary
+	// modes never execute the peer divergence lookup.
+	var localNAT map[sessionTupleKey]localTranslatedPort
+	if shouldCollectLocalNAT(clusterMode, f.brief, f.summary) {
+		localNAT = make(map[sessionTupleKey]localTranslatedPort)
+	}
 	// Cluster node IDs are 0 and 1; derive the peer label locally so it stays
 	// valid when heartbeat liveness is down or flapping.
 	peerNodeID := -1
@@ -531,7 +533,9 @@ func (c *CLI) showFlowSession(args []string) error {
 			natIP := val.NATSrcAddr()
 			outDstIP = natIP.String()
 			outDstPort = translatedSrcPort(val.Flags, ntohs(val.NATSrcPort), srcPort)
-			localNAT[sessionTupleKey{family: 4, src: srcIP.String(), dst: dstIP.String(), srcPort: srcPort, dstPort: dstPort, proto: key.Protocol}] = localTranslatedPort{port: outDstPort}
+			if localNAT != nil {
+				localNAT[sessionTupleKey{family: 4, src: srcIP.String(), dst: dstIP.String(), srcPort: srcPort, dstPort: dstPort, proto: key.Protocol}] = localTranslatedPort{port: outDstPort}
+			}
 		}
 		if val.Flags&dataplane.SessFlagDNAT != 0 {
 			natIP := val.NATDstAddr()
@@ -661,7 +665,9 @@ func (c *CLI) showFlowSession(args []string) error {
 			natIP := net.IP(val.NATSrcIP[:])
 			outDstIP = natIP.String()
 			outDstPort = translatedSrcPort(val.Flags, ntohs(val.NATSrcPort), srcPort)
-			localNAT[sessionTupleKey{family: 6, src: srcIP.String(), dst: dstIP.String(), srcPort: srcPort, dstPort: dstPort, proto: key.Protocol}] = localTranslatedPort{port: outDstPort}
+			if localNAT != nil {
+				localNAT[sessionTupleKey{family: 6, src: srcIP.String(), dst: dstIP.String(), srcPort: srcPort, dstPort: dstPort, proto: key.Protocol}] = localTranslatedPort{port: outDstPort}
+			}
 		}
 		if val.Flags&dataplane.SessFlagDNAT != 0 {
 			natIP := net.IP(val.NATDstIP[:])
@@ -950,17 +956,35 @@ func (c *CLI) showFlowSession(args []string) error {
 					fmt.Println()
 				}
 			}
-			// #5034 (C175-HC-073): a current peer's GetSessions returns a REAL
-			// filtered total in Total — an exact count-only scan of
-			// filter-matching sessions, no longer the -1 sentinel — so it is
-			// rendered directly (Total is the true count; len(Sessions)
-			// undercounts once the peer's result is capped at limit 10000).
-			// peerSessionsTotal retains the -1-sentinel->len fallback for a
-			// pre-#5034 peer during a mixed-version ISSU window.
-			fmt.Printf("Total sessions: %d\n", peerSessionsTotal(peerResp))
+			// #5034 (C175-HC-073) / #20727: print the true filtered total and,
+			// when a non-negative peer Total exceeds the returned row slice
+			// (capped at 10,000), emit an explicit truncation notice.
+			printPeerSessionFooter(os.Stdout, peerResp)
 		}
 	}
 	return nil
+}
+
+// shouldCollectLocalNAT reports whether showFlowSessions must retain per-tuple
+// local SNAT translations for the peer divergence check (#20783).
+func shouldCollectLocalNAT(clusterMode, brief, summary bool) bool {
+	return clusterMode && !brief && !summary
+}
+
+// printPeerSessionFooter renders the peer session total and, when a
+// non-negative peer total exceeds the returned slice, an explicit partial-list
+// truncation notice without advertising unsupported local limit options
+// (#5034, #20727).
+func printPeerSessionFooter(w io.Writer, resp *pb.GetSessionsResponse) {
+	if resp == nil {
+		return
+	}
+	total := peerSessionsTotal(resp)
+	fmt.Fprintf(w, "Total sessions: %d\n", total)
+	shown := len(resp.Sessions)
+	if resp.Total >= 0 && int(total) > shown {
+		fmt.Fprintf(w, "Showing %d of %d sessions (truncated at peer cap); narrow with a filter\n", shown, total)
+	}
 }
 
 // formatFlowApplicationLine formats the detailed flow session Application line,
