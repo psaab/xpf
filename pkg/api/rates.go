@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -239,8 +240,55 @@ func (se *rateSeries) add(s RateSample, dt float64) {
 	if dt <= 0 {
 		dt = 1
 	}
-	// A sample stamped T covers the interval ending at T, so it belongs to minute (T-1)/60.
-	minute := (s.Time - 1) / 60
+	// A sample stamped T covers the interval (T-dt, T]; minute bucket m covers
+	// (m*60, (m+1)*60]. Split cross-minute intervals proportionally across wall
+	// minutes, bounded by minute retention, while preserving exact-boundary
+	// placement and last-valid session-gauge semantics (#20644).
+	endMinute := (s.Time - 1) / 60
+	if s.Time <= 0 {
+		se.accumulateMinute(endMinute, s, dt, true)
+		return
+	}
+	end := float64(s.Time)
+	start := end - dt
+	startMinute := int64(math.Floor(start / 60.0))
+	if startMinute < 0 {
+		startMinute = 0
+	}
+	if startMinute > endMinute {
+		startMinute = endMinute
+	}
+	if se.accDt > 0 && startMinute < se.accMinute {
+		startMinute = se.accMinute
+	}
+	if minMinute := endMinute - RateMinuteSamples; startMinute < minMinute {
+		if se.accDt > 0 && se.accMinute < minMinute {
+			se.flushMinute()
+		}
+		startMinute = minMinute
+	}
+	if startMinute == endMinute {
+		se.accumulateMinute(endMinute, s, dt, true)
+		return
+	}
+	for m := startMinute; m <= endMinute; m++ {
+		segStart := float64(m * 60)
+		if start > segStart {
+			segStart = start
+		}
+		segEnd := float64((m + 1) * 60)
+		if end < segEnd {
+			segEnd = end
+		}
+		segDt := segEnd - segStart
+		if segDt <= 0 {
+			continue
+		}
+		se.accumulateMinute(m, s, segDt, m == endMinute)
+	}
+}
+
+func (se *rateSeries) accumulateMinute(minute int64, s RateSample, dt float64, applyGauge bool) {
 	if se.accDt > 0 && minute != se.accMinute {
 		se.flushMinute()
 	}
@@ -250,12 +298,14 @@ func (se *rateSeries) add(s RateSample, dt float64) {
 	se.acc.RxPps += s.RxPps * dt
 	se.acc.TxPps += s.TxPps * dt
 	se.acc.DropPps += s.DropPps * dt
-	if !s.ActiveSessionsUnavailable {
-		se.acc.ActiveSessions = s.ActiveSessions // gauge: last valid value wins
-		se.acc.ActiveSessionsUnavailable = false
-		se.accHasValidSessions = true
-	} else if !se.accHasValidSessions {
-		se.acc.ActiveSessionsUnavailable = true
+	if applyGauge || se.accDt == 0 {
+		if !s.ActiveSessionsUnavailable {
+			se.acc.ActiveSessions = s.ActiveSessions // gauge: last valid value wins
+			se.acc.ActiveSessionsUnavailable = false
+			se.accHasValidSessions = true
+		} else if !se.accHasValidSessions {
+			se.acc.ActiveSessionsUnavailable = true
+		}
 	}
 	se.accDt += dt
 }
@@ -302,6 +352,7 @@ type RateHistory struct {
 	prev              map[string]ratePrev
 	overflowPrev      map[string]ratePrev
 	overflowMissed    map[string]int
+	overflowLast      map[string]RateSample
 	partialTotal      bool
 	omittedInterfaces int
 	prevTime          time.Time
@@ -325,6 +376,7 @@ func NewRateHistory() *RateHistory {
 		prev:           make(map[string]ratePrev),
 		overflowPrev:   make(map[string]ratePrev),
 		overflowMissed: make(map[string]int),
+		overflowLast:   make(map[string]RateSample),
 	}
 }
 
@@ -374,6 +426,9 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 		h.overflowPrev = make(map[string]ratePrev)
 		h.overflowMissed = make(map[string]int)
 	}
+	if h.overflowLast == nil {
+		h.overflowLast = make(map[string]RateSample)
+	}
 
 	seen := make(map[string]bool, len(rows))
 	seenOverflow := make(map[string]bool)
@@ -382,19 +437,26 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 	omittedSeries := 0
 	unaggregatedOverflow := 0
 	unknownCount := 0
+	rebaselineCount := 0
 
 	for _, cur := range rows {
 		se := h.ifs[cur.Name]
 		if se == nil && len(h.ifs) < MaxRateInterfaces {
 			se = newRateSeries()
 			h.ifs[cur.Name] = se
-			// Preserve an existing overflow baseline across promotion into
-			// detailed history so Total suffers no 1-tick dip (#19776).
+			// Preserve an existing overflow baseline and last valid sample
+			// across promotion into detailed history so Total suffers no
+			// 1-tick dip on promotion or counter reset (#19776, #20686).
 			if prev, ok := h.overflowPrev[cur.Name]; ok {
 				h.prev[cur.Name] = prev
 			}
+			if last, ok := h.overflowLast[cur.Name]; ok {
+				se.lastSample = last
+				se.hasLastSample = true
+			}
 			delete(h.overflowPrev, cur.Name)
 			delete(h.overflowMissed, cur.Name)
+			delete(h.overflowLast, cur.Name)
 		}
 		if se == nil {
 			// Beyond MaxRateInterfaces: omit the heavy per-interface ring, but
@@ -408,6 +470,7 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 				}
 				delete(h.overflowPrev, cur.Name)
 				delete(h.overflowMissed, cur.Name)
+				delete(h.overflowLast, cur.Name)
 				continue
 			}
 			p, ok := h.overflowPrev[cur.Name]
@@ -429,12 +492,30 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 				hwDropsSupported: cur.HWDropsSupported,
 			}
 			if first || !ok {
+				if !first && !cur.CoveredByParent {
+					rebaselineCount++
+				}
 				continue
 			}
-			smp, _, valid := computeRateSample(now, p, cur)
+			smp, ifDt, valid := computeRateSample(now, p, cur)
+			if ifDt <= 0 {
+				continue
+			}
 			if !valid {
+				// Mirror detailed-tier continuity on counter reset or source
+				// switch so slot 513 does not inject a 1-tick drop into Total (#20686).
+				if last, hasLast := h.overflowLast[cur.Name]; hasLast {
+					tot.RxBps += last.RxBps
+					tot.TxBps += last.TxBps
+					tot.RxPps += last.RxPps
+					tot.TxPps += last.TxPps
+					tot.DropPps += last.DropPps
+				} else if !cur.CoveredByParent {
+					rebaselineCount++
+				}
 				continue
 			}
+			h.overflowLast[cur.Name] = smp
 			validIfaces++
 			tot.RxBps += smp.RxBps
 			tot.TxBps += smp.TxBps
@@ -478,6 +559,9 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 		h.prev[cur.Name] = nextPrev
 
 		if first || !ok || p.observedAt.IsZero() {
+			if !first && !cur.CoveredByParent {
+				rebaselineCount++
+			}
 			continue
 		}
 		// Compute elapsed interval against this interface's own prior baseline
@@ -497,6 +581,8 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 				tot.RxPps += se.lastSample.RxPps
 				tot.TxPps += se.lastSample.TxPps
 				tot.DropPps += se.lastSample.DropPps
+			} else if !cur.CoveredByParent {
+				rebaselineCount++
 			}
 			continue
 		}
@@ -530,12 +616,13 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 		if h.overflowMissed[name] >= rateInterfaceGraceTicks {
 			delete(h.overflowPrev, name)
 			delete(h.overflowMissed, name)
+			delete(h.overflowLast, name)
 		}
 	}
 
 	if len(rows) > 0 || (len(h.ifs) == 0 && len(h.overflowPrev) == 0) {
 		h.omittedInterfaces = omittedSeries
-		h.partialTotal = unaggregatedOverflow > 0 || unknownCount > 0
+		h.partialTotal = unaggregatedOverflow > 0 || unknownCount > 0 || rebaselineCount > 0
 	}
 
 	if !first && dt > 0 && ((len(rows) == 0 && len(h.ifs) == 0 && len(h.overflowPrev) == 0) || validIfaces > 0) {

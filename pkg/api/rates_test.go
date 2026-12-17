@@ -149,14 +149,14 @@ func TestRateHistoryCardinalityGraceSourceFlipAndRollup_19588(t *testing.T) {
 
 	// 4. dt-weighted 1m rollup & backward NTP wall-clock monotonicity.
 	h4 := NewRateHistory()
-	mStart := time.Unix(1_730_000_080, 0) // :40 (1730000080 % 60 == 40)
+	mStart := time.Unix(1_730_000_085, 0) // :45 so +15s lands on :60 before flushing at :61 (#20644)
 	h4.Observe(mStart, []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 0}}, 0)
 	// 10s interval at 100 B/s (= 800 bps) -> 1000 bytes
 	h4.Observe(mStart.Add(10*time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 1000}}, 0)
 	// 5s interval at 400 B/s (= 3200 bps) -> +2000 bytes (total 3000 bytes over 15s => 1600 bps weighted mean, vs 2000 unweighted)
 	h4.Observe(mStart.Add(15*time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 3000}}, 0)
-	// Cross minute boundary to flush minute.
-	h4.Observe(mStart.Add(30*time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 3000}}, 0)
+	// Advance strictly into the next minute (:60..:61) to flush minute without adding 0-bps overlap to minute 0.
+	h4.Observe(mStart.Add(16*time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 3000}}, 0)
 	mins := h4.Query(24*time.Hour, "ge-0/0/0").Interfaces["ge-0/0/0"]
 	if len(mins) != 1 {
 		t.Fatalf("expected 1 flushed minute bucket, got %d", len(mins))
