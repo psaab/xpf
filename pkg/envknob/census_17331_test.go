@@ -508,38 +508,169 @@ func scanRustEnvKnobs(repoRoot, rustRoot string) ([]envKnobSite, map[string]bool
 	return sites, scanned, err
 }
 
+// rustLexicalScopes assigns each byte offset in prod (which has comments and
+// #[cfg(test)] blocks blanked out) a lexical brace-scope ID and returns the
+// parent pointer table so Rust `const` declarations resolve within their own
+// lexical scope chain rather than colliding across unrelated functions (#20917).
+func rustLexicalScopes(prod string) (scopeAt []int, parents []int) {
+	n := len(prod)
+	scopeAt = make([]int, n)
+	parents = []int{-1}
+	stack := []int{0}
+	for i := 0; i < n; {
+		cur := stack[len(stack)-1]
+		scopeAt[i] = cur
+		c := prod[i]
+		if c == '"' {
+			i++
+			for i < n {
+				scopeAt[i] = cur
+				if prod[i] == '\\' && i+1 < n {
+					i++
+					scopeAt[i] = cur
+					i++
+					continue
+				}
+				if prod[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == 'r' && i+1 < n && (prod[i+1] == '#' || prod[i+1] == '"') {
+			hashes := 0
+			j := i + 1
+			for j < n && prod[j] == '#' {
+				hashes++
+				j++
+			}
+			if j < n && prod[j] == '"' {
+				for k := i; k <= j; k++ {
+					scopeAt[k] = cur
+				}
+				i = j + 1
+				for i < n {
+					scopeAt[i] = cur
+					if prod[i] == '"' {
+						matched := true
+						for h := 1; h <= hashes; h++ {
+							if i+h >= n || prod[i+h] != '#' {
+								matched = false
+								break
+							}
+						}
+						if matched {
+							for h := 1; h <= hashes; h++ {
+								scopeAt[i+h] = cur
+							}
+							i += hashes + 1
+							break
+						}
+					}
+					i++
+				}
+				continue
+			}
+		}
+		if c == '\'' {
+			// Skip char literals like '{' or '}' without misinterpreting lifetimes like 'static.
+			if i+2 < n && prod[i+1] == '\\' {
+				end := i + 3
+				for end < n && prod[end] != '\'' && end-i < 10 {
+					end++
+				}
+				if end < n && prod[end] == '\'' {
+					for k := i; k <= end; k++ {
+						scopeAt[k] = cur
+					}
+					i = end + 1
+					continue
+				}
+			} else if i+2 < n && prod[i+2] == '\'' {
+				scopeAt[i+1] = cur
+				scopeAt[i+2] = cur
+				i += 3
+				continue
+			}
+		}
+		if c == '{' {
+			nextID := len(parents)
+			parents = append(parents, cur)
+			stack = append(stack, nextID)
+			scopeAt[i] = nextID
+		} else if c == '}' && len(stack) > 1 {
+			stack = stack[:len(stack)-1]
+		}
+		i++
+	}
+	return scopeAt, parents
+}
+
 func scanRustSource(relPath, src string) []envKnobSite {
 	prod := stripRustCfgTestAndComments(src)
+	if len(prod) == 0 {
+		return nil
+	}
+	scopeAt, parents := rustLexicalScopes(prod)
 
-	consts := map[string]string{}
-	for _, m := range rustConstEnvRE.FindAllStringSubmatch(prod, -1) {
-		consts[m[1]] = m[2]
+	// Map scopeID -> constName -> distinct values declared in that exact scope.
+	scopeConsts := make([]map[string][]string, len(parents))
+	for _, idx := range rustConstEnvRE.FindAllStringSubmatchIndex(prod, -1) {
+		name := prod[idx[2]:idx[3]]
+		val := prod[idx[4]:idx[5]]
+		sc := scopeAt[idx[0]]
+		if scopeConsts[sc] == nil {
+			scopeConsts[sc] = map[string][]string{}
+		}
+		existing := scopeConsts[sc][name]
+		dup := false
+		for _, v := range existing {
+			if v == val {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			scopeConsts[sc][name] = append(existing, val)
+		}
+	}
+
+	resolveConst := func(pos int, ident string) []string {
+		for sc := scopeAt[pos]; sc >= 0; sc = parents[sc] {
+			if vals, ok := scopeConsts[sc][ident]; ok && len(vals) > 0 {
+				return vals
+			}
+		}
+		return nil
 	}
 
 	var sites []envKnobSite
 	for _, idx := range rustEnvCallRE.FindAllStringSubmatchIndex(prod, -1) {
-		var envName string
+		var envNames []string
 		if idx[2] >= 0 && idx[3] >= 0 {
-			envName = prod[idx[2]:idx[3]]
+			envNames = []string{prod[idx[2]:idx[3]]}
 		} else if idx[4] >= 0 && idx[5] >= 0 {
 			constIdent := prod[idx[4]:idx[5]]
-			val, ok := consts[constIdent]
-			if !ok {
+			envNames = resolveConst(idx[0], constIdent)
+			if len(envNames) == 0 {
 				continue
 			}
-			envName = val
 		} else {
 			continue
 		}
-		if !isTrackedEnvPrefix(envName) {
-			continue
-		}
 		line := 1 + strings.Count(prod[:idx[0]], "\n")
-		sites = append(sites, envKnobSite{
-			pos:    relPath + ":" + strconv.Itoa(line),
-			name:   envName,
-			callee: "std::env::var",
-		})
+		for _, envName := range envNames {
+			if !isTrackedEnvPrefix(envName) {
+				continue
+			}
+			sites = append(sites, envKnobSite{
+				pos:    relPath + ":" + strconv.Itoa(line),
+				name:   envName,
+				callee: "std::env::var",
+			})
+		}
 	}
 	return sites
 }
@@ -947,5 +1078,69 @@ pub fn prod_after_cfg_test() {
 		if strings.Contains(joined, forbidden) {
 			t.Errorf("unexpected violation for %q:\n%s", forbidden, joined)
 		}
+	}
+}
+
+// #20917: Two Rust functions in one file defining same-named local const KEY: &str
+// must resolve independently by lexical scope in BOTH declaration orders so an
+// undocumented XPF_ knob can never be shadowed out of the census by a later
+// documented binding.
+func TestScanRustSourceScopedSameNamedConsts20917(t *testing.T) {
+	cases := []struct {
+		name      string
+		src       string
+		wantLine  string
+		wantUndoc string
+	}{
+		{
+			name: "undoc_first_doc_second",
+			src: `fn alpha() {
+    const KEY: &str = "XPF_NEW_LIMIT";
+    let _ = std::env::var(KEY);
+}
+fn beta() {
+    const KEY: &str = "XPF_EXISTING_LIMIT";
+    let _ = std::env::var(KEY);
+}
+`,
+			wantLine:  "sample.rs:3",
+			wantUndoc: "XPF_NEW_LIMIT",
+		},
+		{
+			name: "doc_first_undoc_second",
+			src: `fn beta() {
+    const KEY: &str = "XPF_EXISTING_LIMIT";
+    let _ = std::env::var(KEY);
+}
+fn alpha() {
+    const KEY: &str = "XPF_NEW_LIMIT";
+    let _ = std::env::var(KEY);
+}
+`,
+			wantLine:  "sample.rs:7",
+			wantUndoc: "XPF_NEW_LIMIT",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sites := scanRustSource("sample.rs", tc.src)
+			// Documenting only XPF_EXISTING_LIMIT must yield exactly one violation
+			// at XPF_NEW_LIMIT's actual reader location.
+			onlyExisting := map[string]bool{"XPF_EXISTING_LIMIT": true}
+			violations := checkEnvKnobViolations(sites, onlyExisting)
+			if len(violations) != 1 {
+				t.Fatalf("got %d violations (%v), want exactly 1", len(violations), violations)
+			}
+			if !strings.Contains(violations[0], tc.wantLine) || !strings.Contains(violations[0], tc.wantUndoc) {
+				t.Fatalf("violation = %q, want pos %q and knob %q", violations[0], tc.wantLine, tc.wantUndoc)
+			}
+
+			// Documenting both must yield zero violations.
+			both := map[string]bool{"XPF_EXISTING_LIMIT": true, "XPF_NEW_LIMIT": true}
+			if got := checkEnvKnobViolations(sites, both); len(got) != 0 {
+				t.Fatalf("documenting both still produced violations: %v", got)
+			}
+		})
 	}
 }

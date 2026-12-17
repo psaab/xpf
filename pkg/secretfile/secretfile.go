@@ -307,6 +307,12 @@ func mapOpenError(what, path, baseDir string, err error) error {
 // Options. Every filesystem check (regular file, permissions, owner, size) is
 // performed via fstat(2) on the already-open descriptor to eliminate TOCTOU
 // symlink/path swap races.
+// fstatFD is a test seam wrapping syscall.Fstat so ownership-mismatch tests
+// can exercise the real LoadBytesWithOptions path even inside a single-UID
+// user namespace (unshare -Urn) where chown to a non-root UID returns EINVAL
+// (#20921).
+var fstatFD = syscall.Fstat
+
 func LoadBytesWithOptions(what, path string, opt Options) ([]byte, error) {
 	if what == "" {
 		what = "secret-file"
@@ -327,7 +333,7 @@ func LoadBytesWithOptions(what, path string, opt Options) ([]byte, error) {
 
 	// Perform all metadata checks on the open FD (TOCTOU-safe).
 	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil {
+	if err := fstatFD(fd, &st); err != nil {
 		_ = syscall.Close(fd)
 		return nil, fmt.Errorf("%s %q: fstat: %w", what, path, err)
 	}
@@ -338,13 +344,9 @@ func LoadBytesWithOptions(what, path string, opt Options) ([]byte, error) {
 	}
 
 	if !opt.SkipOwnerCheck {
-		expectedUID := uint32(os.Geteuid())
-		if opt.ExpectedUID != nil {
-			expectedUID = *opt.ExpectedUID
-		}
-		if st.Uid != expectedUID && st.Uid != 0 {
+		if err := checkFileOwner(what, path, st.Uid, uint32(os.Geteuid()), opt.ExpectedUID); err != nil {
 			_ = syscall.Close(fd)
-			return nil, fmt.Errorf("%s %q is owned by uid %d (expected uid %d or 0)", what, path, st.Uid, expectedUID)
+			return nil, err
 		}
 	}
 
@@ -386,4 +388,19 @@ func LoadBytesWithOptions(what, path string, opt Options) ([]byte, error) {
 	copy(out, trimmed)
 	ZeroBytes(buf)
 	return out, nil
+}
+
+// checkFileOwner validates that a secret file owned by fileUID is allowed
+// for the effective caller euid and optional explicit ExpectedUID (#20921).
+// Root ownership (uid 0) is always permitted so system-managed secrets remain
+// readable by unprivileged daemons.
+func checkFileOwner(what, path string, fileUID, euid uint32, expectedUID *uint32) error {
+	want := euid
+	if expectedUID != nil {
+		want = *expectedUID
+	}
+	if fileUID != want && fileUID != 0 {
+		return fmt.Errorf("%s %q is owned by uid %d (expected uid %d or 0)", what, path, fileUID, want)
+	}
+	return nil
 }

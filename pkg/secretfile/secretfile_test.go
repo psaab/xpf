@@ -2,6 +2,7 @@ package secretfile
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -224,6 +225,40 @@ func TestLoadRejectsOversizedAndEmpty(t *testing.T) {
 	}
 }
 
+func TestCheckFileOwnerDecision20921(t *testing.T) {
+	uid2000 := uint32(2000)
+	uid0 := uint32(0)
+
+	cases := []struct {
+		name        string
+		fileUID     uint32
+		euid        uint32
+		expectedUID *uint32
+		wantErr     bool
+	}{
+		{name: "root_file_allowed_for_nonroot_euid", fileUID: 0, euid: 1000, expectedUID: nil, wantErr: false},
+		{name: "root_file_allowed_even_with_nonroot_expected", fileUID: 0, euid: 1000, expectedUID: &uid2000, wantErr: false},
+		{name: "matching_euid_allowed", fileUID: 1000, euid: 1000, expectedUID: nil, wantErr: false},
+		{name: "matching_expected_uid_allowed", fileUID: 2000, euid: 0, expectedUID: &uid2000, wantErr: false},
+		{name: "wrong_nonroot_owner_under_root_euid_rejected", fileUID: 1000, euid: 0, expectedUID: nil, wantErr: true},
+		{name: "wrong_nonroot_owner_with_explicit_expected_rejected", fileUID: 1000, euid: 1000, expectedUID: &uid2000, wantErr: true},
+		{name: "wrong_nonroot_owner_expecting_root_rejected", fileUID: 1000, euid: 0, expectedUID: &uid0, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkFileOwner("test-secret", "/tmp/secret", tc.fileUID, tc.euid, tc.expectedUID)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "owned by uid") {
+					t.Fatalf("checkFileOwner(%+v) = %v, want owner mismatch error", tc, err)
+				}
+			} else if err != nil {
+				t.Fatalf("checkFileOwner(%+v) unexpected error: %v", tc, err)
+			}
+		})
+	}
+}
+
 func TestLoadRejectsWrongOwner(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "owner.secret")
@@ -233,13 +268,35 @@ func TestLoadRejectsWrongOwner(t *testing.T) {
 	if err := os.Chmod(p, 0o600); err != nil {
 		t.Fatalf("chmod: %v", err)
 	}
+	// #20921: Exercise the real LoadBytesWithOptions ownership mismatch branch
+	// in BOTH root (including single-UID user namespaces) and unprivileged test
+	// legs — never silently return PASS without invoking the loader.
 	wrongUID := uint32(os.Geteuid()) + 1
-	// Note: if test runs as root (uid 0), root ownership is explicitly allowed.
-	if os.Geteuid() != 0 {
-		_, err := LoadBytesWithOptions("test-secret", p, Options{ExpectedUID: &wrongUID})
-		if err == nil || !strings.Contains(err.Error(), "owned by uid") {
-			t.Fatalf("expected owner mismatch error, got: %v", err)
+	if os.Geteuid() == 0 {
+		const nonRootFileUID = 65534
+		wrongUID = nonRootFileUID - 1
+		if err := os.Chown(p, nonRootFileUID, nonRootFileUID); err != nil {
+			if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EPERM) {
+				// Single-UID user namespace (e.g. unshare -Urn) cannot map
+				// uid 65534 on disk; inject the non-root UID on the real Fstat
+				// result so LoadBytesWithOptions still runs end-to-end.
+				origFstat := fstatFD
+				fstatFD = func(fd int, st *syscall.Stat_t) error {
+					if ferr := origFstat(fd, st); ferr != nil {
+						return ferr
+					}
+					st.Uid = nonRootFileUID
+					return nil
+				}
+				t.Cleanup(func() { fstatFD = origFstat })
+			} else {
+				t.Fatalf("chown non-root fixture under uid 0: %v", err)
+			}
 		}
+	}
+	_, err := LoadBytesWithOptions("test-secret", p, Options{ExpectedUID: &wrongUID})
+	if err == nil || !strings.Contains(err.Error(), "owned by uid") {
+		t.Fatalf("expected owner mismatch error, got: %v", err)
 	}
 }
 

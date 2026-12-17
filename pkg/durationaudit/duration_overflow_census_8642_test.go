@@ -7,10 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/configstore"
+	"github.com/psaab/xpf/pkg/lb"
 )
 
 // #8642: a repo-wide census of `time.Duration(x) * time.<Unit>` sites, so the
@@ -51,40 +54,42 @@ var overflowUnits = map[string]bool{
 	"Second": true, "Millisecond": true, "Minute": true, "Hour": true,
 }
 
-// boundingCalls are the primitives that establish a bound. A function becomes
-// bound-clean by calling one of these, and the fixpoint then spreads that
-// property to its callers.
-var boundingCalls = map[string]bool{
-	"SecondsToDuration": true, // pkg/config, #8642
-	"MillisToDuration":  true,
-	"MinutesToDuration": true,
+// checkedUnitCeilings lists the overflow-point ceiling constants accepted per
+// time unit (#8642, #20871). Every constant listed here is value-checked below
+// its unit's int64-nanosecond overflow point in
+// TestEveryRecognisedCeilingIsBelowItsOverflowPoint8642.
+var checkedUnitCeilings = map[string]map[string]bool{
+	"Second": {
+		"MaxDurationSeconds":    true,
+		"MaxEventWithinSeconds": true,
+		"MaxAgentTTLSeconds":    true,
+	},
+	"Millisecond": {
+		"MaxDurationMillis": true,
+	},
+	"Minute": {
+		"MaxDurationMinutes":        true,
+		"MaxCommitConfirmedMinutes": true,
+	},
 }
 
-// isBoundingConstant reports whether an identifier names a ceiling denominated
-// in one of the overflow-capable units.
-//
-// This is a NAME PATTERN, not a fixed list, and the first draft was a fixed list
-// of the three MaxDuration* constants. That list was wrong within one run: the
-// census flagged `withinWindow` (#8597, already fixed) because it bounds against
-// the domain-specific `config.MaxEventWithinSeconds` instead. A hand-maintained
-// list of ceilings is the allowlist-rot failure the fixpoint exists to avoid,
-// one level down — the NEXT domain ceiling would red a correctly-bounded site,
-// and the usual response to that noise is to weaken the guard.
-//
-// A name pattern alone would be a naming heuristic, so it is not alone:
-// TestEveryRecognisedCeilingIsBelowItsOverflowPoint8642 checks that every
-// ceiling this accepts is actually at or below the arithmetic's overflow point.
-// Recognition is by name; soundness is by value.
-func isBoundingConstant(name string) bool {
-	if !strings.HasPrefix(name, "Max") && !strings.HasPrefix(name, "max") {
-		return false
+func isBoundingConstantForUnit(name, unit string) bool {
+	return checkedUnitCeilings[unit][name]
+}
+
+func unitOverflowMax(unit string) (int64, bool) {
+	switch unit {
+	case "Second":
+		return config.MaxDurationSeconds, true
+	case "Millisecond":
+		return config.MaxDurationMillis, true
+	case "Minute":
+		return config.MaxDurationMinutes, true
+	case "Hour":
+		return config.MaxDurationMinutes / 60, true
+	default:
+		return 0, false
 	}
-	for _, unit := range []string{"Seconds", "Millis", "Minutes", "Milliseconds"} {
-		if strings.HasSuffix(name, unit) {
-			return true
-		}
-	}
-	return false
 }
 
 type site struct {
@@ -94,70 +99,297 @@ type site struct {
 }
 
 // isDurationMultiply reports whether e is `time.Duration(<ident>) * time.<Unit>`
-// with a NON-CONSTANT operand. A literal or a named constant cannot come from
-// config, so it is not a member of this family.
-func isDurationMultiply(e ast.Expr) (operand string, ok bool) {
+// with a NON-CONSTANT operand, returning the full dotted operand path and time unit.
+func isDurationMultiply(e ast.Expr) (operand, unit string, ok bool) {
 	bin, isBin := e.(*ast.BinaryExpr)
 	if !isBin || bin.Op != token.MUL {
-		return "", false
+		return "", "", false
 	}
-	unit, isUnit := bin.Y.(*ast.SelectorExpr)
+	unitSel, isUnit := bin.Y.(*ast.SelectorExpr)
 	if !isUnit {
-		return "", false
+		return "", "", false
 	}
-	if pkg, _ := unit.X.(*ast.Ident); pkg == nil || pkg.Name != "time" || !overflowUnits[unit.Sel.Name] {
-		return "", false
+	if pkg, _ := unitSel.X.(*ast.Ident); pkg == nil || pkg.Name != "time" || !overflowUnits[unitSel.Sel.Name] {
+		return "", "", false
 	}
 	call, isCall := bin.X.(*ast.CallExpr)
 	if !isCall || len(call.Args) != 1 {
-		return "", false
+		return "", "", false
 	}
 	conv, isConv := call.Fun.(*ast.SelectorExpr)
 	if !isConv {
-		return "", false
+		return "", "", false
 	}
 	if pkg, _ := conv.X.(*ast.Ident); pkg == nil || pkg.Name != "time" || conv.Sel.Name != "Duration" {
-		return "", false
+		return "", "", false
 	}
-	switch a := call.Args[0].(type) {
-	case *ast.Ident:
-		return a.Name, true
-	case *ast.SelectorExpr:
-		return a.Sel.Name, true
+	switch call.Args[0].(type) {
+	case *ast.Ident, *ast.SelectorExpr:
+		if op := exprOperandName(call.Args[0]); op != "" {
+			return op, unitSel.Sel.Name, true
+		}
 	}
-	return "", false
+	return "", "", false
 }
 
-// funcBoundsItsOperands reports whether fn establishes a bound before it
-// multiplies: it either calls a bounding helper, or compares against one of the
-// overflow-point constants.
-func funcBoundsItsOperands(fn ast.Node) bool {
-	bounded := false
-	ast.Inspect(fn, func(n ast.Node) bool {
-		switch v := n.(type) {
+// exprOperandName extracts the full dotted variable/field path from e (e.g.
+// "a.Timeout" rather than just "Timeout"), unwrapping parenthesized expressions
+// and integer type conversions like int64(n) or uint64(x.Sec) (#20871).
+func exprOperandName(e ast.Expr) string {
+	for {
+		switch v := e.(type) {
+		case *ast.ParenExpr:
+			e = v.X
 		case *ast.CallExpr:
-			switch f := v.Fun.(type) {
-			case *ast.Ident:
-				if boundingCalls[f.Name] {
-					bounded = true
-				}
-			case *ast.SelectorExpr:
-				if boundingCalls[f.Sel.Name] {
-					bounded = true
+			if len(v.Args) != 1 {
+				return ""
+			}
+			if id, ok := v.Fun.(*ast.Ident); ok {
+				switch id.Name {
+				case "int", "int64", "int32", "uint", "uint64", "uint32":
+					e = v.Args[0]
+					continue
 				}
 			}
+			return ""
 		case *ast.Ident:
-			if isBoundingConstant(v.Name) {
-				bounded = true
-			}
+			return v.Name
 		case *ast.SelectorExpr:
-			if isBoundingConstant(v.Sel.Name) {
-				bounded = true
+			base := exprOperandName(v.X)
+			if base == "" {
+				return ""
+			}
+			return base + "." + v.Sel.Name
+		default:
+			return ""
+		}
+	}
+}
+
+// exprCeilingName extracts a trailing ceiling constant identifier name from e
+// (e.g. MaxDurationSeconds or config.MaxDurationSeconds, optionally wrapped
+// in parens or an integer type conversion).
+func exprCeilingName(e ast.Expr) string {
+	for {
+		switch v := e.(type) {
+		case *ast.ParenExpr:
+			e = v.X
+		case *ast.CallExpr:
+			if len(v.Args) != 1 {
+				return ""
+			}
+			if id, ok := v.Fun.(*ast.Ident); ok {
+				switch id.Name {
+				case "int", "int64", "int32", "uint", "uint64", "uint32":
+					e = v.Args[0]
+					continue
+				}
+			}
+			return ""
+		case *ast.Ident:
+			return v.Name
+		case *ast.SelectorExpr:
+			return v.Sel.Name
+		default:
+			return ""
+		}
+	}
+}
+
+func trailingIdent(path string) string {
+	if idx := strings.LastIndexByte(path, '.'); idx >= 0 {
+		return path[idx+1:]
+	}
+	return path
+}
+
+// condGuardsOperandForUnit structurally checks whether cond proves an upper
+// bound on operand against a checked ceiling constant for unit (#20871).
+//
+// Soundness over boolean connectives:
+//   - rejectHigh == true (an `if cond { return/clamp }` guard): cond may be a
+//     disjunction (`A || B`), because if either side rejects high values the
+//     guard fires whenever operand exceeds the ceiling. Conjunctions (`flag &&
+//     operand > Max`) and negations (`!(operand > Max)`) do NOT guarantee
+//     rejection and return false.
+//   - rejectHigh == false (an `if cond { use(operand) }` admission guard): cond
+//     may be a conjunction (`A && B`), because both sides must hold to enter the
+//     body. Disjunctions (`flag || operand <= Max`) and negations return false.
+func condGuardsOperandForUnit(cond ast.Expr, operand, unit string, rejectHigh bool) bool {
+	if cond == nil {
+		return false
+	}
+	switch c := cond.(type) {
+	case *ast.ParenExpr:
+		return condGuardsOperandForUnit(c.X, operand, unit, rejectHigh)
+	case *ast.UnaryExpr:
+		return false
+	case *ast.BinaryExpr:
+		switch c.Op {
+		case token.LOR:
+			if !rejectHigh {
+				return false
+			}
+			return condGuardsOperandForUnit(c.X, operand, unit, true) ||
+				condGuardsOperandForUnit(c.Y, operand, unit, true)
+		case token.LAND:
+			if rejectHigh {
+				return false
+			}
+			return condGuardsOperandForUnit(c.X, operand, unit, false) ||
+				condGuardsOperandForUnit(c.Y, operand, unit, false)
+		case token.GTR, token.GEQ:
+			if rejectHigh {
+				return exprOperandName(c.X) == operand && isBoundingConstantForUnit(exprCeilingName(c.Y), unit)
+			}
+			return exprOperandName(c.Y) == operand && isBoundingConstantForUnit(exprCeilingName(c.X), unit)
+		case token.LSS, token.LEQ:
+			if rejectHigh {
+				return exprOperandName(c.Y) == operand && isBoundingConstantForUnit(exprCeilingName(c.X), unit)
+			}
+			return exprOperandName(c.X) == operand && isBoundingConstantForUnit(exprCeilingName(c.Y), unit)
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func isBoundedClampRHS(rhs ast.Expr, unit string) bool {
+	if isBoundingConstantForUnit(exprCeilingName(rhs), unit) {
+		return true
+	}
+	maxVal, ok := unitOverflowMax(unit)
+	if !ok {
+		return false
+	}
+	for {
+		switch v := rhs.(type) {
+		case *ast.ParenExpr:
+			rhs = v.X
+		case *ast.CallExpr:
+			if len(v.Args) != 1 {
+				return false
+			}
+			if id, ok := v.Fun.(*ast.Ident); ok {
+				switch id.Name {
+				case "int", "int64", "int32", "uint", "uint64", "uint32":
+					rhs = v.Args[0]
+					continue
+				}
+			}
+			return false
+		case *ast.BasicLit:
+			if v.Kind != token.INT {
+				return false
+			}
+			n, err := strconv.ParseInt(v.Value, 0, 64)
+			return err == nil && n >= 0 && n <= maxVal
+		default:
+			return false
+		}
+	}
+}
+
+func blockTerminatesOrClamps(blk *ast.BlockStmt, operand, unit string) bool {
+	if blk == nil || len(blk.List) == 0 {
+		return false
+	}
+	for _, st := range blk.List {
+		switch s := st.(type) {
+		case *ast.ReturnStmt:
+			return true
+		case *ast.BranchStmt:
+			if s.Tok == token.BREAK || s.Tok == token.CONTINUE {
+				return true
+			}
+		case *ast.AssignStmt:
+			if s.Tok != token.ASSIGN || len(s.Lhs) != len(s.Rhs) {
+				continue
+			}
+			for i, lhs := range s.Lhs {
+				if exprOperandName(lhs) == operand && isBoundedClampRHS(s.Rhs[i], unit) {
+					return true
+				}
 			}
 		}
-		return !bounded
-	})
-	return bounded
+	}
+	return false
+}
+
+// stmtsBoundOperandBefore reports whether any statement in list strictly
+// preceding targetPos establishes a checked ceiling bound on operand for unit,
+// or wraps targetPos inside a positive in-range guard on operand for unit (#20871).
+func stmtsBoundOperandBefore(list []ast.Stmt, targetPos token.Pos, operand, unit string) bool {
+	for _, st := range list {
+		if st.Pos() >= targetPos {
+			break
+		}
+		if st.End() < targetPos {
+			if ifs, ok := st.(*ast.IfStmt); ok {
+				if condGuardsOperandForUnit(ifs.Cond, operand, unit, true) && blockTerminatesOrClamps(ifs.Body, operand, unit) {
+					return true
+				}
+			}
+			continue
+		}
+		// targetPos lies inside st: check if st itself is a guard or block enclosing targetPos.
+		switch s := st.(type) {
+		case *ast.BlockStmt:
+			return stmtsBoundOperandBefore(s.List, targetPos, operand, unit)
+		case *ast.IfStmt:
+			if targetPos >= s.Body.Pos() && targetPos <= s.Body.End() {
+				if condGuardsOperandForUnit(s.Cond, operand, unit, false) {
+					return true
+				}
+				return stmtsBoundOperandBefore(s.Body.List, targetPos, operand, unit)
+			}
+			if s.Else != nil && targetPos >= s.Else.Pos() && targetPos <= s.Else.End() {
+				if condGuardsOperandForUnit(s.Cond, operand, unit, true) {
+					return true
+				}
+				switch els := s.Else.(type) {
+				case *ast.BlockStmt:
+					return stmtsBoundOperandBefore(els.List, targetPos, operand, unit)
+				case *ast.IfStmt:
+					return stmtsBoundOperandBefore([]ast.Stmt{els}, targetPos, operand, unit)
+				}
+			}
+		case *ast.ForStmt:
+			if s.Body != nil {
+				return stmtsBoundOperandBefore(s.Body.List, targetPos, operand, unit)
+			}
+		case *ast.RangeStmt:
+			if s.Body != nil {
+				return stmtsBoundOperandBefore(s.Body.List, targetPos, operand, unit)
+			}
+		case *ast.SwitchStmt:
+			if s.Body != nil {
+				for _, c := range s.Body.List {
+					if cc, ok := c.(*ast.CaseClause); ok && targetPos >= cc.Pos() && targetPos <= cc.End() {
+						return stmtsBoundOperandBefore(cc.Body, targetPos, operand, unit)
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// durationMultiplyBoundedInFunc reports whether a specific duration multiply
+// target (operand * unit) inside fn is proven bounded BEFORE target executes
+// (#20871). An unrelated bounding helper call or ceiling check on a different
+// variable or different unit does NOT clear target.
+func durationMultiplyBoundedInFunc(fn *ast.FuncDecl, target ast.Expr, operand, unit string) bool {
+	if fn == nil || fn.Body == nil {
+		return false
+	}
+	// Multiplying a checked ceiling constant directly (e.g. time.Duration(config.MaxDurationSeconds)*time.Second).
+	if isBoundingConstantForUnit(trailingIdent(operand), unit) {
+		return true
+	}
+	return stmtsBoundOperandBefore(fn.Body.List, target.Pos(), operand, unit)
 }
 
 // repoRoot walks up to the module root so the census scans the tree rather than
@@ -201,16 +433,16 @@ func censusDurationSites(t *testing.T) (unbounded []site, boundedCount int) {
 				if !isFn || fn.Body == nil {
 					continue
 				}
-				safe := funcBoundsItsOperands(fn)
 				ast.Inspect(fn.Body, func(n ast.Node) bool {
 					e, isExpr := n.(ast.Expr)
 					if !isExpr {
 						return true
 					}
-					if _, ok := isDurationMultiply(e); !ok {
+					operand, unit, ok := isDurationMultiply(e)
+					if !ok {
 						return true
 					}
-					if safe {
+					if durationMultiplyBoundedInFunc(fn, e, operand, unit) {
 						boundedCount++
 						return true
 					}
@@ -285,6 +517,11 @@ var knownUnbounded = map[string]string{
 	// overflow int64 nanoseconds.
 	"pkg/pcp/ha_sync.go": "rec.RemainingSec is a uint32 RFC 6887 lifetime (max ~136y < MaxDurationSeconds)",
 	"pkg/pcp/server.go":  "lifetime is a uint32 RFC 6887 lifetime clamped by uint32 config bounds (max ~136y < MaxDurationSeconds)",
+	// HA wire-decoded uint32 seconds/milliseconds (max ~136y / ~49.7d < int64 Duration overflow).
+	"pkg/cluster/sync_pd_pio_20144.go": "secs is a uint32 wire field (max ~136y < MaxDurationSeconds), then clamped to maxPDPIODeprecateLife",
+	"pkg/tailscale/derp_proto.go":      "recMs/tryMs are uint32 DERP FrameRestarting fields (max ~49.7d < MaxDurationMillis)",
+	// Surfaced by #20871 per-operand tightening (previously masked by MaxAgentTTLSeconds in the same function).
+	"pkg/lb/replication_20174.go": "ae.RemainingMS peer-replicated remaining ms clamped to ttl after multiply; tracked follow-up for pre-multiply bound",
 }
 
 // Counts measured from censusDurationSites. Keep zero-site verdicts pinned too:
@@ -303,6 +540,9 @@ var knownUnboundedSiteCounts = map[string]int{
 	"pkg/cluster/sync_conn_sweep.go":              2,
 	"pkg/pcp/ha_sync.go":                          2,
 	"pkg/pcp/server.go":                           2,
+	"pkg/cluster/sync_pd_pio_20144.go":            1,
+	"pkg/tailscale/derp_proto.go":                 2,
+	"pkg/lb/replication_20174.go":                 1,
 }
 
 func durationSiteVerdictFindings(unbounded []site, verdicts map[string]string, pinnedCounts map[string]int) []string {
@@ -430,15 +670,15 @@ func f(n int) time.Duration { return time.Duration(n) * time.Second }`
 		t.Fatalf("parse: %v", err)
 	}
 	fn := firstFunc(t, f)
-	if funcBoundsItsOperands(fn) {
-		t.Fatal("an unbounded function was classified as bounded — the census " +
-			"would report a clean tree no matter what the tree contained")
-	}
 	var found bool
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if e, ok := n.(ast.Expr); ok {
-			if _, is := isDurationMultiply(e); is {
+			if op, unit, is := isDurationMultiply(e); is {
 				found = true
+				if durationMultiplyBoundedInFunc(fn, e, op, unit) {
+					t.Fatal("an unbounded function was classified as bounded — the census " +
+						"would report a clean tree no matter what the tree contained")
+				}
 			}
 		}
 		return true
@@ -462,10 +702,184 @@ func f(n int, fb time.Duration) time.Duration {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if !funcBoundsItsOperands(firstFunc(t, f)) {
-		t.Fatal("a function comparing against MaxDurationSeconds was NOT " +
-			"recognised as bounded — every already-fixed site would red, and the " +
-			"usual response to that noise is to weaken the guard")
+	fn := firstFunc(t, f)
+	var checked bool
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if e, ok := n.(ast.Expr); ok {
+			if op, unit, is := isDurationMultiply(e); is {
+				checked = true
+				if !durationMultiplyBoundedInFunc(fn, e, op, unit) {
+					t.Fatal("a function comparing against MaxDurationSeconds was NOT " +
+						"recognised as bounded — every already-fixed site would red, and the " +
+						"usual response to that noise is to weaken the guard")
+				}
+			}
+		}
+		return true
+	})
+	if !checked {
+		t.Fatal("fixture multiply not found")
+	}
+}
+
+// #20871: An unrelated SecondsToDuration call or guard on parameter A must NOT
+// clear a raw duration multiply on parameter B in either statement order, nor
+// may a later guard clear an earlier multiply, nor may a wrong-unit ceiling clear it.
+func TestUnrelatedConversionOrGuardDoesNotClearRawMultiply20871(t *testing.T) {
+	cases := []struct {
+		name        string
+		src         string
+		wantBounded bool
+	}{
+		{
+			name: "helper_before_raw_other_param",
+			src: `package p
+import ("time"; "github.com/psaab/xpf/pkg/config")
+func f(a, b int) time.Duration {
+	_ = config.SecondsToDuration(a, 0)
+	return time.Duration(b) * time.Second
+}`,
+			wantBounded: false,
+		},
+		{
+			name: "raw_other_param_before_helper",
+			src: `package p
+import ("time"; "github.com/psaab/xpf/pkg/config")
+func f(a, b int) time.Duration {
+	d := time.Duration(b) * time.Second
+	_ = config.SecondsToDuration(a, 0)
+	return d
+}`,
+			wantBounded: false,
+		},
+		{
+			name: "guard_on_other_param_only",
+			src: `package p
+import "time"
+func f(a, b int) time.Duration {
+	if int64(a) > MaxDurationSeconds { return 0 }
+	return time.Duration(b) * time.Second
+}`,
+			wantBounded: false,
+		},
+		{
+			name: "guard_after_multiply",
+			src: `package p
+import "time"
+func f(b int) time.Duration {
+	d := time.Duration(b) * time.Second
+	if int64(b) > MaxDurationSeconds { return 0 }
+	return d
+}`,
+			wantBounded: false,
+		},
+		{
+			name: "wrong_unit_ceiling",
+			src: `package p
+import "time"
+func f(b int) time.Duration {
+	if int64(b) > MaxDurationSeconds { return 0 }
+	return time.Duration(b) * time.Minute
+}`,
+			wantBounded: false,
+		},
+		{
+			name: "conjunction_under_reject_high_does_not_bound",
+			src: `package p
+import "time"
+func f(flag bool, b int) time.Duration {
+	if flag && int64(b) > MaxDurationSeconds { return 0 }
+	return time.Duration(b) * time.Second
+}`,
+			wantBounded: false,
+		},
+		{
+			name: "negated_guard_does_not_bound",
+			src: `package p
+import "time"
+func f(b int) time.Duration {
+	if !(int64(b) > MaxDurationSeconds) { return 0 }
+	return time.Duration(b) * time.Second
+}`,
+			wantBounded: false,
+		},
+		{
+			name: "disjunction_under_admission_does_not_bound",
+			src: `package p
+import "time"
+func f(flag bool, b int) time.Duration {
+	if flag || int64(b) <= MaxDurationSeconds {
+		return time.Duration(b) * time.Second
+	}
+	return 0
+}`,
+			wantBounded: false,
+		},
+		{
+			name: "different_receiver_same_field_name_does_not_bound",
+			src: `package p
+import "time"
+type cfg struct { Timeout int }
+func f(a, b cfg) time.Duration {
+	if int64(a.Timeout) > MaxDurationSeconds { return 0 }
+	return time.Duration(b.Timeout) * time.Second
+}`,
+			wantBounded: false,
+		},
+		{
+			name: "short_decl_shadowing_clamp_does_not_bound",
+			src: `package p
+import "time"
+func f(b int) time.Duration {
+	if int64(b) > MaxDurationSeconds {
+		b := MaxDurationSeconds
+		_ = b
+	}
+	return time.Duration(b) * time.Second
+}`,
+			wantBounded: false,
+		},
+		{
+			name: "guarded_same_operand_control",
+			src: `package p
+import "time"
+func f(a, b int) time.Duration {
+	if int64(b) > MaxDurationSeconds { return 0 }
+	return time.Duration(b) * time.Second
+}`,
+			wantBounded: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, "x.go", tc.src, 0)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			fn := firstFunc(t, f)
+			found := 0
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				e, ok := n.(ast.Expr)
+				if !ok {
+					return true
+				}
+				op, unit, is := isDurationMultiply(e)
+				if !is {
+					return true
+				}
+				found++
+				got := durationMultiplyBoundedInFunc(fn, e, op, unit)
+				if got != tc.wantBounded {
+					t.Fatalf("bounded = %v, want %v for operand=%q unit=%q", got, tc.wantBounded, op, unit)
+				}
+				return true
+			})
+			if found != 1 {
+				t.Fatalf("found %d multiplies in fixture, want 1", found)
+			}
+		})
 	}
 }
 
@@ -484,7 +898,7 @@ var d = struct{ valueDesc string }{
 	}
 	ast.Inspect(f, func(n ast.Node) bool {
 		if e, ok := n.(ast.Expr); ok {
-			if _, is := isDurationMultiply(e); is {
+			if _, _, is := isDurationMultiply(e); is {
 				t.Fatal("a STRING describing the hazard was counted as an instance " +
 					"of it — the reason this census parses instead of grepping")
 			}
@@ -531,8 +945,10 @@ func TestEveryRecognisedCeilingIsBelowItsOverflowPoint8642(t *testing.T) {
 	}{
 		{"config.MaxEventWithinSeconds", int64(config.MaxEventWithinSeconds), config.MaxDurationSeconds},
 		{"config.MaxDurationSeconds", config.MaxDurationSeconds, config.MaxDurationSeconds},
+		{"lb.MaxAgentTTLSeconds", int64(lb.MaxAgentTTLSeconds), config.MaxDurationSeconds},
 		{"config.MaxDurationMillis", config.MaxDurationMillis, config.MaxDurationMillis},
 		{"config.MaxDurationMinutes", config.MaxDurationMinutes, config.MaxDurationMinutes},
+		{"configstore.MaxCommitConfirmedMinutes", int64(configstore.MaxCommitConfirmedMinutes), config.MaxDurationMinutes},
 	} {
 		if tc.value > tc.max {
 			t.Errorf("%s = %d exceeds its unit's overflow point %d — a site "+

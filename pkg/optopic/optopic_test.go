@@ -1,6 +1,8 @@
 package optopic
 
 import (
+	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -11,10 +13,50 @@ import (
 // pin only what this package itself guarantees, so they cannot become the
 // registry grading its own homework.
 
+// validateEntryTypeIsMetadataOnly rejects any struct containing callable,
+// channel, pointer, or interface fields so an Entry can never silently gain a
+// handler or behavioral reference (#20904).
+func validateEntryTypeIsMetadataOnly(rt reflect.Type) error {
+	if rt.Kind() != reflect.Struct {
+		return fmt.Errorf("expected struct type, got %s", rt.Kind())
+	}
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		ft := f.Type
+		switch ft.Kind() {
+		case reflect.Func, reflect.Chan, reflect.Ptr, reflect.UnsafePointer, reflect.Interface:
+			return fmt.Errorf("Entry field %q has non-metadata kind %s (%s)", f.Name, ft.Kind(), ft)
+		case reflect.Slice, reflect.Array, reflect.Map:
+			elem := ft.Elem()
+			switch elem.Kind() {
+			case reflect.Func, reflect.Chan, reflect.Ptr, reflect.UnsafePointer, reflect.Interface:
+				return fmt.Errorf("Entry field %q element has non-metadata kind %s (%s)", f.Name, elem.Kind(), elem)
+			}
+		case reflect.Struct:
+			if err := validateEntryTypeIsMetadataOnly(ft); err != nil {
+				return fmt.Errorf("Entry field %q: %w", f.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
 func TestRegistryHasNoHandlerValues16136(t *testing.T) {
-	// Metadata-only split: an Entry is data. If a handler field is ever
-	// added, this shape assertion reds — handlers stay typed *Server
-	// methods in pkg/grpcapi, never func(any, ...) in this package.
+	// Metadata-only split: an Entry is pure data. Reflect on Entry's actual
+	// field schema so adding a handler/func/pointer/interface field fails this
+	// assertion (#20904).
+	if err := validateEntryTypeIsMetadataOnly(reflect.TypeOf(Entry{})); err != nil {
+		t.Fatalf("Entry violates metadata-only invariant: %v", err)
+	}
+	// Negative mutation proof: a struct with a func field must fail the check.
+	type entryWithHandler struct {
+		Entry
+		Handler func()
+	}
+	if err := validateEntryTypeIsMetadataOnly(reflect.TypeOf(entryWithHandler{})); err == nil {
+		t.Fatal("validateEntryTypeIsMetadataOnly failed to reject added func field")
+	}
+
 	for _, e := range append(ShowTextEntries(), SystemActionEntries()...) {
 		if e.Key == "" {
 			t.Error("entry with empty key")
@@ -124,20 +166,33 @@ func TestFabricAdmissionIsNarrow16136(t *testing.T) {
 }
 
 func TestEntriesAreCopies16136(t *testing.T) {
-	a := ShowTextEntries()
-	if len(a) == 0 {
-		t.Fatal("no ShowText entries")
-	}
-	// Sorted by key, so diffs and censuses are deterministic.
-	for i := 1; i < len(a); i++ {
-		if a[i-1].Key > a[i].Key {
-			t.Fatalf("entries not sorted: %q before %q", a[i-1].Key, a[i].Key)
+	checkFreshCopy := func(name string, list func() []Entry, lookup func(string) (Entry, bool)) {
+		t.Helper()
+		a := list()
+		if len(a) == 0 {
+			t.Fatalf("no %s entries", name)
+		}
+		// Sorted by key, so diffs and censuses are deterministic.
+		for i := 1; i < len(a); i++ {
+			if a[i-1].Key > a[i].Key {
+				t.Fatalf("%s entries not sorted: %q before %q", name, a[i-1].Key, a[i].Key)
+			}
+		}
+		orig := a[0]
+		a[0].Key = "mutated"
+		defer func() { a[0] = orig }()
+		if _, ok := lookup("mutated"); ok {
+			t.Fatalf("%s: mutating returned slice changed registry lookups", name)
+		}
+		// #20904: Re-read the enumeration itself so returning the internal
+		// `all` slice directly fails this assertion.
+		b := list()
+		if len(b) != len(a) || b[0].Key != orig.Key || b[0].Key == "mutated" {
+			t.Fatalf("%s: mutating returned slice mutated subsequent enumeration: got %q, want %q", name, b[0].Key, orig.Key)
 		}
 	}
-	a[0].Key = "mutated"
-	if _, ok := LookupShowText("mutated"); ok {
-		t.Fatal("mutating the returned slice changed registry lookups")
-	}
+	checkFreshCopy("ShowTextEntries", ShowTextEntries, LookupShowText)
+	checkFreshCopy("SystemActionEntries", SystemActionEntries, LookupSystemAction)
 }
 
 func TestPrefixPermissionsEnumerateHandlerFamilies16136(t *testing.T) {

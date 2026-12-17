@@ -5,6 +5,7 @@ package testutil
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -103,8 +105,13 @@ func sampleNow() Snapshot {
 	}
 }
 
+var (
+	readProcFDDir  = os.ReadDir
+	readProcFDLink = os.Readlink
+)
+
 func snapshotFDs() (int, map[int]string, error) {
-	ents, err := os.ReadDir("/proc/self/fd")
+	ents, err := readProcFDDir("/proc/self/fd")
 	if err != nil {
 		return -1, nil, err
 	}
@@ -114,10 +121,16 @@ func snapshotFDs() (int, map[int]string, error) {
 		if err != nil {
 			continue
 		}
-		link, err := os.Readlink(filepath.Join("/proc/self/fd", ent.Name()))
+		link, err := readProcFDLink(filepath.Join("/proc/self/fd", ent.Name()))
 		if err != nil {
-			// The ReadDir directory fd itself closes as ReadDir returns.
-			continue
+			// The ReadDir directory fd itself closes as ReadDir returns, and
+			// short-lived descriptors may disappear between ReadDir and
+			// Readlink. Ignore only disappearance (ENOENT/ErrNotExist); fail
+			// closed on any unexpected lookup error (#20907).
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
+				continue
+			}
+			return -1, nil, fmt.Errorf("readlink /proc/self/fd/%s: %w", ent.Name(), err)
 		}
 		targets[fd] = link
 	}
@@ -355,6 +368,8 @@ type LeakProbe struct {
 	baseline Snapshot
 	opts     LeakOptions
 	sampler  func() Snapshot
+	nowFn    func() time.Time
+	sleepFn  func(time.Duration)
 }
 
 // NewLeakProbe captures a baseline resource snapshot without triggering GC.
@@ -381,7 +396,15 @@ func (p *LeakProbe) Check() LeakReport {
 	if sample == nil {
 		sample = sampleNow
 	}
-	deadline := time.Now().Add(p.opts.SettleTimeout)
+	nowFn := p.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	sleepFn := p.sleepFn
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
+	deadline := nowFn().Add(p.opts.SettleTimeout)
 	var after Snapshot
 	var delta Delta
 	for {
@@ -396,10 +419,20 @@ func (p *LeakProbe) Check() LeakReport {
 				Leaked: false,
 			}
 		}
-		if time.Now().After(deadline) {
+		// #20910: Bound each sleep by remaining deadline budget and never
+		// admit a clean observation first obtained after SettleTimeout.
+		remaining := deadline.Sub(nowFn())
+		if remaining <= 0 {
 			break
 		}
-		time.Sleep(p.opts.SettleInterval)
+		wait := p.opts.SettleInterval
+		if wait > remaining {
+			wait = remaining
+		}
+		sleepFn(wait)
+		if nowFn().After(deadline) {
+			break
+		}
 	}
 	stacks := ""
 	if delta.Goroutines > p.opts.SlackGoroutines {
