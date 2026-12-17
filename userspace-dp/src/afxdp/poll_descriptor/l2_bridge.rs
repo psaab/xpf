@@ -31,6 +31,9 @@ pub(in crate::afxdp) enum L2PollOutcome {
     /// Frame was addressed to the domain's BVI MAC: enter L3 pipeline on `irb_ifindex`.
     BviTerminate {
         irb_ifindex: i32,
+        /// #20635: effective ingress VLAN ID resolved by the originating bridge-domain
+        /// member (for multi-VID trunk FDB lookup & native/tagged reply rewriting).
+        ingress_vlan_id: u16,
         untagged_frame: Option<PooledBuffer>,
     },
 }
@@ -372,6 +375,16 @@ pub(in crate::afxdp) fn try_handle_l2_ingress_with_limiter(
         }
     };
     let l2_rt = &worker_ctx.forwarding.l2_runtime;
+    // #20635: capture the member's effective ingress VID before BviTerminate strips
+    // the wire 802.1Q tag so multi-VID trunk FDB lookups and generated replies stay scoped.
+    let effective_bvi_vlan_id = || -> u16 {
+        worker_ctx
+            .forwarding
+            .l2
+            .lookup_ingress(meta.ingress_ifindex as i32, meta.ingress_vlan_id)
+            .map(|(_, m)| m.effective_vlan_id(meta.ingress_vlan_id))
+            .unwrap_or(meta.ingress_vlan_id)
+    };
 
     match evaluate_l2_ingress(
         &worker_ctx.forwarding.l2,
@@ -523,6 +536,7 @@ pub(in crate::afxdp) fn try_handle_l2_ingress_with_limiter(
             if let Some(irb_ifindex) = l3_punt_irb {
                 return L2PollOutcome::BviTerminate {
                     irb_ifindex,
+                    ingress_vlan_id: effective_bvi_vlan_id(),
                     untagged_frame: crate::l2::forward::strip_outer_vlan_for_bvi_pooled(raw_frame),
                 };
             }
@@ -542,6 +556,7 @@ pub(in crate::afxdp) fn try_handle_l2_ingress_with_limiter(
                 worker_ctx.forwarding,
                 worker_ctx.dynamic_neighbors,
                 irb_ifindex,
+                effective_bvi_vlan_id(),
                 raw_frame,
                 untagged_frame,
                 now_ns,
@@ -555,6 +570,7 @@ fn handle_bvi_terminate_arp_local(
     forwarding: &ForwardingState,
     dynamic_neighbors: &ShardedNeighborMap,
     irb_ifindex: i32,
+    ingress_vlan_id: u16,
     raw_frame: &[u8],
     untagged_frame: Option<PooledBuffer>,
     now_ns: u64,
@@ -575,6 +591,7 @@ fn handle_bvi_terminate_arp_local(
     }
     L2PollOutcome::BviTerminate {
         irb_ifindex,
+        ingress_vlan_id,
         untagged_frame,
     }
 }
@@ -601,6 +618,7 @@ pub(super) fn handle_bvi_terminate_arp(
     }
     L2PollOutcome::BviTerminate {
         irb_ifindex,
+        ingress_vlan_id: 0,
         untagged_frame: Some(untagged_frame),
     }
 }
@@ -1073,6 +1091,7 @@ mod tests_20413_bvi_pool {
                     &forwarding,
                     &dyn_neigh,
                     500,
+                    100,
                     &raw,
                     Some(pooled),
                     1_000_000_000,
@@ -1100,6 +1119,7 @@ mod tests_20413_bvi_pool {
                     &forwarding,
                     &dyn_neigh,
                     500,
+                    100,
                     &raw,
                     Some(pooled),
                     1_000_000_000,

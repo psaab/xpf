@@ -1106,6 +1106,7 @@ fn vxlan_punt_to_l3_strips_outer_vlan_tag_for_bvi_20026() {
         L2PollOutcome::BviTerminate {
             irb_ifindex: 500,
             untagged_frame: Some(buf),
+            ..
         } => {
             assert_eq!(
                 u16::from_be_bytes([buf.buf[12], buf.buf[13]]),

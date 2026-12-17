@@ -380,16 +380,47 @@ pub(super) fn is_dns_query_port_flow(flow: &SessionFlow) -> bool {
 }
 
 
+/// #20635: true when `ingress_ifindex` is an IRB/BVI unit and `ingress_vlan_id`
+/// is an effective bridge-domain member VLAN carried forward after `BviTerminate`
+/// (with `meta.ingress_vlan_present == 0`) for downstream multi-VID reply helpers.
+#[inline]
+fn bvi_admits_member_vlan(
+    forwarding: &ForwardingState,
+    ingress_ifindex: i32,
+    ingress_vlan_id: u16,
+) -> bool {
+    if ingress_vlan_id == 0 {
+        return false;
+    }
+    let Some((bd, _)) = forwarding.l2.lookup_bvi(ingress_ifindex) else {
+        return false;
+    };
+    bd.vlan_ids.contains(&ingress_vlan_id)
+        || bd
+            .members
+            .iter()
+            .any(|m| m.participates_in_vlan(ingress_vlan_id))
+}
+
 #[inline]
 pub(super) fn resolve_ingress_logical_ifindex(
     forwarding: &ForwardingState,
     ingress_ifindex: i32,
     ingress_vlan_id: u16,
 ) -> Option<i32> {
-    forwarding
+    if let Some(&logical) = forwarding
         .ingress_logical_ifindex
         .get(&(ingress_ifindex, ingress_vlan_id))
-        .copied()
+    {
+        return Some(logical);
+    }
+    // #20635: BVI-terminated IRB frames retain the originating bridge member's
+    // effective ingress VID in `meta.ingress_vlan_id` (with `ingress_vlan_present == 0`)
+    // so downstream generated-reply helpers can resolve multi-VID trunk FDB entries.
+    if bvi_admits_member_vlan(forwarding, ingress_ifindex, ingress_vlan_id) {
+        return Some(ingress_ifindex);
+    }
+    None
 }
 
 /// #19587: resolve logical ingress ifindex supporting stacked 802.1ad QinQ
@@ -445,6 +476,12 @@ pub(in crate::afxdp) fn unknown_ingress_vlan(
         .ingress_logical_ifindex
         .contains_key(&(ingress_ifindex, ingress_vlan_id))
     {
+        return false;
+    }
+    // #20635: match `resolve_ingress_logical_ifindex` so BVI-terminated IRB
+    // units carrying a configured bridge-domain member VID are admitted by
+    // pre-routing NAT scope, frag_assoc, policy revalidation, and reconcile.
+    if bvi_admits_member_vlan(forwarding, ingress_ifindex, ingress_vlan_id) {
         return false;
     }
     if forwarding

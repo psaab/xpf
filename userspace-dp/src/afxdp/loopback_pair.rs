@@ -103,6 +103,13 @@ pub(in crate::afxdp) fn enqueue_worker_loopback_reinject(
     })
 }
 
+/// Restore an unstaged loopback frame to the FRONT of the worker's FIFO
+/// without invoking ordinary tail admission or queue-full accounting (#20623).
+#[inline]
+fn push_front_worker_loopback_reinject(frame: PooledBuffer, meta: UserspaceDpMeta) {
+    WORKER_LOOPBACK_QUEUE.with(|q| q.borrow_mut().push_front((frame, meta)));
+}
+
 /// Pop the next queued pooled virtual loopback frame for this worker's poll
 /// loop. Hop count is carried per-packet in `meta.meta_flags`.
 #[inline]
@@ -139,7 +146,9 @@ pub(in crate::afxdp) fn stage_worker_loopback_descs(
             continue;
         }
         let Some(addr) = free_tx_frames.pop_front() else {
-            let _ = enqueue_worker_loopback_reinject(frame, meta);
+            // #20623: restore to the front so transient TX-pool exhaustion
+            // never rotates same-flow packets out of FIFO order.
+            push_front_worker_loopback_reinject(frame, meta);
             break;
         };
         let Some(dst) = (unsafe { area.area().slice_mut_unchecked(addr as usize, frame.len()) })
@@ -362,29 +371,39 @@ fn maybe_enqueue_loopback_ptb(
     if crate::afxdp::icmp_ptb::ptb_reply_suppressed(src_frame, src_meta, l3, forwarding) {
         return;
     }
-    let logical_ingress = crate::afxdp::forwarding::resolve_ingress_logical_ifindex(
-        forwarding,
-        src_meta.ingress_ifindex as i32,
-        src_meta.ingress_vlan_id,
-    )
-    .unwrap_or(src_meta.ingress_ifindex as i32);
     // #20192: never emit virtual `lt-*` MACs onto a physical binding's raw TX
     // queue when an intermediate `lt-*` hop drops an oversized packet.
+    let meta_ingress = src_meta.ingress_ifindex as i32;
+    if meta_ingress > 0 && forwarding.parity.loopback_peer(meta_ingress).is_some() {
+        return;
+    }
+    let logical_ingress = crate::afxdp::icmp::resolve_generated_reply_logical_ingress(
+        forwarding,
+        ingress_binding.ifindex,
+        src_meta,
+        src_frame,
+    );
     if forwarding.parity.loopback_peer(logical_ingress).is_some() {
         return;
     }
+    // #20641: pass the physical ingress binding (`ingress_binding.ifindex`)
+    // separately from `logical_ingress` (which may be an IRB/BVI unit) so
+    // `resolve_bvi_reply_member_with_vlan` can match the physical tagged member
+    // even when the FDB entry is absent.
     let reply = match src_meta.addr_family as i32 {
-        libc::AF_INET => crate::afxdp::icmp_ptb::build_frag_needed_v4(
+        libc::AF_INET => crate::afxdp::icmp_ptb::build_frag_needed_v4_with_phys(
             src_frame,
             src_meta,
             logical_ingress,
+            ingress_binding.ifindex,
             forwarding,
             next_hop_mtu,
         ),
-        libc::AF_INET6 => crate::afxdp::icmp_ptb::build_packet_too_big_v6(
+        libc::AF_INET6 => crate::afxdp::icmp_ptb::build_packet_too_big_v6_with_phys(
             src_frame,
             src_meta,
             logical_ingress,
+            ingress_binding.ifindex,
             forwarding,
             next_hop_mtu as u32,
         ),
@@ -787,7 +806,12 @@ pub(in crate::afxdp) fn prepare_loopback_peer_reinject(
             && out.get(14 + 6).is_some_and(|b| (b & 0x40) == 0)
         {
             if let Some(fragments) =
-                crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&out, 14, peer.mtu)
+                crate::afxdp::outer_frag::fragment_outer_ipv4_frame_with_policy(
+                    &out,
+                    14,
+                    peer.mtu,
+                    crate::afxdp::outer_frag::OuterFragIdPolicy::Preserve,
+                )
             {
                 if !fragments.is_empty()
                     && fragments

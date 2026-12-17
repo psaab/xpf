@@ -661,57 +661,79 @@ pub(in crate::afxdp) fn maybe_wake_tx_fields(
         // Use a direct sendto() syscall (not any wrapper) so we can
         // observe errno and feed the #825 kick-latency telemetry.
         let fd = xsk.tx.as_raw_fd();
-        // #825 plan §3.3 site 1: two fresh `monotonic_nanos()` calls
-        // bracket the `sendto` syscall. `now_ns` is caller-cached —
-        // stale up to `IDLE_SPIN_ITERS * spin_cost` per #812 §3.1 R1
-        // — so it is NOT suitable for measuring the kick cost; we
-        // need fresh stamps to measure the syscall itself. Cost per
-        // kick: ~30 ns VDSO (2 × ~15 ns) + the atomic fetch_adds in
-        // `record_kick_latency` (≲15 ns), well within the §7 budget.
-        let kick_start = monotonic_nanos();
-        let rc = unsafe {
-            libc::sendto(
-                fd,
-                core::ptr::null_mut(),
-                0,
-                libc::MSG_DONTWAIT,
-                core::ptr::null_mut(),
-                0,
-            )
-        };
-        let kick_end = monotonic_nanos();
-        // An actual sendto subsumes any previously deferred post-commit kick.
-        tx_pipeline.deferred_tx_kick_pending = false;
-        // #16242: attribute descriptors committed since the previous
-        // kick to THIS kick (per-kick batch histogram). Drained
-        // unconditionally on an actual sendto so a failed kick still
-        // consumes the sample exactly once.
-        super::stats::record_tx_kick_batch_fields(live, tx_pipeline);
-        telemetry.dbg_sendto_calls += 1;
-        // #825 plan §3.3 LOW-3 R1 sentinel, code-review R1 HIGH-1 hardening:
-        // skip record unless (a) `kick_start != 0` AND (b) `kick_end >=
-        // kick_start`. Both guards are required:
-        //   - `kick_start != 0` catches the asymmetric failure mode where
-        //     the first `monotonic_nanos()` call fails (returns 0) and the
-        //     second succeeds — `kick_end - 0` would saturate bucket 15
-        //     with a bogus-huge delta. It also drops the symmetric
-        //     double-failure case (both 0) so a spurious bucket-0 record
-        //     is not emitted on VDSO outage.
-        //   - `kick_end >= kick_start` catches the backwards-clock /
-        //     end-before-start case (wraparound in the `kick_end -
-        //     kick_start` subtraction would otherwise saturate bucket
-        //     15 with a bogus-huge delta). Both conditions must hold;
-        //     this matches `record_tx_completions_with_stamp`'s
-        //     `ts_completion >= ts_submit` precedent at :113-119.
-        if kick_start != 0 && kick_end >= kick_start {
-            let delta_ns = kick_end - kick_start;
-            record_kick_latency(&live.owner_profile_owner, delta_ns);
-        }
-        if rc < 0 {
-            let errno = unsafe { *libc::__errno_location() };
-            record_tx_kick_sendto_errno(errno, telemetry, live, tx_pipeline);
-        }
+        execute_tx_kick_sendto_with_clock(
+            || {
+                let rc = unsafe {
+                    libc::sendto(
+                        fd,
+                        core::ptr::null_mut(),
+                        0,
+                        libc::MSG_DONTWAIT,
+                        core::ptr::null_mut(),
+                        0,
+                    )
+                };
+                // #20817: capture sendto(2)'s errno IMMEDIATELY before
+                // `monotonic_nanos()` (`clock_gettime`), so a failing clock
+                // syscall can never clobber thread-local errno prior to
+                // classification.
+                let errno = if rc < 0 {
+                    unsafe { *libc::__errno_location() }
+                } else {
+                    0
+                };
+                (rc, errno)
+            },
+            monotonic_nanos,
+            telemetry,
+            live,
+            tx_pipeline,
+        );
         timers.last_tx_wake_ns = timers.last_tx_wake_ns.max(now_ns);
+    }
+}
+
+/// #20817: Execute a TX kick `sendto` while preserving its immediately
+/// captured errno across the post-kick `clock_gettime` timestamp read and
+/// latency recording. Parameterized for deterministic fault-injection tests.
+#[inline(always)]
+pub(in crate::afxdp) fn execute_tx_kick_sendto_with_clock<FSend, FClock>(
+    mut do_sendto: FSend,
+    mut read_clock_ns: FClock,
+    telemetry: &mut crate::afxdp::worker::WorkerTelemetry,
+    live: &BindingLiveState,
+    tx_pipeline: &mut crate::afxdp::worker::WorkerTxPipeline,
+) where
+    FSend: FnMut() -> (isize, i32),
+    FClock: FnMut() -> u64,
+{
+    // #825 plan §3.3 site 1: two fresh `monotonic_nanos()` calls
+    // bracket the `sendto` syscall. `now_ns` is caller-cached —
+    // stale up to `IDLE_SPIN_ITERS * spin_cost` per #812 §3.1 R1
+    // — so it is NOT suitable for measuring the kick cost; we
+    // need fresh stamps to measure the syscall itself. Cost per
+    // kick: ~30 ns VDSO (2 × ~15 ns) + the atomic fetch_adds in
+    // `record_kick_latency` (≲15 ns), well within the §7 budget.
+    let kick_start = read_clock_ns();
+    let (rc, sendto_errno) = do_sendto();
+    let kick_end = read_clock_ns();
+    // An actual sendto subsumes any previously deferred post-commit kick.
+    tx_pipeline.deferred_tx_kick_pending = false;
+    // #16242: attribute descriptors committed since the previous
+    // kick to THIS kick (per-kick batch histogram). Drained
+    // unconditionally on an actual sendto so a failed kick still
+    // consumes the sample exactly once.
+    super::stats::record_tx_kick_batch_fields(live, tx_pipeline);
+    telemetry.dbg_sendto_calls += 1;
+    // #825 plan §3.3 LOW-3 R1 sentinel, code-review R1 HIGH-1 hardening:
+    // skip record unless (a) `kick_start != 0` AND (b) `kick_end >=
+    // kick_start`.
+    if kick_start != 0 && kick_end >= kick_start {
+        let delta_ns = kick_end - kick_start;
+        record_kick_latency(&live.owner_profile_owner, delta_ns);
+    }
+    if rc < 0 {
+        record_tx_kick_sendto_errno(sendto_errno, telemetry, live, tx_pipeline);
     }
 }
 

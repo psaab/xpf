@@ -1199,6 +1199,7 @@ xpf-userspace-dp	afxdp::ha::tests::upsert_synced_session_reports_stale_generatio
 xpf-userspace-dp	afxdp::ha::tests::upsert_synced_session_rolls_back_source_nat_when_nat64_refuses_6600
 xpf-userspace-dp	afxdp::ha::tests::upsert_synced_session_skips_pre_publish_reserve_with_no_workers_6600
 xpf-userspace-dp	afxdp::icmp::tests::native_vlan_reflected_error_untags_but_other_egress_reflects_priority_13979
+xpf-userspace-dp	afxdp::icmp::tests_irb_qinq_20158_20191::irb_multi_vid_trunk_generated_ptb_preserves_learned_vid_and_native_20635
 xpf-userspace-dp	afxdp::icmp::tests_irb_qinq_20158_20191::qinq_local_icmp_te_ptb_and_nat64_emit_stacked_22b_header_20191
 xpf-userspace-dp	afxdp::icmp::tests_irb_qinq_20158_20191::try_reverse_embedded_icmp_error_drops_corrupted_checksum_not_leaked_20316
 xpf-userspace-dp	afxdp::icmp_embed::parse::embedded_discriminator_wiring_9031_tests::no_same_family_embedded_key_defaults_its_discriminator_9031

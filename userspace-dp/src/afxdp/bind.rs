@@ -879,8 +879,17 @@ fn try_open_bind(
                     None => Vec::new(),
                 };
 
-                let bind_mode = query_bound_xsk_mode(user_fd).unwrap_or(XskBindMode::Copy);
-                if socket_role.requires_zerocopy() && !bind_mode.is_zerocopy() {
+                let (bind_mode, mode_query_diag) = query_bound_xsk_mode(user_fd);
+                if let Some(diag) = mode_query_diag {
+                    eprintln!(
+                        "xpf-userspace-dp: WARNING bind(fd={}) role={} XDP_OPTIONS query unavailable ({}); preserving mode={:?} (conservative wake semantics)",
+                        user_fd,
+                        socket_role.describe(),
+                        diag,
+                        bind_mode,
+                    );
+                }
+                if !validate_bound_xsk_mode_for_role(socket_role, bind_mode) {
                     // #15244 (A61-03): post-create terminal — dropping
                     // the handles deletes the socket and (owner/
                     // private) unmaps the UMEM rings; a further ladder
@@ -904,18 +913,10 @@ fn try_open_bind(
                     bind_mode,
                     bind_flags,
                 );
-                // #5190 (A1-b12-F2): a refused busy-poll option leaves the
-                // worker on different NAPI/poll semantics than configured.
-                // The bind is still usable, so this is a WARNING beside the
-                // OK line rather than a bind failure — but it is no longer
-                // silent.
-                if busy_poll.degraded() {
-                    eprintln!(
-                        "xpf-userspace-dp: WARNING bind(fd={}) busy-poll DEGRADED — kernel refused: {} (poll_mode={:?}); the worker runs with the kernel's default NAPI/poll semantics",
-                        user_fd,
-                        busy_poll.describe(),
-                        poll_mode,
-                    );
+                // #5190 (A1-b12-F2) / #20811: report accepted vs refused busy-poll
+                // options truthfully (partial success keeps accepted options active).
+                if let Some(warning) = busy_poll.format_warning(user_fd, poll_mode) {
+                    eprintln!("{warning}");
                 }
 
                 return Ok((user, rx, tx, bind_mode, bind_flags, device, uninserted_fill));
@@ -966,7 +967,48 @@ pub(super) fn should_exit_bind_ladder_19312(
     err.to_string().contains("Device or resource busy")
 }
 
-fn query_bound_xsk_mode(fd: c_int) -> Option<XskBindMode> {
+/// #20808: classify raw `getsockopt(SOL_XDP, XDP_OPTIONS)` results without
+/// silently converting failed or short queries into confirmed `XskBindMode::Copy`.
+pub(super) fn classify_bound_xsk_mode_query(
+    rc: c_int,
+    optlen: usize,
+    flags: u32,
+    errno: i32,
+) -> (XskBindMode, Option<String>) {
+    if rc != 0 {
+        return (
+            XskBindMode::Unknown,
+            Some(format!(
+                "getsockopt(SOL_XDP, XDP_OPTIONS) failed: errno {errno}"
+            )),
+        );
+    }
+    let expected = core::mem::size_of::<XdpOptions>();
+    if optlen != expected {
+        return (
+            XskBindMode::Unknown,
+            Some(format!(
+                "getsockopt(SOL_XDP, XDP_OPTIONS) short read: got {optlen} bytes, expected {expected}"
+            )),
+        );
+    }
+    if (flags & XDP_OPTIONS_ZEROCOPY) != 0 {
+        (XskBindMode::ZeroCopy, None)
+    } else {
+        (XskBindMode::Copy, None)
+    }
+}
+
+/// #20808: shared UMEM roles require confirmed zero-copy; private sockets
+/// accept `ZeroCopy`, confirmed `Copy`, or `Unknown` (with conservative wakes).
+pub(super) fn validate_bound_xsk_mode_for_role(
+    socket_role: XskSocketRole,
+    bind_mode: XskBindMode,
+) -> bool {
+    !socket_role.requires_zerocopy() || bind_mode.is_zerocopy()
+}
+
+fn query_bound_xsk_mode(fd: c_int) -> (XskBindMode, Option<String>) {
     let mut opt = XdpOptions { flags: 0 };
     let mut optlen = core::mem::size_of::<XdpOptions>() as libc::socklen_t;
     let rc = unsafe {
@@ -978,14 +1020,12 @@ fn query_bound_xsk_mode(fd: c_int) -> Option<XskBindMode> {
             &mut optlen,
         )
     };
-    if rc != 0 || optlen as usize != core::mem::size_of::<XdpOptions>() {
-        return None;
-    }
-    Some(if (opt.flags & XDP_OPTIONS_ZEROCOPY) != 0 {
-        XskBindMode::ZeroCopy
+    let errno = if rc != 0 {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
     } else {
-        XskBindMode::Copy
-    })
+        0
+    };
+    classify_bound_xsk_mode_query(rc, optlen as usize, opt.flags, errno)
 }
 
 /// #5190 (A1-b12-F2): outcome of the three busy-poll `setsockopt` calls.
@@ -1011,6 +1051,30 @@ impl BusyPollSetup {
         self.busy_poll_errno != 0 || self.prefer_busy_poll_errno != 0 || self.budget_errno != 0
     }
 
+    /// True when every busy-poll setsockopt failed so the socket genuinely
+    /// uses the kernel's default NAPI/poll semantics (#20811).
+    pub(super) fn all_refused(&self) -> bool {
+        self.busy_poll_errno != 0 && self.prefer_busy_poll_errno != 0 && self.budget_errno != 0
+    }
+
+    /// Operator-facing summary naming each accepted option (#20811).
+    pub(super) fn describe_accepted(&self) -> String {
+        let mut out = String::new();
+        for (name, err) in [
+            ("SO_BUSY_POLL", self.busy_poll_errno),
+            ("SO_PREFER_BUSY_POLL", self.prefer_busy_poll_errno),
+            ("SO_BUSY_POLL_BUDGET", self.budget_errno),
+        ] {
+            if err == 0 {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(name);
+            }
+        }
+        out
+    }
+
     /// Operator-facing summary naming each refused option and its errno.
     /// Bind-time only — never called on the packet path.
     pub(super) fn describe(&self) -> String {
@@ -1028,6 +1092,31 @@ impl BusyPollSetup {
             }
         }
         out
+    }
+
+    /// Render the operator-facing degraded warning (#20811). Returns `None`
+    /// when all options succeeded; distinguishes partial success (accepted
+    /// options stay active) from total refusal (kernel default semantics).
+    pub(super) fn format_warning(&self, fd: c_int, poll_mode: crate::PollMode) -> Option<String> {
+        if !self.degraded() {
+            return None;
+        }
+        if self.all_refused() {
+            Some(format!(
+                "xpf-userspace-dp: WARNING bind(fd={}) busy-poll DEGRADED — accepted: none; kernel refused: {} (poll_mode={:?}); the worker runs with the kernel's default NAPI/poll semantics",
+                fd,
+                self.describe(),
+                poll_mode,
+            ))
+        } else {
+            Some(format!(
+                "xpf-userspace-dp: WARNING bind(fd={}) busy-poll PARTIALLY DEGRADED — accepted: {}; kernel refused: {} (poll_mode={:?}); accepted options remain active on the socket",
+                fd,
+                self.describe_accepted(),
+                self.describe(),
+                poll_mode,
+            ))
+        }
     }
 }
 
@@ -1130,6 +1219,90 @@ mod busy_poll_report_tests {
         let ok = BusyPollSetup::default();
         assert!(!ok.degraded());
         assert_eq!(ok.describe(), "");
+        assert!(ok.format_warning(7, crate::PollMode::Interrupt).is_none());
+    }
+
+    #[test]
+    fn xsk_mode_query_preserves_unknown_on_failed_or_short_read_20808() {
+        use super::{
+            XDP_OPTIONS_ZEROCOPY, XdpOptions, XskBindMode, XskSocketRole,
+            classify_bound_xsk_mode_query, validate_bound_xsk_mode_for_role,
+        };
+        let full_len = core::mem::size_of::<XdpOptions>();
+
+        // 1. Confirmed ZeroCopy.
+        let (mode_zc, diag_zc) = classify_bound_xsk_mode_query(0, full_len, XDP_OPTIONS_ZEROCOPY, 0);
+        assert_eq!(mode_zc, XskBindMode::ZeroCopy);
+        assert!(diag_zc.is_none());
+        assert_eq!(mode_zc.as_str(), "zerocopy");
+        assert!(mode_zc.is_zerocopy());
+        assert!(validate_bound_xsk_mode_for_role(XskSocketRole::Private, mode_zc));
+        assert!(validate_bound_xsk_mode_for_role(XskSocketRole::SharedOwner, mode_zc));
+
+        // 2. Confirmed Copy (rc == 0, full optlen, zero-copy bit clear).
+        let (mode_cp, diag_cp) = classify_bound_xsk_mode_query(0, full_len, 0, 0);
+        assert_eq!(mode_cp, XskBindMode::Copy);
+        assert!(diag_cp.is_none());
+        assert_eq!(mode_cp.as_str(), "copy");
+        assert!(!mode_cp.is_zerocopy());
+        assert!(validate_bound_xsk_mode_for_role(XskSocketRole::Private, mode_cp));
+        assert!(!validate_bound_xsk_mode_for_role(XskSocketRole::SharedOwner, mode_cp));
+
+        // 3. Failed getsockopt -> Unknown + diagnostic; private allowed, shared rejected.
+        let (mode_err, diag_err) = classify_bound_xsk_mode_query(-1, full_len, 0, libc::ENOPROTOOPT);
+        assert_eq!(mode_err, XskBindMode::Unknown);
+        assert!(diag_err.as_deref().is_some_and(|d| d.contains("errno")));
+        assert_eq!(mode_err.as_str(), "");
+        assert!(!mode_err.is_zerocopy());
+        assert!(validate_bound_xsk_mode_for_role(XskSocketRole::Private, mode_err));
+        assert!(!validate_bound_xsk_mode_for_role(XskSocketRole::SharedOwner, mode_err));
+        assert!(!validate_bound_xsk_mode_for_role(XskSocketRole::SharedSecondary, mode_err));
+
+        // 4. Short optlen -> Unknown + diagnostic; distinct from confirmed Copy.
+        let (mode_short, diag_short) =
+            classify_bound_xsk_mode_query(0, full_len.saturating_sub(1), XDP_OPTIONS_ZEROCOPY, 0);
+        assert_eq!(mode_short, XskBindMode::Unknown);
+        assert!(diag_short.as_deref().is_some_and(|d| d.contains("short read")));
+        assert_ne!(mode_short.as_str(), mode_cp.as_str());
+        assert!(validate_bound_xsk_mode_for_role(XskSocketRole::Private, mode_short));
+        assert!(!validate_bound_xsk_mode_for_role(XskSocketRole::SharedOwner, mode_short));
+    }
+
+    #[test]
+    fn busy_poll_warning_distinguishes_partial_success_from_all_refused_20811() {
+        // Mixed outcome: SO_BUSY_POLL + SO_PREFER_BUSY_POLL accepted, SO_BUSY_POLL_BUDGET refused.
+        let mixed = BusyPollSetup {
+            busy_poll_errno: 0,
+            prefer_busy_poll_errno: 0,
+            budget_errno: libc::EPERM,
+        };
+        assert!(mixed.degraded());
+        assert!(!mixed.all_refused());
+        let warn = mixed
+            .format_warning(9, crate::PollMode::BusyPoll)
+            .expect("mixed setup must warn");
+        assert!(warn.contains("PARTIALLY DEGRADED"));
+        assert!(warn.contains("accepted: SO_BUSY_POLL SO_PREFER_BUSY_POLL"));
+        assert!(warn.contains(&format!("SO_BUSY_POLL_BUDGET=errno {}", libc::EPERM)));
+        assert!(
+            !warn.contains("kernel's default NAPI/poll semantics"),
+            "#20811: partial success must not claim kernel default semantics"
+        );
+
+        // Control: all-refused still names every refused option/errno and notes default semantics.
+        let all_bad = BusyPollSetup {
+            busy_poll_errno: libc::EBADF,
+            prefer_busy_poll_errno: libc::EPERM,
+            budget_errno: libc::ENOPROTOOPT,
+        };
+        let bad_warn = all_bad
+            .format_warning(9, crate::PollMode::Interrupt)
+            .expect("all-refused must warn");
+        assert!(bad_warn.contains("accepted: none"));
+        assert!(bad_warn.contains("kernel's default NAPI/poll semantics"));
+        assert!(bad_warn.contains("SO_BUSY_POLL=errno"));
+        assert!(bad_warn.contains("SO_PREFER_BUSY_POLL=errno"));
+        assert!(bad_warn.contains("SO_BUSY_POLL_BUDGET=errno"));
     }
 }
 

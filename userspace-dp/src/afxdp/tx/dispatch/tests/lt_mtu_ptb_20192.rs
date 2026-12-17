@@ -361,3 +361,231 @@ fn lt_mtu_exceeded_segments_tcp_fragments_nodf_emits_ptb_and_exposes_counter_201
         "ProcessStatus must expose loopback_mtu_exceeded_drops_total"
     );
 }
+
+#[test]
+fn lt_fragmentation_preserves_ipv4_id_zero_and_nonzero_20616() {
+    clear_worker_loopback_reinject_for_test();
+    let forwarding = lt_mtu_forwarding(1500);
+    let mut ingress = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
+
+    for wanted_id in [0u16, 7u16] {
+        let mut pkt = build_udp_v4_pkt(1600 - 28, false);
+        pkt[14 + 4..14 + 6].copy_from_slice(&wanted_id.to_be_bytes());
+        pkt[14 + 10..14 + 12].fill(0);
+        let csum = crate::lb::packet::ipv4_header_checksum(&pkt[14..34]);
+        pkt[14 + 10..14 + 12].copy_from_slice(&csum.to_be_bytes());
+        let expected_payload = pkt[14 + 20..].to_vec();
+
+        let mut req = test_live_forward_request_for_frame(
+            pkt.len(),
+            test_forwarding_decision_to_bound_ifindex(22),
+        );
+        req.decision.resolution.egress_ifindex = 80;
+        req.meta.protocol = PROTO_UDP;
+        req.frame = PendingForwardFrame::Owned(pkt);
+
+        assert!(try_intercept_pending_loopback_forward(
+            &forwarding,
+            &mut ingress,
+            &req,
+            None,
+        ));
+        let mut reassembled = Vec::new();
+        let mut frag_count = 0usize;
+        while let Some((frag, _meta)) = pop_worker_loopback_reinject() {
+            let ip = &frag[14..];
+            assert!(ip.len() <= 1500);
+            assert_eq!(
+                u16::from_be_bytes([ip[4], ip[5]]),
+                wanted_id,
+                "#20616: LT fragment must preserve incoming IPv4 ID={wanted_id}"
+            );
+            assert_eq!(
+                crate::afxdp::frame::checksum16(&ip[..20]),
+                0,
+                "fragment IPv4 header checksum must verify"
+            );
+            reassembled.extend_from_slice(&ip[20..]);
+            frag_count += 1;
+            redirect_pool::recycle(frag);
+        }
+        assert_eq!(frag_count, 2);
+        assert_eq!(reassembled, expected_payload);
+    }
+}
+
+#[test]
+fn lt_ptb_from_tagged_irb_with_empty_fdb_uses_physical_member_20641() {
+    clear_worker_loopback_reinject_for_test();
+    let phys_ifx = 11;
+    let irb_ifx = 9001;
+    let member_vlan = 110u16;
+    let irb_v4 = Ipv4Addr::new(10, 110, 0, 1);
+    let irb_v6: Ipv6Addr = "2001:db8:110::1".parse().unwrap();
+    let client_mac = [0x02, 0xbb, 0x00, 0x00, 0x00, 0x01];
+
+    let mut forwarding = lt_mtu_forwarding(1400);
+    forwarding.egress.insert(
+        irb_ifx,
+        EgressInterface {
+            bind_ifindex: irb_ifx,
+            vlan_id: 0,
+            mtu: 1500,
+            src_mac: [0x02, 0xbf, 0xbd, 0x00, 0x01, 0x01],
+            zone_id: TEST_LAN_ZONE_ID,
+            redundancy_group: 0,
+            primary_v4: Some(irb_v4),
+            primary_v6: Some(irb_v6),
+        },
+    );
+    forwarding.ifindex_to_zone_id.insert(irb_ifx, TEST_LAN_ZONE_ID);
+    forwarding
+        .ingress_logical_ifindex
+        .insert((irb_ifx, 0), irb_ifx);
+    let bd = crate::l2::BridgeDomainRuntime {
+        bd_id: 1,
+        name: "bd-vlan110".to_string(),
+        vlan_ids: vec![member_vlan],
+        mac_aging_ns: 300_000_000_000,
+        mac_table_size: 4096,
+        static_macs: Vec::new(),
+        filter_input: None,
+        filter_output: None,
+        vxlan: None,
+        bvi: Some(crate::l2::L2BviRuntime {
+            irb_name: "irb.110".to_string(),
+            irb_ifindex: irb_ifx,
+            bd_id: 1,
+            mac: [0x02, 0xbf, 0xbd, 0x00, 0x01, 0x01],
+            redundancy_group: 0,
+            ipv4_addrs: vec![irb_v4],
+            ipv6_addrs: vec![irb_v6],
+        }),
+        members: vec![crate::l2::L2MemberRuntime {
+            name: format!("ge-0/0/0.{member_vlan}"),
+            ifindex: 500,
+            bind_ifindex: phys_ifx,
+            vlan_id: member_vlan,
+            native_vlan_id: 0,
+            mtu: 1500,
+            egress_vlan_rewrite: crate::l2::L2VlanRewriteAction::MatchMemberVlan,
+            redundancy_group: 0,
+            split_horizon_group: 0,
+            filter_input: None,
+            filter_output: None,
+            link_up: true,
+            remote_vtep: None,
+        }],
+    };
+    let mut l2 = crate::l2::L2State::default();
+    l2.has_bridge_domains = true;
+    l2.domains.push(bd);
+    l2.bvi_by_ifindex.insert(irb_ifx, 0);
+    l2.bridge_bind_ifindexes.insert(phys_ifx);
+    l2.ingress_map.insert(
+        crate::l2::L2IngressKey {
+            bind_ifindex: phys_ifx,
+            vlan_id: member_vlan,
+        },
+        crate::l2::L2IngressBinding {
+            bd_idx: 0,
+            member_idx: 0,
+        },
+    );
+    forwarding.l2 = l2;
+
+    let mut ingress = BindingWorker::new_for_mirror_test(0, 0, phys_ifx, 0);
+
+    // 1. IPv4 DF=1 from tagged IRB member with EMPTY FDB -> tagged VID 110 + IRB v4 source.
+    let v4_df = build_udp_v4_pkt(1500 - 28, true);
+    let mut req_v4 = test_live_forward_request_for_frame(
+        v4_df.len(),
+        test_forwarding_decision_to_bound_ifindex(22),
+    );
+    req_v4.decision.resolution.egress_ifindex = 80;
+    req_v4.meta.ingress_ifindex = irb_ifx as u32;
+    req_v4.meta.ingress_vlan_id = 0;
+    req_v4.meta.protocol = PROTO_UDP;
+    req_v4.frame = PendingForwardFrame::Owned(v4_df);
+    assert!(try_intercept_pending_loopback_forward(
+        &forwarding,
+        &mut ingress,
+        &req_v4,
+        None,
+    ));
+    let ptb4 = ingress
+        .tx_pipeline
+        .pending_tx_local
+        .pop_front()
+        .expect("#20641: IPv4 LT PTB must be emitted on physical ingress binding");
+    let ptb4_bytes = ptb4.bytes.to_vec();
+    assert_eq!(
+        u16::from_be_bytes([ptb4_bytes[12], ptb4_bytes[13]]),
+        0x8100,
+        "#20641: empty-FDB IPv4 LT PTB from tagged IRB member must carry 802.1Q tag"
+    );
+    assert_eq!(u16::from_be_bytes([ptb4_bytes[14], ptb4_bytes[15]]) & 0x0fff, member_vlan);
+    assert_eq!(&ptb4_bytes[18 + 12..18 + 16], &irb_v4.octets());
+
+    // 2. IPv6 from tagged IRB member with EMPTY FDB -> tagged VID 110 + IRB v6 source.
+    let v6_big = build_udp_v6_pkt(1500 - 48);
+    let mut req_v6 = test_live_forward_request_for_frame(
+        v6_big.len(),
+        test_forwarding_decision_to_bound_ifindex(22),
+    );
+    req_v6.decision.resolution.egress_ifindex = 80;
+    req_v6.meta.ingress_ifindex = irb_ifx as u32;
+    req_v6.meta.ingress_vlan_id = 0;
+    req_v6.meta.addr_family = libc::AF_INET6 as u8;
+    req_v6.meta.protocol = PROTO_UDP;
+    req_v6.meta.l4_offset = 54;
+    req_v6.meta.payload_offset = 62;
+    req_v6.frame = PendingForwardFrame::Owned(v6_big);
+    assert!(try_intercept_pending_loopback_forward(
+        &forwarding,
+        &mut ingress,
+        &req_v6,
+        None,
+    ));
+    let ptb6 = ingress
+        .tx_pipeline
+        .pending_tx_local
+        .pop_front()
+        .expect("#20641: IPv6 LT PTB must be emitted on physical ingress binding");
+    let ptb6_bytes = ptb6.bytes.to_vec();
+    assert_eq!(
+        u16::from_be_bytes([ptb6_bytes[12], ptb6_bytes[13]]),
+        0x8100,
+        "#20641: empty-FDB IPv6 LT PTB from tagged IRB member must carry 802.1Q tag"
+    );
+    assert_eq!(u16::from_be_bytes([ptb6_bytes[14], ptb6_bytes[15]]) & 0x0fff, member_vlan);
+    assert_eq!(&ptb6_bytes[18 + 8..18 + 24], &irb_v6.octets());
+
+    // 3. Control: learned FDB entry produces identical port, tag, and IRB source.
+    forwarding.l2_runtime.fib.learn(
+        1,
+        client_mac,
+        crate::l2::L2Endpoint::LocalPort {
+            ifindex: 500,
+            bind_ifindex: phys_ifx,
+            vlan_id: member_vlan,
+            redundancy_group: 0,
+            split_horizon_group: 0,
+        },
+        1_000,
+    );
+    assert!(try_intercept_pending_loopback_forward(
+        &forwarding,
+        &mut ingress,
+        &req_v4,
+        None,
+    ));
+    let ctrl_bytes = ingress
+        .tx_pipeline
+        .pending_tx_local
+        .pop_front()
+        .expect("learned control")
+        .bytes
+        .to_vec();
+    assert_eq!(ptb4_bytes, ctrl_bytes, "empty-FDB reply must match learned-FDB control");
+}

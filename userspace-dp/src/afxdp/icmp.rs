@@ -303,11 +303,12 @@ pub(super) fn build_local_time_exceeded_request(
         meta,
         frame,
     );
-    let bvi_reply = resolve_bvi_reply_member_for_frame(
+    let bvi_reply = resolve_bvi_reply_member_for_frame_with_vlan(
         forwarding,
         logical_ingress,
         ingress_ident.ifindex,
         frame,
+        meta.ingress_vlan_id,
     );
     // #5567: prove the reply FEASIBLE before touching the rate-limit token.
     // The egress lookup below and the v4/v6 builder each return None (a drop)
@@ -688,27 +689,85 @@ fn bvi_member_reply_wire_vlan(
     }
 }
 
-/// #20158: for an IRB/BVI-terminated trigger, resolve `(tx_bind_ifindex, vlan_id)`
-/// on the originating bridge-domain member so generated ICMP errors and TCP RSTs
-/// leave tagged on the member port instead of untagged on the physical parent.
+/// #20158 / #20635: for an IRB/BVI-terminated trigger, resolve
+/// `(tx_bind_ifindex, vlan_id)` on the originating bridge-domain member so
+/// generated ICMP errors and TCP RSTs leave tagged on the member port instead
+/// of untagged on the physical parent or collapsed onto the wrong trunk VID.
+#[cfg(test)]
 pub(in crate::afxdp) fn resolve_bvi_reply_member(
     forwarding: &ForwardingState,
     logical_ingress: i32,
     physical_ifindex: i32,
     reply_dst_mac: [u8; 6],
 ) -> Option<(i32, u16)> {
+    resolve_bvi_reply_member_with_vlan(
+        forwarding,
+        logical_ingress,
+        physical_ifindex,
+        reply_dst_mac,
+        0,
+    )
+}
+
+/// #20635: VLAN-aware BVI reply-member resolver. Queries the VLAN-scoped FDB
+/// namespace for multi-VLAN bridge domains using the carried effective ingress
+/// VID and falls back to the matching `(physical_ifindex, ingress_vlan_id)`
+/// member row when the FDB entry is absent.
+pub(in crate::afxdp) fn resolve_bvi_reply_member_with_vlan(
+    forwarding: &ForwardingState,
+    logical_ingress: i32,
+    physical_ifindex: i32,
+    reply_dst_mac: [u8; 6],
+    ingress_vlan_id: u16,
+) -> Option<(i32, u16)> {
     let (bd, _) = forwarding.l2.lookup_bvi(logical_ingress)?;
-    if let Some((crate::l2::L2Endpoint::LocalPort { bind_ifindex, vlan_id, .. }, _)) =
-        forwarding.l2_runtime.fib.lookup(bd.bd_id, reply_dst_mac)
-    {
+    let fdb_vlan_id = if bd.is_multi_vlan() {
+        if ingress_vlan_id > 0 {
+            ingress_vlan_id
+        } else {
+            bd.members
+                .iter()
+                .find(|m| m.bind_ifindex == physical_ifindex && m.native_vlan_id > 0)
+                .map(|m| m.native_vlan_id)
+                .unwrap_or(0)
+        }
+    } else {
+        0
+    };
+    let fib_hit = forwarding
+        .l2_runtime
+        .fib
+        .lookup_vlan(bd.bd_id, fdb_vlan_id, reply_dst_mac)
+        .or_else(|| {
+            if fdb_vlan_id != 0 && ingress_vlan_id == 0 {
+                forwarding
+                    .l2_runtime
+                    .fib
+                    .lookup_vlan(bd.bd_id, 0, reply_dst_mac)
+            } else {
+                None
+            }
+        });
+    if let Some((crate::l2::L2Endpoint::LocalPort { bind_ifindex, vlan_id, .. }, _)) = fib_hit {
+        let effective_vid = if vlan_id > 0 { vlan_id } else { fdb_vlan_id };
         let member = bd
             .members
             .iter()
-            .find(|m| m.bind_ifindex == bind_ifindex && (m.vlan_id == vlan_id || vlan_id == 0))
+            .find(|m| {
+                m.bind_ifindex == bind_ifindex
+                    && effective_vid > 0
+                    && (m.vlan_id == effective_vid
+                        || (m.vlan_id == 0 && m.native_vlan_id == effective_vid))
+            })
+            .or_else(|| {
+                bd.members
+                    .iter()
+                    .find(|m| m.bind_ifindex == bind_ifindex && (m.vlan_id == vlan_id || vlan_id == 0))
+            })
             .or_else(|| bd.members.iter().find(|m| m.bind_ifindex == bind_ifindex));
         let wire_vid = match member {
-            Some(m) => bvi_member_reply_wire_vlan(bd, m, vlan_id),
-            None => vlan_id,
+            Some(m) => bvi_member_reply_wire_vlan(bd, m, effective_vid),
+            None => effective_vid,
         };
         let tx_if = if bind_ifindex > 0 {
             bind_ifindex
@@ -717,22 +776,65 @@ pub(in crate::afxdp) fn resolve_bvi_reply_member(
         };
         return Some((tx_if, wire_vid));
     }
-    if let Some(member) = bd.members.iter().find(|m| m.bind_ifindex == physical_ifindex) {
-        let wire_vid = bvi_member_reply_wire_vlan(bd, member, 0);
+    let member = if ingress_vlan_id > 0 {
+        bd.members
+            .iter()
+            .find(|m| {
+                m.bind_ifindex == physical_ifindex
+                    && (m.vlan_id == ingress_vlan_id
+                        || (m.vlan_id == 0 && m.native_vlan_id == ingress_vlan_id))
+            })
+            .or_else(|| bd.members.iter().find(|m| m.bind_ifindex == physical_ifindex))
+    } else {
+        bd.members
+            .iter()
+            .find(|m| {
+                m.bind_ifindex == physical_ifindex
+                    && m.native_vlan_id > 0
+                    && (m.vlan_id == 0 || m.vlan_id == m.native_vlan_id)
+            })
+            .or_else(|| bd.members.iter().find(|m| m.bind_ifindex == physical_ifindex))
+    };
+    if let Some(member) = member {
+        let wire_vid = bvi_member_reply_wire_vlan(bd, member, fdb_vlan_id);
         return Some((member.bind_ifindex, wire_vid));
     }
     Some((physical_ifindex, 0))
 }
 
 /// Convenience wrapper extracting `reply_dst_mac` (= inbound source MAC) from `frame`.
+#[cfg(test)]
 pub(in crate::afxdp) fn resolve_bvi_reply_member_for_frame(
     forwarding: &ForwardingState,
     logical_ingress: i32,
     physical_ifindex: i32,
     frame: &[u8],
 ) -> Option<(i32, u16)> {
+    resolve_bvi_reply_member_for_frame_with_vlan(
+        forwarding,
+        logical_ingress,
+        physical_ifindex,
+        frame,
+        0,
+    )
+}
+
+/// VLAN-aware wrapper extracting `reply_dst_mac` (= inbound source MAC) from `frame` (#20635).
+pub(in crate::afxdp) fn resolve_bvi_reply_member_for_frame_with_vlan(
+    forwarding: &ForwardingState,
+    logical_ingress: i32,
+    physical_ifindex: i32,
+    frame: &[u8],
+    ingress_vlan_id: u16,
+) -> Option<(i32, u16)> {
     let reply_dst_mac = <[u8; 6]>::try_from(frame.get(6..12)?).ok()?;
-    resolve_bvi_reply_member(forwarding, logical_ingress, physical_ifindex, reply_dst_mac)
+    resolve_bvi_reply_member_with_vlan(
+        forwarding,
+        logical_ingress,
+        physical_ifindex,
+        reply_dst_mac,
+        ingress_vlan_id,
+    )
 }
 
 /// #20191: parse the inbound L2 header for a reflected local-origin reply,
@@ -763,14 +865,19 @@ pub(super) fn write_reflected_eth_header(
     forwarding: &ForwardingState,
     ingress_ifindex: i32,
     physical_ifindex: i32,
+    bvi_ingress_vlan_id: u16,
     ingress_tag: TxVlanTag,
     ingress_qinq: Option<crate::afxdp::types::QinqEgressTag>,
     ether_type: u16,
     apply_bvi_vlan: bool,
 ) -> Option<()> {
-    if let Some((_, bvi_vid)) =
-        resolve_bvi_reply_member(forwarding, ingress_ifindex, physical_ifindex, dst_mac)
-    {
+    if let Some((_, bvi_vid)) = resolve_bvi_reply_member_with_vlan(
+        forwarding,
+        ingress_ifindex,
+        physical_ifindex,
+        dst_mac,
+        bvi_ingress_vlan_id,
+    ) {
         let tag = if apply_bvi_vlan {
             TxVlanTag::from(bvi_vid)
         } else {
@@ -912,6 +1019,7 @@ pub(super) fn build_local_icmp_error_v4_with_phys(
         forwarding,
         effective_ingress,
         physical_ifindex,
+        meta.ingress_vlan_id,
         ingress_tag,
         ingress_qinq,
         0x0800,
@@ -1036,6 +1144,7 @@ pub(super) fn build_local_icmp_error_v6_with_phys(
         forwarding,
         effective_ingress,
         physical_ifindex,
+        meta.ingress_vlan_id,
         ingress_tag,
         ingress_qinq,
         0x86dd,

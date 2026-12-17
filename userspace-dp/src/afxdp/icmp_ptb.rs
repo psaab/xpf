@@ -671,6 +671,7 @@ pub(in crate::afxdp) fn ptb_reply_suppressed(
 /// loopback/other primary in the same routing instance. The next-hop MTU is
 /// written into the low 16 bits of the otherwise-unused word per RFC 1191.
 /// Quotes the inbound IP header plus the first 8 L4 bytes (RFC 792).
+#[cfg(test)]
 pub(in crate::afxdp) fn build_frag_needed_v4(
     frame: &[u8],
     meta: UserspaceDpMeta,
@@ -800,6 +801,7 @@ pub(in crate::afxdp) fn build_frag_needed_v4_with_phys(
         forwarding,
         effective_ingress,
         physical_ifindex,
+        meta.ingress_vlan_id,
         ingress_tag,
         ingress_qinq,
         0x0800,
@@ -832,6 +834,7 @@ pub(in crate::afxdp) fn build_frag_needed_v4_with_phys(
 /// the 32-bit field after the checksum (RFC 4443 §3.2). The quote is capped
 /// so the error stays within the IPv6 minimum MTU (1280) and is never itself
 /// oversized.
+#[cfg(test)]
 pub(in crate::afxdp) fn build_packet_too_big_v6(
     frame: &[u8],
     meta: UserspaceDpMeta,
@@ -951,6 +954,7 @@ pub(in crate::afxdp) fn build_packet_too_big_v6_with_phys(
         forwarding,
         effective_ingress,
         physical_ifindex,
+        meta.ingress_vlan_id,
         ingress_tag,
         ingress_qinq,
         0x86dd,

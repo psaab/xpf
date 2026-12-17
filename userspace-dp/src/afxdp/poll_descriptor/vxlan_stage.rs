@@ -490,6 +490,7 @@ pub(in crate::afxdp) fn try_handle_vxlan_ingress_with_filter(
                     });
                 return L2PollOutcome::BviTerminate {
                     irb_ifindex,
+                    ingress_vlan_id: 0,
                     untagged_frame: Some(pooled),
                 };
             }

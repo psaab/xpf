@@ -159,3 +159,78 @@ fn tx_kick_unexpected_errno_publishes_cumulatively_across_window_resets_20528() 
     assert_eq!(snap3.dbg_rx_wake_tx_kick_err, 2);
     assert_eq!(snap3.dbg_rx_wake_tx_kick_errno, libc::EBADF);
 }
+
+#[test]
+fn tx_kick_preserves_sendto_errno_across_clock_failure_20817() {
+    // 1. sendto fails with EAGAIN, followed by clock_gettime failing with EFAULT
+    //    and clobbering thread-local errno -> must still classify as EAGAIN retry
+    //    with zero unexpected errors.
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+    let mut clock_calls = 0u32;
+    execute_tx_kick_sendto_with_clock(
+        || {
+            unsafe {
+                *libc::__errno_location() = libc::EAGAIN;
+            }
+            (-1, unsafe { *libc::__errno_location() })
+        },
+        || {
+            clock_calls += 1;
+            if clock_calls == 2 {
+                // Simulate a failing clock_gettime overwriting errno after sendto.
+                unsafe {
+                    *libc::__errno_location() = libc::EFAULT;
+                }
+                0
+            } else {
+                1000
+            }
+        },
+        &mut binding.telemetry,
+        &binding.live,
+        &mut binding.tx_pipeline,
+    );
+    assert_eq!(binding.telemetry.dbg_sendto_eagain, 1);
+    assert_eq!(
+        binding.live.snapshot().tx_kick_retry_count,
+        1,
+        "#20817: EAGAIN from sendto must be counted as retry even if clock_gettime clobbers errno"
+    );
+    assert_eq!(binding.telemetry.dbg_sendto_err, 0);
+    assert_eq!(binding.telemetry.dbg_sendto_last_errno, 0);
+
+    // 2. Reversed error classes: sendto fails with ENETDOWN, then clock_gettime
+    //    overwrites errno with EAGAIN -> must record unexpected ENETDOWN, NOT retry.
+    let mut binding2 = BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+    let mut clock_calls2 = 0u32;
+    execute_tx_kick_sendto_with_clock(
+        || {
+            unsafe {
+                *libc::__errno_location() = libc::ENETDOWN;
+            }
+            (-1, unsafe { *libc::__errno_location() })
+        },
+        || {
+            clock_calls2 += 1;
+            if clock_calls2 == 2 {
+                unsafe {
+                    *libc::__errno_location() = libc::EAGAIN;
+                }
+                0
+            } else {
+                2000
+            }
+        },
+        &mut binding2.telemetry,
+        &binding2.live,
+        &mut binding2.tx_pipeline,
+    );
+    assert_eq!(binding2.telemetry.dbg_sendto_eagain, 0);
+    assert_eq!(binding2.live.snapshot().tx_kick_retry_count, 0);
+    assert_eq!(binding2.telemetry.dbg_sendto_err, 1);
+    assert_eq!(
+        binding2.telemetry.dbg_sendto_last_errno,
+        libc::ENETDOWN,
+        "#20817: unexpected sendto errno must survive a subsequent clock errno overwrite"
+    );
+}

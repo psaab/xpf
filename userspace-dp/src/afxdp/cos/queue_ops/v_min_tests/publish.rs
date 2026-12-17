@@ -43,18 +43,24 @@ fn vmin_pop_snapshot_does_not_publish() {
         "snapshot pop must not publish to V_min slot (#940)",
     );
 
-    // Now roll back — push_front republishes the rolled-back vtime
-    // via the existing rollback hook in cos_queue_push_front.
+    // Now roll back — push_front restores local queue_vtime and slot
+    // participation WITHOUT broadcasting an uncommitted vtime (#20604).
     if let Some(item) = _popped {
         cos_queue_push_front(queue, item);
     }
-    // After rollback, queue_vtime is back to 0; the rollback hook
-    // publishes that. Slot should now reflect a value (0 — the
-    // pre-pop state).
+    assert_eq!(
+        test_flow_fair_state(queue).queue_vtime,
+        0,
+        "rollback must restore local queue_vtime"
+    );
+    assert!(
+        queue.v_min.slot_participating,
+        "rollback must restore participation on the shared slot"
+    );
     assert_eq!(
         floor.slots[1].read(),
-        Some(0),
-        "rollback path republishes corrected vtime",
+        None,
+        "zero-submit rollback must not publish an uncommitted vtime (#20604)",
     );
 }
 

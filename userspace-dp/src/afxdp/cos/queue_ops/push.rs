@@ -238,10 +238,10 @@ fn push_front_flow_fair_v8(
         restore_queue_vtime(ff, snap.as_ref(), item_len);
         snap
     };
-    // First `&mut ff` borrow ends. `republish_worker_vtime_slot`
-    // re-borrows `&queue.flow_fair_state` and reads `queue.v_min`
-    // (disjoint field) — same NLL pattern as the original monolith.
-    republish_worker_vtime_slot(queue);
+    // First `&mut ff` borrow ends. `restore_worker_vtime_slot_participation`
+    // restores participation if the popped batch had drained the last local
+    // bucket without broadcasting an uncommitted local `queue_vtime` (#20604).
+    restore_worker_vtime_slot_participation(queue);
     let ff = queue
         .flow_fair_state
         .as_mut()
@@ -359,29 +359,27 @@ fn restore_queue_vtime(
     }
 }
 
-/// #917 Phase 3: republish the rolled-back queue_vtime so peers
-/// see the restored value, not the speculative pop's advanced
-/// value. Without this, a peer reading mid-rollback would see
-/// an inflated V_min slot for this worker — over-throttling
-/// peers until the next pop fixes it.
+/// #20604: restore shared-exact participation when rolling back a popped item
+/// that drained this runtime's last active bucket, WITHOUT writing the local
+/// `queue_vtime` into the shared worker slot.
 ///
-/// Read-only on the `queue` so the `&mut flow_fair_state` borrow
-/// in the caller can be split into two discrete blocks around
-/// this call.
+/// Since #940 speculative pops never publish to the shared worker slot, so a
+/// zero-submit rollback has zero committed work to broadcast; writing local
+/// `queue_vtime` here overwrote an active sibling binding's higher committed
+/// value on the same worker and falsely throttled peer workers. Partial-submit
+/// rollbacks still publish one committed observation immediately after settle
+/// via `publish_committed_queue_vtime`.
 #[inline]
-fn republish_worker_vtime_slot(queue: &mut CoSQueueRuntime) {
-    let vtime = match queue.flow_fair_state.as_ref() {
-        Some(f) => f.queue_vtime,
-        None => return,
-    };
-    let shared_exact = queue.shared_exact();
+fn restore_worker_vtime_slot_participation(queue: &mut CoSQueueRuntime) {
+    if queue.flow_fair_state.is_none() || !queue.shared_exact() {
+        return;
+    }
     if let Some(floor) = queue.v_min.vtime_floor.as_ref() {
         if let Some(slot) = floor.slots.get(queue.v_min.worker_id as usize) {
-            if shared_exact && !queue.v_min.slot_participating {
+            if !queue.v_min.slot_participating {
                 slot.acquire_participation();
                 queue.v_min.slot_participating = true;
             }
-            slot.publish(vtime);
         }
     }
 }

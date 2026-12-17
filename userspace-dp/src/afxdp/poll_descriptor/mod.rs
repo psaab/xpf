@@ -1489,11 +1489,16 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         }
                         l2_bridge::L2PollOutcome::BviTerminate {
                             irb_ifindex,
+                            ingress_vlan_id,
                             untagged_frame,
                         } => {
                             bvi_ingress_ifindex = Some(irb_ifindex);
                             meta.ingress_ifindex = irb_ifindex as u32;
-                            meta.ingress_vlan_id = 0;
+                            // #20635: retain the effective ingress member VID across
+                            // IRB termination while clearing `ingress_vlan_present`
+                            // (frame bytes are now untagged) so generated replies
+                            // resolve the exact VLAN-scoped FDB namespace and trunk row.
+                            meta.ingress_vlan_id = ingress_vlan_id;
                             meta.ingress_vlan_present = 0;
                             if let Some(untagged) = untagged_frame {
                                 if meta.l3_offset >= 18 {
@@ -1749,6 +1754,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         l2_bridge::L2PollOutcome::BviTerminate {
                             irb_ifindex,
                             untagged_frame: Some(inner_eth),
+                            ..
                         } => {
                             vxlan_bvi_frame = Some((irb_ifindex, inner_eth));
                         }

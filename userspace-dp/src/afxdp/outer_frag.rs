@@ -53,6 +53,17 @@ pub(in crate::afxdp) fn outer_frag_eligible(
         && outer_l3_len > outer_mtu
 }
 
+/// Policy for IPv4 Identification (`ip[4..6]`) when fragmenting an IPv4 frame (#20616).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::afxdp) enum OuterFragIdPolicy {
+    /// Replace an atomic `ID == 0` (locally synthesized WG outer headers) with a
+    /// monotonically advancing non-zero identification.
+    MintIfZero,
+    /// Preserve the incoming datagram's IPv4 Identification verbatim, including `0`
+    /// (RFC 791 forwarding contract for routed/logical-tunnel IPv4 transit).
+    Preserve,
+}
+
 /// Split one built outer Ethernet frame into IPv4 fragments at
 /// `outer_mtu` (the L3 MTU; the Ethernet header is replicated on each).
 /// `l3_offset` is the outer IP header offset in `frame`. Returns `None`
@@ -63,6 +74,17 @@ pub(in crate::afxdp) fn fragment_outer_ipv4_frame(
     frame: &[u8],
     l3_offset: usize,
     outer_mtu: usize,
+) -> Option<Vec<Vec<u8>>> {
+    fragment_outer_ipv4_frame_with_policy(frame, l3_offset, outer_mtu, OuterFragIdPolicy::MintIfZero)
+}
+
+/// Split one IPv4 Ethernet frame into RFC 791 fragments using an explicit
+/// identification preservation policy (#20616).
+pub(in crate::afxdp) fn fragment_outer_ipv4_frame_with_policy(
+    frame: &[u8],
+    l3_offset: usize,
+    outer_mtu: usize,
+    id_policy: OuterFragIdPolicy,
 ) -> Option<Vec<Vec<u8>>> {
     let ip = frame.get(l3_offset..)?;
     if ip.len() < 20 || ip[0] != 0x45 {
@@ -90,11 +112,12 @@ pub(in crate::afxdp) fn fragment_outer_ipv4_frame(
         return None;
     }
     let payload = &ip[20..total_len];
-    // One Identification for every fragment. An atomic ID=0 (WG's
-    // `write_ipv4_header`) is replaced with an advancing value so
-    // fragments of different datagrams can never splice at the peer.
+    // One Identification for every fragment. Locally built WG outers
+    // (`MintIfZero`) replace atomic ID=0 with an advancing value so fragments
+    // of different datagrams can never splice; routed LT transit (`Preserve`)
+    // keeps the sender's Identification verbatim including 0 (#20616).
     let mut ident = u16::from_be_bytes([ip[4], ip[5]]);
-    if ident == 0 {
+    if ident == 0 && matches!(id_policy, OuterFragIdPolicy::MintIfZero) {
         ident = OUTER_FRAG_ID.fetch_add(1, Ordering::Relaxed) as u16;
         if ident == 0 {
             ident = OUTER_FRAG_ID.fetch_add(1, Ordering::Relaxed) as u16;
@@ -230,5 +253,52 @@ mod tests {
             1304,
             1300
         ));
+    }
+
+    #[test]
+    fn fragment_routed_ipv4_preserves_zero_and_nonzero_ident_20616() {
+        for wanted_id in [0u16, 7u16] {
+            let mut frame = outer_frame(100, false);
+            frame[14 + 4..14 + 6].copy_from_slice(&wanted_id.to_be_bytes());
+            frame[14 + 10..14 + 12].fill(0);
+            let csum = crate::afxdp::frame::checksum16(&frame[14..34]);
+            frame[14 + 10..14 + 12].copy_from_slice(&csum.to_be_bytes());
+
+            let frags = fragment_outer_ipv4_frame_with_policy(
+                &frame,
+                14,
+                60,
+                OuterFragIdPolicy::Preserve,
+            )
+            .expect("routed IPv4 must fragment");
+            assert!(frags.len() > 1);
+            let mut payload = Vec::new();
+            for frag in &frags {
+                let ip = &frag[14..];
+                assert!(ip.len() <= 60);
+                assert_eq!(
+                    u16::from_be_bytes([ip[4], ip[5]]),
+                    wanted_id,
+                    "#20616: Preserve policy must retain IPv4 ID={wanted_id} verbatim"
+                );
+                assert_eq!(crate::afxdp::frame::checksum16(&ip[..20]), 0);
+                payload.extend_from_slice(&ip[20..]);
+            }
+            assert_eq!(payload, &frame[14 + 20..]);
+        }
+
+        // Control: WG MintIfZero policy still assigns consecutive non-zero IDs for atomic ID=0.
+        let mut wg_frame = outer_frame(100, false);
+        wg_frame[14 + 4..14 + 6].copy_from_slice(&0u16.to_be_bytes());
+        wg_frame[14 + 10..14 + 12].fill(0);
+        let csum = crate::afxdp::frame::checksum16(&wg_frame[14..34]);
+        wg_frame[14 + 10..14 + 12].copy_from_slice(&csum.to_be_bytes());
+        let frags1 = fragment_outer_ipv4_frame(&wg_frame, 14, 60).expect("wg frag 1");
+        let frags2 = fragment_outer_ipv4_frame(&wg_frame, 14, 60).expect("wg frag 2");
+        let id1 = u16::from_be_bytes([frags1[0][14 + 4], frags1[0][14 + 5]]);
+        let id2 = u16::from_be_bytes([frags2[0][14 + 4], frags2[0][14 + 5]]);
+        assert_ne!(id1, 0, "MintIfZero must replace atomic ID=0");
+        assert_ne!(id2, 0, "MintIfZero must replace atomic ID=0");
+        assert_ne!(id1, id2, "consecutive WG outers must receive distinct IDs");
     }
 }

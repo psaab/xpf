@@ -199,8 +199,8 @@ fn vmin_pop_rollback_repop_postsettle_compose() {
     assert!(v1 > v0, "pop must advance vtime");
     assert_eq!(floor.slots[1].read(), None, "snapshot pop must not publish");
 
-    // Roll back via push_front: republishes via existing rollback
-    // hook. Slot now holds the rolled-back vtime (back to v0).
+    // Roll back via push_front: restores local vtime and participation
+    // without publishing an uncommitted sample (#20604).
     if let Some(item) = popped1 {
         cos_queue_push_front(queue, item);
     }
@@ -208,12 +208,12 @@ fn vmin_pop_rollback_repop_postsettle_compose() {
     assert_eq!(v_after_rollback, v0, "rollback must restore vtime");
     assert_eq!(
         floor.slots[1].read(),
-        Some(v0),
-        "rollback hook must publish corrected vtime",
+        None,
+        "rollback without commit must not publish an uncommitted vtime (#20604)",
     );
 
     // Re-pop (snapshot). queue_vtime advances again. Slot stays at
-    // v0 because the snapshot pop doesn't publish.
+    // None because the snapshot pop doesn't publish.
     let _popped2 = cos_queue_pop_front(queue);
     assert!(
         test_flow_fair_state(queue).queue_vtime > v_after_rollback,
@@ -221,7 +221,7 @@ fn vmin_pop_rollback_repop_postsettle_compose() {
     );
     assert_eq!(
         floor.slots[1].read(),
-        Some(v0),
+        None,
         "re-pop snapshot must not publish",
     );
 

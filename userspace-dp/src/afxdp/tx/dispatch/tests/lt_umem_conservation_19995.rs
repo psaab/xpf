@@ -358,3 +358,83 @@ fn lt_pending_neigh_resolve_and_timeout_conserve_tx_pool_19995() {
         "all 3 lt-* pending_neigh TX-pool descriptors must be conserved in free_tx_frames"
     );
 }
+
+#[test]
+fn stage_worker_loopback_empty_tx_pool_preserves_fifo_order_20623() {
+    use crate::afxdp::cos::redirect_pool;
+    use crate::afxdp::loopback_pair::{
+        clear_worker_loopback_reinject_for_test, enqueue_worker_loopback_reinject,
+        has_worker_loopback_reinject, stage_worker_loopback_descs,
+    };
+
+    clear_worker_loopback_reinject_for_test();
+    let binding = BindingWorker::new_for_mirror_test(0, 0, 11, 0);
+    let area = UmemAreaHandle::from_umem(&binding.umem);
+    let validation = ValidationState {
+        snapshot_installed: true,
+        config_generation: 7,
+        fib_generation: 3,
+        neighbor_generation: 1,
+    };
+
+    let make_frame = |marker: u8| {
+        let mut buf = redirect_pool::checkout_with_capacity(64);
+        buf.resize(64, marker);
+        buf
+    };
+    let meta = UserspaceDpMeta {
+        ingress_ifindex: 81,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        l3_offset: 14,
+        l4_offset: 34,
+        pkt_len: 64,
+        ..Default::default()
+    };
+
+    // Enqueue same-flow frames A (0xAA) then B (0xBB).
+    assert!(enqueue_worker_loopback_reinject(make_frame(0xAA), meta));
+    assert!(enqueue_worker_loopback_reinject(make_frame(0xBB), meta));
+
+    // Stage once with ZERO TX credit: must not drop or rotate [A, B] -> [B, A].
+    let mut free_tx_frames: VecDeque<u64> = VecDeque::new();
+    let mut injected_addrs: Vec<u64> = Vec::new();
+    let staged_zero = stage_worker_loopback_descs(
+        &mut free_tx_frames,
+        &mut injected_addrs,
+        &area,
+        validation,
+        false,
+    );
+    assert!(staged_zero.is_empty());
+    assert!(injected_addrs.is_empty());
+    assert!(has_worker_loopback_reinject());
+
+    // Now supply 1 credit per pass and verify A is staged strictly before B.
+    let mut observed_markers = Vec::new();
+    for slot_idx in 0u64..2 {
+        free_tx_frames.push_back(slot_idx * crate::afxdp::UMEM_FRAME_SIZE as u64);
+        let staged = stage_worker_loopback_descs(
+            &mut free_tx_frames,
+            &mut injected_addrs,
+            &area,
+            validation,
+            false,
+        );
+        assert_eq!(staged.len(), 1);
+        let (desc, _) = staged[0];
+        let slice = area
+            .area()
+            .slice(desc.addr as usize, desc.len as usize)
+            .expect("staged UMEM slice");
+        observed_markers.push(slice[0]);
+    }
+    assert_eq!(
+        observed_markers,
+        vec![0xAA, 0xBB],
+        "#20623: zero-credit staging pass must preserve FIFO order [A, B]"
+    );
+    assert!(!has_worker_loopback_reinject());
+    assert_eq!(injected_addrs.len(), 2);
+    assert!(free_tx_frames.is_empty());
+}

@@ -832,3 +832,513 @@ fn try_reverse_embedded_icmp_error_drops_corrupted_checksum_not_leaked_20316() {
     assert!(matches!(bad_ip_out, EmbeddedIcmpReversal::Dropped));
     assert!(scratch.is_empty());
 }
+
+#[test]
+fn irb_multi_vid_trunk_generated_ptb_preserves_learned_vid_and_native_20635() {
+    use crate::afxdp::icmp_ptb::build_frag_needed_v4_with_phys;
+    use crate::l2::{
+        BridgeDomainRuntime, L2BviRuntime, L2IngressAction, L2IngressBinding, L2IngressKey,
+        L2MemberRuntime, L2State, L2VlanRewriteAction, evaluate_l2_ingress,
+    };
+
+    let phys_ifx = 7;
+    let irb_ifx = 9001;
+    let irb_mac = [0x02, 0xbf, 0xbd, 0x00, 0x01, 0x01];
+    let irb_v4 = Ipv4Addr::new(10, 110, 0, 1);
+    let remote_v4 = Ipv4Addr::new(198, 51, 100, 10);
+    let mac_110 = [0x02, 0xaa, 0x11, 0x00, 0x01, 0x10];
+    let mac_120 = [0x02, 0xaa, 0x11, 0x00, 0x01, 0x20];
+
+    let build_trunk_fwd = |native_vlan_110: u16| -> ForwardingState {
+        let mut fwd = ForwardingState::default();
+        fwd.egress.insert(
+            irb_ifx,
+            EgressInterface {
+                bind_ifindex: irb_ifx,
+                vlan_id: 0,
+                mtu: 1500,
+                src_mac: irb_mac,
+                zone_id: 1,
+                redundancy_group: 0,
+                primary_v4: Some(irb_v4),
+                primary_v6: None,
+            },
+        );
+        fwd.ifindex_to_zone_id.insert(irb_ifx, 1);
+        fwd.zone_id_to_name.insert(1, "trust".to_string());
+        fwd.ifindex_to_config_name
+            .insert(irb_ifx, "irb.1".to_string());
+        fwd.ingress_logical_ifindex.insert((irb_ifx, 0), irb_ifx);
+        let bd = BridgeDomainRuntime {
+            bd_id: 1,
+            name: "bd-trunk".to_string(),
+            vlan_ids: vec![110, 120],
+            mac_aging_ns: 300_000_000_000,
+            mac_table_size: 4096,
+            static_macs: Vec::new(),
+            filter_input: None,
+            filter_output: None,
+            vxlan: None,
+            bvi: Some(L2BviRuntime {
+                irb_name: "irb.1".to_string(),
+                irb_ifindex: irb_ifx,
+                bd_id: 1,
+                mac: irb_mac,
+                redundancy_group: 0,
+                ipv4_addrs: vec![irb_v4],
+                ipv6_addrs: Vec::new(),
+            }),
+            members: vec![
+                L2MemberRuntime {
+                    name: "ge-0/0/0.110".to_string(),
+                    ifindex: 501,
+                    bind_ifindex: phys_ifx,
+                    vlan_id: 110,
+                    native_vlan_id: native_vlan_110,
+                    mtu: 1500,
+                    egress_vlan_rewrite: L2VlanRewriteAction::MatchMemberVlan,
+                    redundancy_group: 0,
+                    split_horizon_group: 0,
+                    filter_input: None,
+                    filter_output: None,
+                    link_up: true,
+                    remote_vtep: None,
+                },
+                L2MemberRuntime {
+                    name: "ge-0/0/0.120".to_string(),
+                    ifindex: 502,
+                    bind_ifindex: phys_ifx,
+                    vlan_id: 120,
+                    native_vlan_id: native_vlan_110,
+                    mtu: 1500,
+                    egress_vlan_rewrite: L2VlanRewriteAction::MatchMemberVlan,
+                    redundancy_group: 0,
+                    split_horizon_group: 0,
+                    filter_input: None,
+                    filter_output: None,
+                    link_up: true,
+                    remote_vtep: None,
+                },
+            ],
+        };
+        let mut l2 = L2State::default();
+        l2.has_bridge_domains = true;
+        l2.domains.push(bd);
+        l2.bvi_by_ifindex.insert(irb_ifx, 0);
+        l2.bridge_bind_ifindexes.insert(phys_ifx);
+        l2.ingress_map.insert(
+            L2IngressKey {
+                bind_ifindex: phys_ifx,
+                vlan_id: 110,
+            },
+            L2IngressBinding {
+                bd_idx: 0,
+                member_idx: 0,
+            },
+        );
+        if native_vlan_110 == 110 {
+            l2.ingress_map.insert(
+                L2IngressKey {
+                    bind_ifindex: phys_ifx,
+                    vlan_id: 0,
+                },
+                L2IngressBinding {
+                    bd_idx: 0,
+                    member_idx: 0,
+                },
+            );
+        }
+        l2.ingress_map.insert(
+            L2IngressKey {
+                bind_ifindex: phys_ifx,
+                vlan_id: 120,
+            },
+            L2IngressBinding {
+                bd_idx: 0,
+                member_idx: 1,
+            },
+        );
+        fwd.l2 = l2;
+        fwd
+    };
+
+    let build_tagged_v4 = |src_mac: [u8; 6], src_ip: Ipv4Addr, vid: u16| -> Vec<u8> {
+        let untagged = build_untagged_v4_udp_frame(irb_mac, src_mac, src_ip, remote_v4, 64);
+        let mut tagged = Vec::with_capacity(untagged.len() + 4);
+        tagged.extend_from_slice(&untagged[..12]);
+        tagged.extend_from_slice(&0x8100u16.to_be_bytes());
+        tagged.extend_from_slice(&vid.to_be_bytes());
+        tagged.extend_from_slice(&untagged[12..]);
+        tagged
+    };
+
+    // Case 1: Tagged trunk with VIDs 110 and 120 (both tagged).
+    let fwd_tagged = build_trunk_fwd(0);
+    for (mac, client_ip, vid) in [
+        (mac_110, Ipv4Addr::new(10, 110, 0, 11), 110u16),
+        (mac_120, Ipv4Addr::new(10, 110, 0, 12), 120u16),
+    ] {
+        let raw = build_tagged_v4(mac, client_ip, vid);
+        let action = evaluate_l2_ingress(
+            &fwd_tagged.l2,
+            &fwd_tagged.l2_runtime,
+            phys_ifx,
+            vid,
+            &raw,
+            10_000,
+            |_| true,
+        );
+        let L2IngressAction::BviTerminate {
+            irb_ifindex,
+            untagged_frame: Some(stripped),
+            ..
+        } = action
+        else {
+            panic!("expected BviTerminate for VID {vid}");
+        };
+        assert_eq!(irb_ifindex, irb_ifx);
+        let effective_vid = fwd_tagged
+            .l2
+            .lookup_ingress(phys_ifx, vid)
+            .map(|(_, m)| m.effective_vlan_id(vid))
+            .unwrap_or(0);
+        let meta = UserspaceDpMeta {
+            ingress_ifindex: irb_ifx as u32,
+            ingress_vlan_id: effective_vid,
+            ingress_vlan_present: 0,
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_UDP,
+            l3_offset: 14,
+            l4_offset: 34,
+            pkt_len: stripped.len() as u16,
+            ..Default::default()
+        };
+        let ptb = build_frag_needed_v4_with_phys(&stripped, meta, irb_ifx, phys_ifx, &fwd_tagged, 1400)
+            .expect("PTB must build");
+        assert_eq!(
+            u16::from_be_bytes([ptb[12], ptb[13]]),
+            0x8100,
+            "#20635: VID {vid} trunk reply must be tagged"
+        );
+        assert_eq!(
+            u16::from_be_bytes([ptb[14], ptb[15]]) & 0x0fff,
+            vid,
+            "#20635: VID {vid} trunk reply must carry VID {vid} (not first member 110)"
+        );
+    }
+
+    // Case 2: Trunk with native VID 110 + tagged VID 120 -> only 110 is untagged.
+    let fwd_native = build_trunk_fwd(110);
+    let raw_native_110 =
+        build_untagged_v4_udp_frame(irb_mac, mac_110, Ipv4Addr::new(10, 110, 0, 21), remote_v4, 64);
+    let act_110 = evaluate_l2_ingress(
+        &fwd_native.l2,
+        &fwd_native.l2_runtime,
+        phys_ifx,
+        0,
+        &raw_native_110,
+        20_000,
+        |_| true,
+    );
+    assert!(matches!(act_110, L2IngressAction::BviTerminate { .. }));
+    let eff_110 = fwd_native
+        .l2
+        .lookup_ingress(phys_ifx, 0)
+        .map(|(_, m)| m.effective_vlan_id(0))
+        .unwrap_or(0);
+    assert_eq!(eff_110, 110);
+    let meta_110 = UserspaceDpMeta {
+        ingress_ifindex: irb_ifx as u32,
+        ingress_vlan_id: eff_110,
+        ingress_vlan_present: 0,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        l3_offset: 14,
+        l4_offset: 34,
+        pkt_len: raw_native_110.len() as u16,
+        ..Default::default()
+    };
+    let ptb_110 =
+        build_frag_needed_v4_with_phys(&raw_native_110, meta_110, irb_ifx, phys_ifx, &fwd_native, 1400)
+            .expect("native 110 PTB");
+    assert_eq!(
+        u16::from_be_bytes([ptb_110[12], ptb_110[13]]),
+        0x0800,
+        "#20635: native VID 110 reply must leave untagged"
+    );
+
+    let raw_tagged_120 = build_tagged_v4(mac_120, Ipv4Addr::new(10, 110, 0, 22), 120);
+    let L2IngressAction::BviTerminate {
+        untagged_frame: Some(stripped_120),
+        ..
+    } = evaluate_l2_ingress(
+        &fwd_native.l2,
+        &fwd_native.l2_runtime,
+        phys_ifx,
+        120,
+        &raw_tagged_120,
+        20_001,
+        |_| true,
+    )
+    else {
+        panic!("expected BviTerminate for VID 120");
+    };
+    let eff_120 = fwd_native
+        .l2
+        .lookup_ingress(phys_ifx, 120)
+        .map(|(_, m)| m.effective_vlan_id(120))
+        .unwrap_or(0);
+    let meta_120 = UserspaceDpMeta {
+        ingress_ifindex: irb_ifx as u32,
+        ingress_vlan_id: eff_120,
+        ingress_vlan_present: 0,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        l3_offset: 14,
+        l4_offset: 34,
+        pkt_len: stripped_120.len() as u16,
+        ..Default::default()
+    };
+    let ptb_120 =
+        build_frag_needed_v4_with_phys(&stripped_120, meta_120, irb_ifx, phys_ifx, &fwd_native, 1400)
+            .expect("tagged 120 PTB");
+    assert_eq!(u16::from_be_bytes([ptb_120[12], ptb_120[13]]), 0x8100);
+    assert_eq!(u16::from_be_bytes([ptb_120[14], ptb_120[15]]) & 0x0fff, 120);
+
+    // Case 3 (#20635 review P0): post-BviTerminate tagged IRB frames MUST NOT be
+    // rejected by `unknown_ingress_vlan`, preserving `prerouting_ingress_scope`
+    // zone/ifname while rejecting bogus unconfigured VIDs.
+    assert!(
+        !crate::afxdp::forwarding::unknown_ingress_vlan(&fwd_tagged, irb_ifx, 110),
+        "#20635: configured BD member VID 110 on IRB must not be treated as unknown_ingress_vlan"
+    );
+    assert!(
+        !crate::afxdp::forwarding::unknown_ingress_vlan(&fwd_tagged, irb_ifx, 120),
+        "#20635: configured BD member VID 120 on IRB must not be treated as unknown_ingress_vlan"
+    );
+    assert!(
+        crate::afxdp::forwarding::unknown_ingress_vlan(&fwd_tagged, irb_ifx, 999),
+        "#20635: unconfigured VID 999 on IRB must still be rejected by unknown_ingress_vlan"
+    );
+    let scope = crate::afxdp::poll_descriptor::prerouting_ingress_scope_for_poll_stages(
+        &fwd_tagged,
+        irb_ifx,
+        110,
+        None,
+        None,
+    );
+    assert_eq!(scope.logical_ifindex, irb_ifx);
+    assert_eq!(
+        scope.zone_name, "trust",
+        "#20635: post-BviTerminate tagged IRB frame must preserve pre-routing zone_name"
+    );
+    assert_eq!(scope.ifname, "irb.1");
+
+    // Case 4 (#20635 review P1): tagged member VID 100 (with shared trunk
+    // `native_vlan_id: 110`) precedes native member VID 110 (`vlan_id: 110,
+    // native_vlan_id: 110`). Both FDB-hit and empty-FDB replies for native VID 110
+    // MUST leave untagged (never mis-tagged with VID 100), while VID 100 stays tagged.
+    let mut fwd_ordered = ForwardingState::default();
+    fwd_ordered.egress.insert(
+        irb_ifx,
+        EgressInterface {
+            bind_ifindex: irb_ifx,
+            vlan_id: 0,
+            mtu: 1500,
+            src_mac: irb_mac,
+            zone_id: 1,
+            redundancy_group: 0,
+            primary_v4: Some(irb_v4),
+            primary_v6: None,
+        },
+    );
+    fwd_ordered.ifindex_to_zone_id.insert(irb_ifx, 1);
+    fwd_ordered.ingress_logical_ifindex.insert((irb_ifx, 0), irb_ifx);
+    let bd_ordered = BridgeDomainRuntime {
+        bd_id: 2,
+        name: "bd-ordered".to_string(),
+        vlan_ids: vec![100, 110],
+        mac_aging_ns: 300_000_000_000,
+        mac_table_size: 4096,
+        static_macs: Vec::new(),
+        filter_input: None,
+        filter_output: None,
+        vxlan: None,
+        bvi: Some(L2BviRuntime {
+            irb_name: "irb.2".to_string(),
+            irb_ifindex: irb_ifx,
+            bd_id: 2,
+            mac: irb_mac,
+            redundancy_group: 0,
+            ipv4_addrs: vec![irb_v4],
+            ipv6_addrs: Vec::new(),
+        }),
+        members: vec![
+            // Tagged member 100 intentionally listed BEFORE native member 110.
+            L2MemberRuntime {
+                name: "ge-0/0/0.100".to_string(),
+                ifindex: 601,
+                bind_ifindex: phys_ifx,
+                vlan_id: 100,
+                native_vlan_id: 110,
+                mtu: 1500,
+                egress_vlan_rewrite: L2VlanRewriteAction::MatchMemberVlan,
+                redundancy_group: 0,
+                split_horizon_group: 0,
+                filter_input: None,
+                filter_output: None,
+                link_up: true,
+                remote_vtep: None,
+            },
+            L2MemberRuntime {
+                name: "ge-0/0/0.110".to_string(),
+                ifindex: 602,
+                bind_ifindex: phys_ifx,
+                vlan_id: 110,
+                native_vlan_id: 110,
+                mtu: 1500,
+                egress_vlan_rewrite: L2VlanRewriteAction::MatchMemberVlan,
+                redundancy_group: 0,
+                split_horizon_group: 0,
+                filter_input: None,
+                filter_output: None,
+                link_up: true,
+                remote_vtep: None,
+            },
+        ],
+    };
+    let mut l2_ordered = L2State::default();
+    l2_ordered.has_bridge_domains = true;
+    l2_ordered.domains.push(bd_ordered);
+    l2_ordered.bvi_by_ifindex.insert(irb_ifx, 0);
+    l2_ordered.bridge_bind_ifindexes.insert(phys_ifx);
+    l2_ordered.ingress_map.insert(
+        L2IngressKey {
+            bind_ifindex: phys_ifx,
+            vlan_id: 100,
+        },
+        L2IngressBinding {
+            bd_idx: 0,
+            member_idx: 0,
+        },
+    );
+    l2_ordered.ingress_map.insert(
+        L2IngressKey {
+            bind_ifindex: phys_ifx,
+            vlan_id: 0,
+        },
+        L2IngressBinding {
+            bd_idx: 0,
+            member_idx: 1,
+        },
+    );
+    fwd_ordered.l2 = l2_ordered;
+
+    let mac_100 = [0x02, 0xaa, 0x11, 0x00, 0x01, 0x00];
+    let raw_native_empty =
+        build_untagged_v4_udp_frame(irb_mac, mac_110, Ipv4Addr::new(10, 110, 0, 31), remote_v4, 64);
+    let meta_native_110 = UserspaceDpMeta {
+        ingress_ifindex: irb_ifx as u32,
+        ingress_vlan_id: 110,
+        ingress_vlan_present: 0,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        l3_offset: 14,
+        l4_offset: 34,
+        pkt_len: raw_native_empty.len() as u16,
+        ..Default::default()
+    };
+    let ptb_empty_native = build_frag_needed_v4_with_phys(
+        &raw_native_empty,
+        meta_native_110,
+        irb_ifx,
+        phys_ifx,
+        &fwd_ordered,
+        1400,
+    )
+    .expect("empty-FDB native 110 PTB");
+    assert_eq!(
+        u16::from_be_bytes([ptb_empty_native[12], ptb_empty_native[13]]),
+        0x0800,
+        "#20635: empty-FDB native VID 110 reply must leave untagged even when tagged VID 100 precedes it"
+    );
+    // Empty-FDB with ingress_vlan_id == 0 must also select native member 110 (untagged).
+    let mut meta_native_zero = meta_native_110;
+    meta_native_zero.ingress_vlan_id = 0;
+    let ptb_empty_zero = build_frag_needed_v4_with_phys(
+        &raw_native_empty,
+        meta_native_zero,
+        irb_ifx,
+        phys_ifx,
+        &fwd_ordered,
+        1400,
+    )
+    .expect("empty-FDB vid=0 native PTB");
+    assert_eq!(
+        u16::from_be_bytes([ptb_empty_zero[12], ptb_empty_zero[13]]),
+        0x0800,
+        "#20635: empty-FDB vid=0 reply must pick native member 110, not preceding tagged member 100"
+    );
+    // Now learn BOTH mac_110 (native VID 110) and mac_100 (tagged VID 100) via L2 ingress.
+    let _ = evaluate_l2_ingress(
+        &fwd_ordered.l2,
+        &fwd_ordered.l2_runtime,
+        phys_ifx,
+        0,
+        &raw_native_empty,
+        30_000,
+        |_| true,
+    );
+    let ptb_hit_native = build_frag_needed_v4_with_phys(
+        &raw_native_empty,
+        meta_native_110,
+        irb_ifx,
+        phys_ifx,
+        &fwd_ordered,
+        1400,
+    )
+    .expect("FDB-hit native 110 PTB");
+    assert_eq!(
+        u16::from_be_bytes([ptb_hit_native[12], ptb_hit_native[13]]),
+        0x0800,
+        "#20635: FDB-hit native VID 110 reply must leave untagged even when tagged VID 100 precedes it"
+    );
+    let raw_tagged_100 = build_tagged_v4(mac_100, Ipv4Addr::new(10, 110, 0, 32), 100);
+    let L2IngressAction::BviTerminate {
+        untagged_frame: Some(stripped_100),
+        ..
+    } = evaluate_l2_ingress(
+        &fwd_ordered.l2,
+        &fwd_ordered.l2_runtime,
+        phys_ifx,
+        100,
+        &raw_tagged_100,
+        30_001,
+        |_| true,
+    )
+    else {
+        panic!("expected BviTerminate for VID 100");
+    };
+    let meta_tagged_100 = UserspaceDpMeta {
+        ingress_ifindex: irb_ifx as u32,
+        ingress_vlan_id: 100,
+        ingress_vlan_present: 0,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        l3_offset: 14,
+        l4_offset: 34,
+        pkt_len: stripped_100.len() as u16,
+        ..Default::default()
+    };
+    let ptb_hit_100 = build_frag_needed_v4_with_phys(
+        &stripped_100,
+        meta_tagged_100,
+        irb_ifx,
+        phys_ifx,
+        &fwd_ordered,
+        1400,
+    )
+    .expect("FDB-hit tagged 100 PTB");
+    assert_eq!(u16::from_be_bytes([ptb_hit_100[12], ptb_hit_100[13]]), 0x8100);
+    assert_eq!(u16::from_be_bytes([ptb_hit_100[14], ptb_hit_100[15]]) & 0x0fff, 100);
+}

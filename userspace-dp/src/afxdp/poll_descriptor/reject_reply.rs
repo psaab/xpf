@@ -388,11 +388,12 @@ fn enqueue_reject_reply(
         meta,
         packet_frame,
     );
-    let bvi_reply = crate::afxdp::icmp::resolve_bvi_reply_member_for_frame(
+    let bvi_reply = crate::afxdp::icmp::resolve_bvi_reply_member_for_frame_with_vlan(
         forwarding,
         logical_ingress_ifindex,
         ingress_ifindex,
         packet_frame,
+        meta.ingress_vlan_id,
     );
     let bytes = if !matches!(source, RejectReplySource::Route) && meta.protocol == PROTO_TCP {
         if let Some((_, bvi_vid)) = bvi_reply {
