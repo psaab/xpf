@@ -47,7 +47,8 @@ fn carry_over_gre_seq_states(state: &mut ForwardingState, previous: Option<&Forw
                 prev.tunnel_endpoints
                     .get(&id)
                     .map(crate::afxdp::types::GreSeqIdentity::from_endpoint)
-                    == Some(ident)
+                    .as_ref()
+                    == Some(&ident)
             })
             .or_else(|| prev.parity.gre_seq_by_identity.get(&ident));
         if let Some(seq_state) = prev_state {

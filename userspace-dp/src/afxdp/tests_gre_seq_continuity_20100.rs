@@ -210,12 +210,13 @@ fn gre_seq_survives_tunnel_link_flap_and_id_renumber_20100() {
 fn gre_seq_ha_failover_advances_ahead_of_linux_iseq_receiver_20100() {
     let remote_peer_rx = GreSequenceState::new();
     let snap = gre_seq_snapshot(1, 1, Some(true));
-    let ident = crate::afxdp::types::GreSeqIdentity {
-        outer_family: libc::AF_INET,
-        source: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-        destination: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-        key: 0x1234_5678,
-    };
+    let ident = crate::afxdp::types::GreSeqIdentity::new(
+        libc::AF_INET,
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+        0x1234_5678,
+        "inet.0",
+    );
 
     // Node A runs as primary for RG1 and transmits 50,000 packets.
     let mut node_a = Coordinator::new();
@@ -393,4 +394,171 @@ fn gre_loopback_over_reth_and_upper_half_u32_sync_20100() {
         upper_half_seq.wrapping_add(GRE_HA_TAKEOVER_SEQ_HEADROOM),
         "loopback-sourced GRE over RETH RG1 must advance past upper-half synced counter + headroom"
     );
+}
+
+#[test]
+fn gre_seq_identity_isolates_transport_vrfs_across_rebuilds_20719() {
+    let make_dual_vrf_snap = |blue_id: u16, red_id: u16| -> ConfigSnapshot {
+        let mut snap = gre_seq_snapshot(blue_id, 0, Some(true));
+        snap.tunnel_endpoints[0].transport_table = "blue.inet.0".into();
+        let mut red = snap.tunnel_endpoints[0].clone();
+        red.id = red_id;
+        red.ifindex = 702;
+        red.interface = "gr-0/0/1.0".into();
+        red.transport_table = "red.inet.0".into();
+        snap.tunnel_endpoints.push(red);
+        snap
+    };
+
+    // 1. Two numbered GRE endpoints with identical outer tuple (src, dst, key) in
+    //    separate transport VRFs (`blue` vs `red`) MUST hold independent sequence states.
+    let snap1 = make_dual_vrf_snap(10, 20);
+    let mut fwd1 = build_forwarding_state(&snap1);
+    let cache = crate::afxdp::types::GreSeqCache::new();
+    cache.adopt_forwarding(&mut fwd1);
+
+    let blue_state = fwd1.parity.gre_seq_state(10).expect("blue state");
+    let red_state = fwd1.parity.gre_seq_state(20).expect("red state");
+    assert!(
+        !Arc::ptr_eq(blue_state, red_state),
+        "#20719: GRE endpoints in different transport VRFs must not share GreSequenceState"
+    );
+    assert!(blue_state.accept_rx_seq(0));
+    assert!(blue_state.accept_rx_seq(1));
+    assert!(
+        red_state.accept_rx_seq(0),
+        "#20719: red VRF initial seq 0 must be accepted after blue VRF advanced"
+    );
+    assert!(red_state.accept_rx_seq(1));
+    assert_eq!(blue_state.rx_out_of_order_drops(), 0);
+    assert_eq!(red_state.rx_out_of_order_drops(), 0);
+    // Duplicate on red is rejected once without affecting blue.
+    assert!(!red_state.accept_rx_seq(1));
+    assert_eq!(red_state.rx_out_of_order_drops(), 1);
+    assert_eq!(blue_state.rx_out_of_order_drops(), 0);
+
+    // 2. Rebuild with renumbered endpoint IDs (10->30, 20->40): each transport VRF
+    //    carries over its own sequence state independently.
+    let snap2 = make_dual_vrf_snap(30, 40);
+    let policy_counters = crate::policy::PolicyCounterStore::default();
+    let nat_counters = crate::nat::NatCounterStore::default();
+    let mut fwd2 = crate::afxdp::forwarding_build::build_forwarding_state_with_policy_counters_previous_and_dynamic(
+        &snap2,
+        &policy_counters,
+        &nat_counters,
+        Some(&fwd1),
+        None,
+    )
+    .expect("rebuild dual vrf");
+    cache.adopt_forwarding(&mut fwd2);
+    let blue2 = fwd2.parity.gre_seq_state(30).expect("blue2");
+    let red2 = fwd2.parity.gre_seq_state(40).expect("red2");
+    assert!(Arc::ptr_eq(blue_state, blue2));
+    assert!(Arc::ptr_eq(red_state, red2));
+    assert!(!blue2.accept_rx_seq(1), "blue must still reject already-seen seq 1");
+    assert!(blue2.accept_rx_seq(2));
+    assert!(red2.accept_rx_seq(2));
+}
+
+#[test]
+fn gre_seq_cache_bounds_retired_identities_while_preserving_flap_continuity_20915() {
+    let cache = crate::afxdp::types::GreSeqCache::new();
+    let grace_ns = 10_000u64;
+    let max_retired = 8usize;
+
+    let make_ep_fwd = |key: u32| -> ForwardingState {
+        let mut snap = gre_seq_snapshot(1, 0, Some(true));
+        snap.tunnel_endpoints[0].key = key;
+        build_forwarding_state(&snap)
+    };
+
+    // 1. Endpoint A advances TX seq to 50.
+    let mut fwd_a = make_ep_fwd(0xAA01);
+    cache.adopt_forwarding_at_with_policy(&mut fwd_a, 1_000, grace_ns, max_retired);
+    for _ in 0..50 {
+        let _ = encap_one_wire_seq(&fwd_a, 1);
+    }
+    assert_eq!(cache.cache_counts(), (1, 0, 0));
+
+    // 2. Empty snapshot (all GRE tunnels removed) moves active identities into
+    //    `retired` (`(0, 1, 0)`), preserving flap continuity within `grace_ns`.
+    let mut empty = ForwardingState::default();
+    cache.adopt_forwarding_at_with_policy(&mut empty, 2_000, grace_ns, max_retired);
+    assert_eq!(
+        cache.cache_counts(),
+        (0, 1, 0),
+        "#20915: empty snapshot must retire active identities instead of leaking them in active"
+    );
+    let mut fwd_a_back = make_ep_fwd(0xAA01);
+    cache.adopt_forwarding_at_with_policy(&mut fwd_a_back, 3_000, grace_ns, max_retired);
+    assert_eq!(cache.cache_counts(), (1, 0, 0));
+    assert_eq!(
+        encap_one_wire_seq(&fwd_a_back, 1),
+        50,
+        "#20915: flap back within grace_ns after empty reconcile must revive retired continuity"
+    );
+
+    // 3. Replace A with B (retires A at t=4000), then flap A back INSIDE grace window (t=8000).
+    let mut fwd_b = make_ep_fwd(0xBB01);
+    cache.adopt_forwarding_at_with_policy(&mut fwd_b, 4_000, grace_ns, max_retired);
+    assert_eq!(cache.cache_counts(), (1, 1, 0));
+    let mut fwd_a_flap = make_ep_fwd(0xAA01);
+    cache.adopt_forwarding_at_with_policy(&mut fwd_a_flap, 8_000, grace_ns, max_retired);
+    assert_eq!(
+        encap_one_wire_seq(&fwd_a_flap, 1),
+        51,
+        "#20915: same-identity flap within grace window must revive retired continuity"
+    );
+
+    // 4. Churn 40 distinct replacements -> retired table MUST stay <= max_retired and record evictions.
+    for i in 0..40u32 {
+        let mut fwd_n = make_ep_fwd(0xCC00 + i);
+        cache.adopt_forwarding_at_with_policy(
+            &mut fwd_n,
+            10_000 + u64::from(i) * 100,
+            grace_ns,
+            max_retired,
+        );
+        let (active, retired, _evicted) = cache.cache_counts();
+        assert_eq!(active, 1);
+        assert!(
+            retired <= max_retired,
+            "#20915: retired count {retired} exceeded cap {max_retired} at churn step {i}"
+        );
+    }
+    let (active_after, retired_after, evicted_after) = cache.cache_counts();
+    assert_eq!(active_after, 1);
+    assert!(retired_after <= max_retired);
+    assert!(
+        evicted_after >= 30,
+        "#20915: expected observable evictions under churn, got {evicted_after}"
+    );
+
+    // 5. Advance injected clock past grace window -> all retired entries expire.
+    let mut fwd_final = make_ep_fwd(0xCC00 + 39);
+    cache.adopt_forwarding_at_with_policy(&mut fwd_final, 100_000, grace_ns, max_retired);
+    let (active_final, retired_final, _) = cache.cache_counts();
+    assert_eq!(active_final, 1);
+    assert_eq!(retired_final, 0, "retired entries past grace window must be evicted");
+
+    // 6. Deleting ALL sequence-numbered GRE tunnels and advancing past `grace_ns`
+    //    must reclaim every remaining entry with zero permanent leak (#20915 review P1).
+    let mut empty_del = ForwardingState::default();
+    cache.adopt_forwarding_at_with_policy(&mut empty_del, 101_000, grace_ns, max_retired);
+    assert_eq!(cache.cache_counts().0, 0);
+    assert_eq!(cache.cache_counts().1, 1);
+    let mut empty_after_grace = ForwardingState::default();
+    cache.adopt_forwarding_at_with_policy(
+        &mut empty_after_grace,
+        101_000 + grace_ns + 1,
+        grace_ns,
+        max_retired,
+    );
+    let (active_gone, retired_gone, evicted_gone) = cache.cache_counts();
+    assert_eq!(active_gone, 0, "#20915: all deleted GRE identities must leave active");
+    assert_eq!(
+        retired_gone, 0,
+        "#20915: all deleted GRE identities must be reclaimed after grace_ns"
+    );
+    assert!(evicted_gone > evicted_after);
 }

@@ -187,6 +187,15 @@ pub(in crate::afxdp) fn build_wcmp_buckets_with_previous<T>(
     let Some(mut table_size) = wcmp_table_size_for_weights(&weights) else {
         return WcmpBucketTable::default();
     };
+    // #20608: when migrating from a valid prior power-of-two table, retain at
+    // least `prev_len` (within `WCMP_MAX_BUCKETS`) so survivor buckets at `i`
+    // and `i + new_len` never alias onto one slot under a smaller hash mask.
+    if let Some((_, prev_table)) = previous {
+        let prev_len = prev_table.as_slice().len();
+        if prev_len > table_size && prev_len <= WCMP_MAX_BUCKETS && prev_len.is_power_of_two() {
+            table_size = prev_len;
+        }
+    }
     let mut counts = wcmp_bucket_counts(table_size, &weights);
     while !wcmp_counts_within_error_bound(table_size, &weights, &counts) {
         if table_size >= WCMP_MAX_BUCKETS {
@@ -283,65 +292,134 @@ pub(in crate::afxdp) fn build_wcmp_buckets_v6_with_previous(
     build_wcmp_buckets_with_previous(candidates, previous, ecmp_candidate_id_v6, |nh| nh.weight)
 }
 
-pub(in crate::afxdp) fn build_wcmp_buckets_v4_for_route(
-    table: &str,
+/// #20787: single-pass predecessor route index keyed by `(prefix_key, preference)`
+/// so warm forwarding snapshot rebuilds look up each weighted prefix in O(1)
+/// instead of linearly rescanning `previous.routes_*[table]` for every route.
+/// Preserves exact previous route order inside each `(prefix_key, preference)` slot
+/// for overlapping preference tiers.
+pub(in crate::afxdp) struct WcmpPrevRouteIndex<'a, K: Eq + std::hash::Hash, N> {
+    by_key: FastMap<(K, i32), smallvec::SmallVec<[(&'a [N], &'a WcmpBucketTable); 1]>>,
+}
+
+impl<'a, K: Copy + Eq + std::hash::Hash, N> WcmpPrevRouteIndex<'a, K, N> {
+    fn build<R>(
+        prev_routes: &'a [R],
+        prefix_key_of: impl Fn(&R) -> K,
+        pref_of: impl Fn(&R) -> i32,
+        has_wcmp: impl Fn(&R) -> bool,
+        next_hops_of: impl Fn(&'a R) -> &'a [N],
+        wcmp_at: impl Fn(usize) -> Option<&'a WcmpBucketTable>,
+    ) -> Self {
+        let mut by_key: FastMap<(K, i32), smallvec::SmallVec<[(&'a [N], &'a WcmpBucketTable); 1]>> =
+            FastMap::default();
+        for (pidx, pr) in prev_routes.iter().enumerate() {
+            if !has_wcmp(pr) {
+                continue;
+            }
+            if let Some(buckets) = wcmp_at(pidx) {
+                by_key
+                    .entry((prefix_key_of(pr), pref_of(pr)))
+                    .or_default()
+                    .push((next_hops_of(pr), buckets));
+            }
+        }
+        Self { by_key }
+    }
+
+    pub(in crate::afxdp) fn find_matching(
+        &self,
+        prefix_key: K,
+        preference: i32,
+        new_next_hops: &[N],
+        candidate_id: impl Fn(&N) -> u64,
+        mut visits: Option<&mut usize>,
+    ) -> Option<(&'a [N], &'a WcmpBucketTable)> {
+        let candidates = self.by_key.get(&(prefix_key, preference))?;
+        for &(prev_nhs, prev_buckets) in candidates {
+            if let Some(v) = visits.as_deref_mut() {
+                *v += 1;
+            }
+            let overlaps = prev_nhs.iter().any(|pnh| {
+                let pid = candidate_id(pnh);
+                new_next_hops.iter().any(|nh| candidate_id(nh) == pid)
+            });
+            if overlaps {
+                return Some((prev_nhs, prev_buckets));
+            }
+        }
+        None
+    }
+}
+
+#[inline(always)]
+fn wcmp_prefix_key_v4(prefix: PrefixV4) -> (u32, u8) {
+    (prefix.network_u32(), prefix.prefix_len())
+}
+
+#[inline(always)]
+fn wcmp_prefix_key_v6(prefix: PrefixV6) -> (u128, u8) {
+    (prefix.network_u128(), prefix.prefix_len())
+}
+
+impl<'a> WcmpPrevRouteIndex<'a, (u32, u8), RouteNextHopV4> {
+    pub(in crate::afxdp) fn build_v4(table: &str, previous: &'a ForwardingState) -> Option<Self> {
+        let prs = previous.routes_v4.get(table)?;
+        Some(Self::build(
+            prs,
+            |pr| wcmp_prefix_key_v4(pr.prefix),
+            |pr| pr.preference,
+            |pr| pr.has_wcmp(),
+            |pr| pr.next_hops.as_slice(),
+            |pidx| previous.parity.wcmp_v4_at(table, pidx),
+        ))
+    }
+}
+
+impl<'a> WcmpPrevRouteIndex<'a, (u128, u8), RouteNextHopV6> {
+    pub(in crate::afxdp) fn build_v6(table: &str, previous: &'a ForwardingState) -> Option<Self> {
+        let prs = previous.routes_v6.get(table)?;
+        Some(Self::build(
+            prs,
+            |pr| wcmp_prefix_key_v6(pr.prefix),
+            |pr| pr.preference,
+            |pr| pr.has_wcmp(),
+            |pr| pr.next_hops.as_slice(),
+            |pidx| previous.parity.wcmp_v6_at(table, pidx),
+        ))
+    }
+}
+
+pub(in crate::afxdp) fn build_wcmp_buckets_v4_for_route_indexed(
     route: &RouteEntryV4,
-    previous: Option<&ForwardingState>,
+    prev_index: Option<&WcmpPrevRouteIndex<'_, (u32, u8), RouteNextHopV4>>,
+    visits: Option<&mut usize>,
 ) -> WcmpBucketTable {
-    let prev = previous
-        .and_then(|p| p.routes_v4.get(table).map(|prs| (p, prs)))
-        .and_then(|(prev_state, prs)| {
-            prs.iter().enumerate().find_map(|(pidx, pr)| {
-                (pr.prefix == route.prefix
-                    && pr.preference == route.preference
-                    && pr.has_wcmp()
-                    && pr.next_hops.iter().any(|pnh| {
-                        let pid = ecmp_candidate_id_v4(pnh);
-                        route
-                            .next_hops
-                            .iter()
-                            .any(|nh| ecmp_candidate_id_v4(nh) == pid)
-                    }))
-                .then(|| {
-                    prev_state
-                        .parity
-                        .wcmp_v4_at(table, pidx)
-                        .map(|b| (pr.next_hops.as_slice(), b))
-                })
-                .flatten()
-            })
-        });
+    let prev = prev_index.and_then(|idx| {
+        idx.find_matching(
+            wcmp_prefix_key_v4(route.prefix),
+            route.preference,
+            &route.next_hops,
+            ecmp_candidate_id_v4,
+            visits,
+        )
+    });
     build_wcmp_buckets_v4_with_previous(&route.next_hops, prev)
 }
 
-pub(in crate::afxdp) fn build_wcmp_buckets_v6_for_route(
-    table: &str,
+pub(in crate::afxdp) fn build_wcmp_buckets_v6_for_route_indexed(
     route: &RouteEntryV6,
-    previous: Option<&ForwardingState>,
+    prev_index: Option<&WcmpPrevRouteIndex<'_, (u128, u8), RouteNextHopV6>>,
+    visits: Option<&mut usize>,
 ) -> WcmpBucketTable {
-    let prev = previous
-        .and_then(|p| p.routes_v6.get(table).map(|prs| (p, prs)))
-        .and_then(|(prev_state, prs)| {
-            prs.iter().enumerate().find_map(|(pidx, pr)| {
-                (pr.prefix == route.prefix
-                    && pr.preference == route.preference
-                    && pr.has_wcmp()
-                    && pr.next_hops.iter().any(|pnh| {
-                        let pid = ecmp_candidate_id_v6(pnh);
-                        route
-                            .next_hops
-                            .iter()
-                            .any(|nh| ecmp_candidate_id_v6(nh) == pid)
-                    }))
-                .then(|| {
-                    prev_state
-                        .parity
-                        .wcmp_v6_at(table, pidx)
-                        .map(|b| (pr.next_hops.as_slice(), b))
-                })
-                .flatten()
-            })
-        });
+    let prev = prev_index.and_then(|idx| {
+        idx.find_matching(
+            wcmp_prefix_key_v6(route.prefix),
+            route.preference,
+            &route.next_hops,
+            ecmp_candidate_id_v6,
+            visits,
+        )
+    });
     build_wcmp_buckets_v6_with_previous(&route.next_hops, prev)
 }
 

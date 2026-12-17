@@ -188,12 +188,18 @@ pub(super) fn populate_tunnel_endpoints(
             state.tunnel_endpoints_down.insert(endpoint.id);
         }
         if endpoint.sequence_numbers && kind == TunnelKind::Gre {
-            let ident = crate::afxdp::types::GreSeqIdentity {
+            let transport_table_str = state
+                .tunnel_endpoints
+                .get(&endpoint.id)
+                .map(|ep| ep.transport_table.as_str())
+                .unwrap_or("");
+            let ident = crate::afxdp::types::GreSeqIdentity::new(
                 outer_family,
                 source,
                 destination,
-                key: endpoint.key,
-            };
+                endpoint.key,
+                transport_table_str,
+            );
             let seq_state = state
                 .parity
                 .gre_seq_by_identity

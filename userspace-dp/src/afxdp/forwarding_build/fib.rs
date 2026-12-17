@@ -1203,19 +1203,24 @@ pub(super) fn sort_routes(state: &mut ForwardingState, previous: Option<&Forward
                 .then(a.preference.cmp(&b.preference))
         });
     }
-    // #19587/#20103: build WCMP bucket tables AFTER sorting, migrating survivor
-    // bucket ownership from `previous` so removing an ECMP member leaves every
-    // surviving member's bucket pins intact.
+    // #19587/#20103/#20787: build WCMP bucket tables AFTER sorting, indexing
+    // `previous` ONCE per table by `(prefix, preference)` so warm rebuilds
+    // stay O(N) instead of O(N^2) while preserving survivor bucket pins.
     state.parity.wcmp_v4.clear();
     for (table, routes) in &mut state.routes_v4 {
         let th = ParityForwardingExt::table_name_hash(table);
+        let prev_index = previous.and_then(|p| {
+            crate::afxdp::forwarding::WcmpPrevRouteIndex::build_v4(table, p)
+        });
         for (idx, route) in routes.iter_mut().enumerate() {
             if route.next_hops.len() > 1
                 && state.parity.register_wcmp_v4_at(
                     th,
                     idx,
-                    crate::afxdp::forwarding::build_wcmp_buckets_v4_for_route(
-                        table, route, previous,
+                    crate::afxdp::forwarding::build_wcmp_buckets_v4_for_route_indexed(
+                        route,
+                        prev_index.as_ref(),
+                        None,
                     ),
                 )
             {
@@ -1226,13 +1231,18 @@ pub(super) fn sort_routes(state: &mut ForwardingState, previous: Option<&Forward
     state.parity.wcmp_v6.clear();
     for (table, routes) in &mut state.routes_v6 {
         let th = ParityForwardingExt::table_name_hash(table);
+        let prev_index = previous.and_then(|p| {
+            crate::afxdp::forwarding::WcmpPrevRouteIndex::build_v6(table, p)
+        });
         for (idx, route) in routes.iter_mut().enumerate() {
             if route.next_hops.len() > 1
                 && state.parity.register_wcmp_v6_at(
                     th,
                     idx,
-                    crate::afxdp::forwarding::build_wcmp_buckets_v6_for_route(
-                        table, route, previous,
+                    crate::afxdp::forwarding::build_wcmp_buckets_v6_for_route_indexed(
+                        route,
+                        prev_index.as_ref(),
+                        None,
                     ),
                 )
             {

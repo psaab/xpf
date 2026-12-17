@@ -390,11 +390,10 @@ pub(super) fn retry_pending_neigh_with_sessions(
                 None => break,
             }
         } else {
-            if budget == 0 {
-                break;
-            }
-            budget -= 1;
-            match binding.pending_neigh_schedule.pop_due(now_ns) {
+            let (live_key, _stale_pops) = binding
+                .pending_neigh_schedule
+                .pop_due_budgeted(now_ns, &mut budget);
+            match live_key {
                 Some(k) => k,
                 None => break,
             }

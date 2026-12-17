@@ -121,24 +121,47 @@ const GRE_RX_SEQ_INIT_BIT: u64 = 1u64 << 32;
 pub(in crate::afxdp) const GRE_HA_TAKEOVER_SEQ_HEADROOM: u32 = 1 << 20;
 
 /// Stable tunnel-identity key for carrying over RFC 2890 GRE sequence state
-/// across link flaps, tunnel ID renumbering, full reconciles, and HA sync (#20100).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// across link flaps, tunnel ID renumbering, full reconciles, and HA sync (#20100/#20719).
+/// Includes the normalized transport routing instance (`""` for default `inet.0`/`inet6.0`,
+/// else the transport VRF name) so identical outer tuples in distinct transport VRFs
+/// maintain strictly independent TX/RX sequence windows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::afxdp) struct GreSeqIdentity {
     pub(in crate::afxdp) outer_family: i32,
     pub(in crate::afxdp) source: IpAddr,
     pub(in crate::afxdp) destination: IpAddr,
     pub(in crate::afxdp) key: u32,
+    pub(in crate::afxdp) transport_instance: Arc<str>,
 }
 
 impl GreSeqIdentity {
     #[inline]
-    pub(in crate::afxdp) fn from_endpoint(ep: &crate::afxdp::TunnelEndpoint) -> Self {
+    pub(in crate::afxdp) fn new(
+        outer_family: i32,
+        source: IpAddr,
+        destination: IpAddr,
+        key: u32,
+        transport_table: &str,
+    ) -> Self {
+        let normalized = crate::afxdp::forwarding::transport_instance_of_table(transport_table);
         Self {
-            outer_family: ep.outer_family,
-            source: ep.source,
-            destination: ep.destination,
-            key: ep.key,
+            outer_family,
+            source,
+            destination,
+            key,
+            transport_instance: Arc::<str>::from(normalized),
         }
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn from_endpoint(ep: &crate::afxdp::TunnelEndpoint) -> Self {
+        Self::new(
+            ep.outer_family,
+            ep.source,
+            ep.destination,
+            ep.key,
+            &ep.transport_table,
+        )
     }
 }
 
@@ -445,18 +468,71 @@ impl ParityForwardingExt {
     }
 }
 
+/// #20915: Default grace period (5 min) during which a removed GRE identity's
+/// sequence state is retained in the bounded retired map so transient flaps
+/// preserve TX/RX continuity before reclamation.
+pub(in crate::afxdp) const GRE_SEQ_RETIRED_GRACE_NS: u64 = 300_000_000_000;
+/// #20915: Hard upper bound on retired GRE sequence identities held in memory
+/// so configuration churn can never grow `GreSeqCache` unboundedly.
+pub(in crate::afxdp) const GRE_SEQ_RETIRED_MAX_ENTRIES: usize = 256;
+
 #[derive(Clone, Debug)]
 struct GreSeqCacheEntry {
     state: Arc<GreSequenceState>,
     synced_peer_tx_seq: Option<u32>,
 }
 
+#[derive(Clone, Debug)]
+struct RetiredGreSeqEntry {
+    entry: GreSeqCacheEntry,
+    retired_at_ns: u64,
+    retire_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct GreSeqCacheInner {
+    active: FastMap<GreSeqIdentity, GreSeqCacheEntry>,
+    retired: FastMap<GreSeqIdentity, RetiredGreSeqEntry>,
+    next_retire_seq: u64,
+    evicted_total: u64,
+}
+
+impl GreSeqCacheInner {
+    fn prune_retired(&mut self, now_ns: u64, grace_ns: u64, max_retired: usize) {
+        if self.retired.is_empty() {
+            return;
+        }
+        let before = self.retired.len();
+        self.retired
+            .retain(|_, r| now_ns.saturating_sub(r.retired_at_ns) < grace_ns);
+        self.evicted_total = self
+            .evicted_total
+            .saturating_add((before - self.retired.len()) as u64);
+        while self.retired.len() > max_retired {
+            let oldest_key = self
+                .retired
+                .iter()
+                .min_by_key(|(_, r)| (r.retired_at_ns, r.retire_seq))
+                .map(|(k, _)| k.clone());
+            let Some(k) = oldest_key else {
+                break;
+            };
+            if self.retired.remove(&k).is_some() {
+                self.evicted_total = self.evicted_total.saturating_add(1);
+            }
+        }
+    }
+}
+
 /// Control-plane cache retaining per-identity RFC 2890 GRE sequence state and
 /// HA peer-synced high-water marks across full reconciles, tunnel flaps, and
-/// RG promotions (#20100). Never touched on the AF_XDP packet fast path.
+/// RG promotions (#20100/#20915). Separates live `active` identities from a
+/// grace-period- and capacity-bounded `retired` table so intentionally deleted
+/// endpoints are reclaimed instead of leaking for coordinator lifetime.
+/// Never touched on the AF_XDP packet fast path.
 #[derive(Debug, Default)]
 pub(in crate::afxdp) struct GreSeqCache {
-    entries: std::sync::Mutex<FastMap<GreSeqIdentity, GreSeqCacheEntry>>,
+    inner: std::sync::Mutex<GreSeqCacheInner>,
 }
 
 impl GreSeqCache {
@@ -467,15 +543,34 @@ impl GreSeqCache {
     /// Reattach cached `Arc<GreSequenceState>` handles onto a newly built
     /// `ForwardingState` so full reconciles (`reconcile(None)` -> `Some`),
     /// tunnel flaps, and pre-snapshot peer syncs preserve monotonic TX/RX
-    /// sequence continuity (#20100).
+    /// sequence continuity (#20100/#20915).
     pub(in crate::afxdp) fn adopt_forwarding(&self, forwarding: &mut ForwardingState) {
-        if forwarding.parity.gre_seq_states.is_empty() {
-            return;
-        }
+        self.adopt_forwarding_at_with_policy(
+            forwarding,
+            crate::afxdp::monotonic_nanos(),
+            GRE_SEQ_RETIRED_GRACE_NS,
+            GRE_SEQ_RETIRED_MAX_ENTRIES,
+        );
+    }
+
+    /// Clock- and policy-parameterized core of `adopt_forwarding` (#20915).
+    /// Any active identity absent from the new snapshot (including an empty
+    /// snapshot when all sequence-numbered GRE tunnels are deleted) transitions
+    /// into `retired` with timestamp `now_ns`, preserving sequence continuity
+    /// across transient link/teardown flaps within `grace_ns` while reclaiming
+    /// deleted identities once `grace_ns` or `max_retired` is exceeded.
+    pub(in crate::afxdp) fn adopt_forwarding_at_with_policy(
+        &self,
+        forwarding: &mut ForwardingState,
+        now_ns: u64,
+        grace_ns: u64,
+        max_retired: usize,
+    ) {
         let mut guard = self
-            .entries
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut seen_active: FastSet<GreSeqIdentity> = FastSet::default();
         let mut replacements: Vec<(u16, GreSeqIdentity, Arc<GreSequenceState>)> = Vec::new();
         for (&id, ep) in &forwarding.tunnel_endpoints {
             if ep.kind != TunnelKind::Gre {
@@ -485,12 +580,19 @@ impl GreSeqCache {
                 continue;
             };
             let ident = GreSeqIdentity::from_endpoint(ep);
-            if let Some(existing) = guard.get(&ident) {
+            seen_active.insert(ident.clone());
+            if let Some(existing) = guard.active.get(&ident) {
                 let new_tx = new_state.current_tx_seq();
                 existing.state.advance_tx_seq_at_least(new_tx);
                 replacements.push((id, ident, Arc::clone(&existing.state)));
+            } else if let Some(revived) = guard.retired.remove(&ident) {
+                let new_tx = new_state.current_tx_seq();
+                revived.entry.state.advance_tx_seq_at_least(new_tx);
+                let state_arc = Arc::clone(&revived.entry.state);
+                guard.active.insert(ident.clone(), revived.entry);
+                replacements.push((id, ident, state_arc));
             } else {
-                guard.insert(
+                guard.active.insert(
                     ident,
                     GreSeqCacheEntry {
                         state: Arc::clone(new_state),
@@ -499,11 +601,47 @@ impl GreSeqCache {
                 );
             }
         }
+        // Move removed identities (including all identities on an empty
+        // snapshot) from `active` -> `retired`.
+        let departed: Vec<GreSeqIdentity> = guard
+            .active
+            .keys()
+            .filter(|k| !seen_active.contains(*k))
+            .cloned()
+            .collect();
+        for ident in departed {
+            if let Some(entry) = guard.active.remove(&ident) {
+                let retire_seq = guard.next_retire_seq;
+                guard.next_retire_seq = guard.next_retire_seq.wrapping_add(1);
+                guard.retired.insert(
+                    ident,
+                    RetiredGreSeqEntry {
+                        entry,
+                        retired_at_ns: now_ns,
+                        retire_seq,
+                    },
+                );
+            }
+        }
+        guard.prune_retired(now_ns, grace_ns, max_retired);
+        drop(guard);
+        let had_states = !forwarding.parity.gre_seq_states.is_empty();
         for (id, ident, state) in replacements {
             forwarding.parity.gre_seq_states.insert(id, Arc::clone(&state));
             forwarding.parity.gre_seq_by_identity.insert(ident, state);
         }
-        crate::afxdp::gre_seq_tx::rebuild_gre_seq_tx_index(forwarding);
+        if had_states {
+            crate::afxdp::gre_seq_tx::rebuild_gre_seq_tx_index(forwarding);
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp) fn cache_counts(&self) -> (usize, usize, u64) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.active.len(), guard.retired.len(), guard.evicted_total)
     }
 
     /// Record a peer-synced (or persisted) GRE TX sequence high-water mark and
@@ -517,10 +655,13 @@ impl GreSeqCache {
         live_forwarding: Option<&ForwardingState>,
     ) {
         let mut guard = self
-            .entries
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(ident).or_insert_with(|| {
+        if let Some(revived) = guard.retired.remove(&ident) {
+            guard.active.entry(ident.clone()).or_insert(revived.entry);
+        }
+        let entry = guard.active.entry(ident.clone()).or_insert_with(|| {
             let state = forwarding
                 .parity
                 .gre_seq_by_identity
@@ -562,16 +703,16 @@ impl GreSeqCache {
         live_forwarding: Option<&ForwardingState>,
     ) -> Vec<(GreSeqIdentity, u32)> {
         let guard = self
-            .entries
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut out: FastMap<GreSeqIdentity, u32> = FastMap::default();
-        for (&ident, entry) in guard.iter() {
-            out.insert(ident, entry.state.current_tx_seq());
+        for (ident, entry) in guard.active.iter() {
+            out.insert(ident.clone(), entry.state.current_tx_seq());
         }
-        for (&ident, seq) in &forwarding.parity.gre_seq_by_identity {
+        for (ident, seq) in &forwarding.parity.gre_seq_by_identity {
             let tx = seq.current_tx_seq();
-            out.entry(ident)
+            out.entry(ident.clone())
                 .and_modify(|cur| {
                     if (tx.wrapping_sub(*cur) as i32) > 0 {
                         *cur = tx;
@@ -580,9 +721,9 @@ impl GreSeqCache {
                 .or_insert(tx);
         }
         if let Some(live) = live_forwarding {
-            for (&ident, seq) in &live.parity.gre_seq_by_identity {
+            for (ident, seq) in &live.parity.gre_seq_by_identity {
                 let tx = seq.current_tx_seq();
-                out.entry(ident)
+                out.entry(ident.clone())
                     .and_modify(|cur| {
                         if (tx.wrapping_sub(*cur) as i32) > 0 {
                             *cur = tx;
@@ -608,7 +749,7 @@ impl GreSeqCache {
             return;
         }
         let mut guard = self
-            .entries
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut advanced_idents: FastMap<GreSeqIdentity, u32> = FastMap::default();
@@ -634,17 +775,22 @@ impl GreSeqCache {
                     seq_state.advance_tx_seq_at_least(target);
                     continue;
                 }
-                let synced_peer = guard.get(&ident).and_then(|e| e.synced_peer_tx_seq);
+                let synced_peer = guard
+                    .active
+                    .get(&ident)
+                    .or_else(|| guard.retired.get(&ident).map(|r| &r.entry))
+                    .and_then(|e| e.synced_peer_tx_seq);
                 let new_tx = seq_state
                     .advance_tx_seq_for_ha_takeover(synced_peer, GRE_HA_TAKEOVER_SEQ_HEADROOM);
-                if let Some(entry) = guard.get_mut(&ident) {
+                if let Some(entry) = guard.active.get_mut(&ident) {
                     if !Arc::ptr_eq(&entry.state, seq_state) {
                         entry.state.advance_tx_seq_at_least(new_tx);
                     }
                     entry.synced_peer_tx_seq = Some(new_tx);
                 } else {
-                    guard.insert(
-                        ident,
+                    guard.retired.remove(&ident);
+                    guard.active.insert(
+                        ident.clone(),
                         GreSeqCacheEntry {
                             state: Arc::clone(seq_state),
                             synced_peer_tx_seq: Some(new_tx),

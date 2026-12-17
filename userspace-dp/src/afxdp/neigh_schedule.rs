@@ -47,9 +47,10 @@
 //! * `disarm(key)` (invoked when a key is removed from `pending_neigh`, e.g.
 //!   during a resolution pass) removes `key` from `live_gen` and clears the
 //!   heap immediately whenever `live_gen` becomes empty.
-//! * `pop_due(now_ns)` discards any popped heap entry whose generation does not
-//!   match `live_gen.get(&key)` without surfacing it to the caller or counting
-//!   a sweep visit.
+//! * `pop_due_budgeted(now_ns, &mut remaining)` discards any popped heap entry
+//!   whose generation does not match `live_gen.get(&key)` without surfacing it
+//!   to the caller, while charging each physical heap pop against `remaining`
+//!   and incrementing `stale_pops_total` (#20713).
 //! * Periodic compaction keeps `heap.len() <= max(64, 4 * live_gen.len())`.
 //! * [`PendingNeighSchedule::len`] reports the number of live armed keys
 //!   (`live_gen.len()`), which matches `pending_neigh.len()`.
@@ -145,6 +146,9 @@ pub(super) struct PendingNeighSchedule {
     heap: BinaryHeap<Reverse<Armed>>,
     live_gen: FastMap<(i32, IpAddr), u64>,
     next_gen: u64,
+    /// #20713: cumulative physical heap removals of stale/orphaned entries,
+    /// tracked separately from live neighbor visits.
+    stale_pops_total: u64,
 }
 
 impl PendingNeighSchedule {
@@ -177,28 +181,56 @@ impl PendingNeighSchedule {
         }
     }
 
-    /// Pop the earliest-deadline live key if it is due at `now_ns`, skipping
-    /// any orphaned/superseded entries, else `None`.
-    ///
-    /// With nothing due, a sweep costs one heap peek regardless of how many
-    /// keys are pending.
+    /// #20713: Pop the earliest-deadline live key due at `now_ns`, charging
+    /// EVERY physical heap removal (both live keys and orphaned/stale entries)
+    /// against `budget` so a resolution-pass orphan storm can never exceed
+    /// `PENDING_NEIGH_SWEEP_BUDGET` heap removals in a single worker poll.
+    /// Returns `(live_key, stale_pops_this_call)`.
     #[inline]
-    pub(super) fn pop_due(&mut self, now_ns: u64) -> Option<(i32, IpAddr)> {
-        loop {
+    pub(super) fn pop_due_budgeted(
+        &mut self,
+        now_ns: u64,
+        budget: &mut usize,
+    ) -> (Option<(i32, IpAddr)>, usize) {
+        let mut stale_pops = 0usize;
+        while *budget > 0 {
             match self.heap.peek() {
                 Some(Reverse(top)) if top.due_ns <= now_ns => {
-                    let Reverse(armed) = self.heap.pop()?;
+                    let Some(Reverse(armed)) = self.heap.pop() else {
+                        break;
+                    };
+                    *budget -= 1;
                     if self.live_gen.get(&armed.key).copied() == Some(armed.epoch) {
                         self.live_gen.remove(&armed.key);
                         if self.live_gen.is_empty() {
                             self.heap.clear();
                         }
-                        return Some(armed.key);
+                        self.stale_pops_total =
+                            self.stale_pops_total.saturating_add(stale_pops as u64);
+                        return (Some(armed.key), stale_pops);
                     }
+                    stale_pops += 1;
                 }
-                _ => return None,
+                _ => break,
             }
         }
+        self.stale_pops_total = self.stale_pops_total.saturating_add(stale_pops as u64);
+        (None, stale_pops)
+    }
+
+    /// Pop the earliest-deadline live key if it is due at `now_ns` (unbounded helper for tests).
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn pop_due(&mut self, now_ns: u64) -> Option<(i32, IpAddr)> {
+        let mut unlimited = usize::MAX;
+        self.pop_due_budgeted(now_ns, &mut unlimited).0
+    }
+
+    /// Cumulative physical heap removals of stale/orphaned entries (#20713).
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn stale_pops_total(&self) -> u64 {
+        self.stale_pops_total
     }
 
     /// Number of live armed keys (equal to `pending_neigh.len()`).
@@ -316,5 +348,73 @@ mod tests_20525 {
         assert_eq!(sched.pop_due(200 * 1_000 + 49_999), None);
         assert_eq!(sched.pop_due(200 * 1_000 + 50_000), Some(flap));
         assert_eq!(sched.pop_due(200 * 1_000 + 50_000), None);
+    }
+
+    #[test]
+    fn stale_orphan_heap_removals_are_charged_to_sweep_budget_20713() {
+        let mut sched = PendingNeighSchedule::default();
+        let make_key = |i: u32| {
+            (
+                10,
+                IpAddr::V4(Ipv4Addr::new(
+                    10,
+                    ((i >> 8) & 0xff) as u8,
+                    (i & 0xff) as u8,
+                    1,
+                )),
+            )
+        };
+        // Arm 1024 keys with strictly increasing deadlines 1..=1024, then disarm
+        // the first 1023 (leaving only key 1023 at deadline 1024 live).
+        for i in 0u32..1024 {
+            sched.arm(make_key(i), u64::from(i + 1));
+        }
+        for i in 0u32..1023 {
+            sched.disarm(make_key(i));
+        }
+        assert_eq!(sched.len(), 1);
+        let initial_raw = sched.raw_heap_len();
+        assert_eq!(initial_raw, 1024);
+
+        // One ordinary sweep (budget = 64) MUST perform at most 64 physical removals,
+        // NOT drain all 1023 stale entries in one unbudgeted burst.
+        let mut budget = PENDING_NEIGH_SWEEP_BUDGET;
+        let (live1, stale1) = sched.pop_due_budgeted(2000, &mut budget);
+        assert_eq!(live1, None);
+        assert_eq!(budget, 0);
+        assert_eq!(stale1, PENDING_NEIGH_SWEEP_BUDGET);
+        assert_eq!(sched.raw_heap_len(), initial_raw - PENDING_NEIGH_SWEEP_BUDGET);
+        assert_eq!(sched.stale_pops_total(), PENDING_NEIGH_SWEEP_BUDGET as u64);
+
+        // Subsequent budgeted sweeps drain remaining orphans and eventually service key 1023.
+        let mut serviced = None;
+        let mut sweeps = 1usize;
+        while serviced.is_none() && sweeps < 32 {
+            let mut b = PENDING_NEIGH_SWEEP_BUDGET;
+            let (k, _) = sched.pop_due_budgeted(2000, &mut b);
+            serviced = k;
+            sweeps += 1;
+        }
+        assert_eq!(
+            serviced,
+            Some(make_key(1023)),
+            "#20713: surviving live key must be serviced in earliest-deadline order after stale orphans drain"
+        );
+        assert_eq!(sched.stale_pops_total(), 1023);
+        assert_eq!(sched.len(), 0);
+
+        // Control: 64 live due keys with zero stale entries all service in one sweep.
+        let mut ctrl = PendingNeighSchedule::default();
+        for i in 0u32..PENDING_NEIGH_SWEEP_BUDGET as u32 {
+            ctrl.arm(make_key(i), u64::from(i + 1));
+        }
+        let mut ctrl_budget = PENDING_NEIGH_SWEEP_BUDGET;
+        let mut popped = 0usize;
+        while let (Some(_), stale) = ctrl.pop_due_budgeted(1000, &mut ctrl_budget) {
+            assert_eq!(stale, 0);
+            popped += 1;
+        }
+        assert_eq!(popped, PENDING_NEIGH_SWEEP_BUDGET);
+        assert_eq!(ctrl.stale_pops_total(), 0);
     }
 }

@@ -3274,7 +3274,7 @@ pub(in crate::afxdp) fn ecmp_candidate_id_v4(candidate: &RouteNextHopV4) -> u64 
     )
 }
 
-pub(super) fn ecmp_candidate_id_v6(candidate: &RouteNextHopV6) -> u64 {
+pub(in crate::afxdp) fn ecmp_candidate_id_v6(candidate: &RouteNextHopV6) -> u64 {
     let mut identity = ecmp_hash_bytes(0x7636_0000_0000_0000);
     identity = match candidate.next_hop {
         Some(ip) => {
