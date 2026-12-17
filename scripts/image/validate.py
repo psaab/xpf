@@ -40,6 +40,7 @@ Usage:
 
 import argparse
 import fnmatch
+import inspect
 import json
 import os
 import re
@@ -1180,20 +1181,27 @@ def _dispatch_run(runner, argv, **kwargs):
     return (runner if runner is not None else _default_run)(argv, **kwargs)
 
 
-def incus(*args, check=True, capture=False, runner=None):
-    return _dispatch_run(runner, ["incus", *args], check=check,
-                         capture_output=capture, text=True)
+def incus(*args, check=True, capture=False, runner=None, timeout=None):
+    kw = {"check": check, "capture_output": capture, "text": True}
+    if timeout is not None:
+        kw["timeout"] = timeout
+    return _dispatch_run(runner, ["incus", *args], **kw)
 
 
-def guest(inst, *cmd, check=True, capture=False, runner=None):
-    return _dispatch_run(runner, ["incus", "exec", inst, "--", *cmd],
-                         check=check, capture_output=capture, text=True)
+def guest(inst, *cmd, check=True, capture=False, runner=None, timeout=None):
+    kw = {"check": check, "capture_output": capture, "text": True}
+    if timeout is not None:
+        kw["timeout"] = timeout
+    return _dispatch_run(runner, ["incus", "exec", inst, "--", *cmd], **kw)
 
 
-def guest_sh(inst, script, runner=None):
+def guest_sh(inst, script, runner=None, timeout=None):
     """Run a shell snippet in the guest; return True on exit 0."""
+    kw = {"capture_output": True, "text": True}
+    if timeout is not None:
+        kw["timeout"] = timeout
     return _dispatch_run(runner, ["incus", "exec", inst, "--", "sh", "-c", script],
-                         capture_output=True, text=True).returncode == 0
+                         **kw).returncode == 0
 
 
 def guest_absent(inst, path, runner=None):
@@ -1270,6 +1278,7 @@ class Harness:
         self._frozen = False
         self.created_net = False
         self.instances = []
+        self.unresolved_instances = []
         # #7347: the skip LEDGER. Before this, a scenario that skipped and one
         # that asserted were indistinguishable to main() -- scenarios were run
         # for effect and main() returned 0 unconditionally, so a skipped leg
@@ -1314,15 +1323,23 @@ class Harness:
     # the point: the fake belongs to the instance under test, not the
     # module). The module-level functions stay importable for their
     # standalone callers with an identical optional `runner`.
-    def _incus(self, *args, check=True, capture=False):
-        return incus(*args, check=check, capture=capture, runner=self.runner)
+    def _incus(self, *args, check=True, capture=False, timeout=None):
+        kw = {"check": check, "capture": capture, "runner": self.runner}
+        if timeout is not None:
+            kw["timeout"] = timeout
+        return incus(*args, **kw)
 
-    def guest(self, inst, *cmd, check=True, capture=False):
-        return guest(inst, *cmd, check=check, capture=capture,
-                     runner=self.runner)
+    def guest(self, inst, *cmd, check=True, capture=False, timeout=None):
+        kw = {"check": check, "capture": capture, "runner": self.runner}
+        if timeout is not None:
+            kw["timeout"] = timeout
+        return guest(inst, *cmd, **kw)
 
-    def guest_sh(self, inst, script):
-        return guest_sh(inst, script, runner=self.runner)
+    def guest_sh(self, inst, script, timeout=None):
+        kw = {"runner": self.runner}
+        if timeout is not None:
+            kw["timeout"] = timeout
+        return guest_sh(inst, script, **kw)
 
     def guest_absent(self, inst, path):
         return guest_absent(inst, path, runner=self.runner)
@@ -1335,18 +1352,46 @@ class Harness:
         """Force-delete instance `name` ONLY if it carries THIS run's ownership
         tag (user.xpf-owner == run_id). Refuses to delete an instance this run
         did not create — a concurrent bake or an unrelated same-named VM
-        (#4905-D). A missing instance is a safe no-op."""
-        got = self._incus("config", "get", name, "user.xpf-owner",
-                    check=False, capture=True)
+        (#4905-D).
+
+        Returns a distinct outcome (#20676):
+          - "deleted": owned by this run and `incus delete -f` exited 0
+          - "absent":  `incus config get` affirmatively reported not found
+          - "foreign": exists with a different/empty ownership tag (untouched)
+          - "unknown": probe or delete failed/indeterminate (caller must keep
+                       tracking the instance and preserve referenced media)
+        """
+        try:
+            got = self._incus("config", "get", name, "user.xpf-owner",
+                              check=False, capture=True)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            info(f"WARNING: ownership probe for {name} failed ({exc}); "
+                 "keeping instance tracked (#20676)")
+            return "unknown"
         if got.returncode != 0:
-            return  # instance does not exist / not queryable — nothing to delete
+            err = ((got.stderr or "") + "\n" + (got.stdout or "")).lower()
+            if "not found" in err:
+                return "absent"
+            info(f"WARNING: ownership probe for {name} returned rc={got.returncode} "
+                 f"(stderr={(got.stderr or '').strip()!r}); keeping instance tracked (#20676)")
+            return "unknown"
         owner = (got.stdout or "").strip()
         if owner != self.run_id:
             info(f"refusing to delete instance {name}: ownership tag {owner!r} "
                  f"!= this run {self.run_id!r} (concurrent bake / unrelated VM) "
                  "— #4905-D")
-            return
-        self._incus("delete", "-f", name, check=False, capture=True)
+            return "foreign"
+        try:
+            res = self._incus("delete", "-f", name, check=False, capture=True)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            info(f"WARNING: delete of owned instance {name} failed ({exc}); "
+                 "keeping instance tracked (#20676)")
+            return "unknown"
+        if res.returncode != 0:
+            info(f"WARNING: delete of owned instance {name} exited rc={res.returncode} "
+                 f"(stderr={(res.stderr or '').strip()!r}); keeping instance tracked (#20676)")
+            return "unknown"
+        return "deleted"
 
     # ── lifecycle ──
     def ensure_network(self):
@@ -1651,9 +1696,13 @@ class Harness:
 
     def drop(self, name):
         if not self.keep:
-            self._owned_delete(name)   # ownership-gated (#4905-D)
-            if name in self.instances:
-                self.instances.remove(name)
+            outcome = self._owned_delete(name)   # ownership-gated (#4905-D, #20676)
+            if outcome in ("deleted", "absent", "foreign"):
+                if name in self.instances:
+                    self.instances.remove(name)
+            else:
+                info(f"WARNING: retaining {name} in tracked instances for final cleanup "
+                     f"(outcome={outcome}) (#20676)")
 
     def cleanup(self):
         if self.keep:
@@ -1669,8 +1718,15 @@ class Harness:
             # path so the operator can find the retained media.
             print(f"keeping work dir {self.work} (day-0 media / config drives)")
             return
-        for i in self.instances:
-            self._owned_delete(i)   # ownership-gated (#4905-D)
+        unresolved = []
+        for i in list(self.instances):
+            outcome = self._owned_delete(i)   # ownership-gated (#4905-D, #20676)
+            if outcome in ("deleted", "absent", "foreign"):
+                if i in self.instances:
+                    self.instances.remove(i)
+            else:
+                unresolved.append(i)
+        self.unresolved_instances = unresolved
         # Only delete the alias if WE imported it this run, and only the
         # run-namespaced name — never a bystander's `xpf-image-validate`
         # (#4905-D).
@@ -1679,27 +1735,66 @@ class Harness:
         # created_net already gates the network delete to one WE created.
         if self.created_net:
             self._incus("network", "delete", self.net, check=False, capture=True)
-        self._run(["rm", "-rf", self.work], check=False)
+        if unresolved:
+            print(f"WARNING: unresolved owned instance(s) after cleanup: "
+                  f"{', '.join(unresolved)}; retaining work dir {self.work} "
+                  "so attached day-0 media is not removed underneath them (#20676)",
+                  file=sys.stderr)
+        else:
+            self._run(["rm", "-rf", self.work], check=False)
 
     # ── waiters ──
     def _wait(self, name, pred, tries, secs, what):
+        """Poll `pred` until it returns True or the monotonic deadline expires (#20683).
+
+        `pred` may take either 0 arguments (legacy/custom callers) or 1
+        argument (`remaining` seconds) so per-probe subprocess calls receive
+        the remaining deadline budget as `timeout=`.
+        """
+        budget = max(0.0, float(tries) * float(secs))
+        deadline = time.monotonic() + budget
+        accepts_timeout = False
+        try:
+            sig = inspect.signature(pred)
+            accepts_timeout = any(
+                (p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                            inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                 and p.default is inspect.Parameter.empty)
+                or p.kind == inspect.Parameter.VAR_POSITIONAL
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_timeout = False
         for _ in range(tries):
-            if pred():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                ok = pred(remaining) if accepts_timeout else pred()
+            except subprocess.TimeoutExpired:
+                ok = False
+            if ok:
                 return
-            time.sleep(secs)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(secs, remaining))
         fail(f"{name}: {what}")
 
     def wait_agent(self, name):
-        self._wait(name, lambda: self.guest(name, "true", check=False, capture=True).returncode == 0,
+        self._wait(name, lambda remaining: self.guest(name, "true", check=False, capture=True,
+                                                      timeout=remaining).returncode == 0,
                    80, 3, "incus agent not ready after 240s")
 
     def wait_xpfd(self, name):
-        self._wait(name, lambda: self.guest(name, "systemctl", "is-active", "--quiet", "xpfd",
-                                       check=False, capture=True).returncode == 0,
+        self._wait(name, lambda remaining: self.guest(name, "systemctl", "is-active", "--quiet", "xpfd",
+                                                      check=False, capture=True,
+                                                      timeout=remaining).returncode == 0,
                    40, 3, "xpfd not active after 120s")
 
     def wait_fxp0_dhcp(self, name):
-        self._wait(name, lambda: self.guest_sh(name, 'ip -4 addr show fxp0 2>/dev/null | grep -q "inet "'),
+        self._wait(name, lambda remaining: self.guest_sh(name, 'ip -4 addr show fxp0 2>/dev/null | grep -q "inet "',
+                                                         timeout=remaining),
                    30, 3, "fxp0 has no IPv4 DHCP address after 90s")
 
     # ── scenarios ──
@@ -1899,10 +1994,10 @@ class Harness:
                  "SB-off validation run does not exercise the chain this image "
                  "ships.")
         info(f"Secure Boot: {reason}")
-    def _show_unit(self, inst, unit, prop):
+    def _show_unit(self, inst, unit, prop, timeout=None):
         """One `systemctl show -p <prop> --value <unit>` field from the guest."""
         return self.guest(inst, "systemctl", "show", "-p", prop, "--value", unit,
-                     check=False, capture=True).stdout.strip()
+                     check=False, capture=True, timeout=timeout).stdout.strip()
 
     def assert_ab_kernel_channel(self, inst):
         """Assert the #1930 LANE-1 A/B kernel-channel substrate actually came
@@ -1935,7 +2030,8 @@ class Harness:
         # finished. Wait for each to settle rather than racing it.
         for unit in ("xpf-uefi-slots.service", "xpf-kernel-promote.service"):
             self._wait(inst,
-                       lambda u=unit: self._show_unit(inst, u, "ActiveState")
+                       lambda rem, u=unit: self._show_unit(
+                           inst, u, "ActiveState", timeout=rem)
                        not in ("activating", "reloading"),
                        40, 3, f"{unit} still activating after 120s")
 
@@ -2070,9 +2166,10 @@ class Harness:
                         'journalctl -u xpf-day0-config -b --no-pager | grep -q "day-0 config installed"'):
             fail("day-0 loader did not log the install")
         self._wait(b,
-                   lambda: self.guest_sh(b,
+                   lambda rem: self.guest_sh(b,
                                     'echo "show configuration" | /usr/local/sbin/cli 2>/dev/null '
-                                    '| grep -q "host-name xpf-day0-b"'),
+                                    '| grep -q "host-name xpf-day0-b"',
+                                    timeout=rem),
                    20, 3, "committed config does not show host-name xpf-day0-b")
         if not self.guest_sh(b, '[ "$(hostname)" = xpf-day0-b ]'):
             fail("hostname not applied")
@@ -2144,7 +2241,8 @@ class Harness:
             fail("retry: day-0 loader did not install the fixed config on reboot")
         self.assert_day0_conf_perms(c)
         self._wait(c,
-                   lambda: self.guest_sh(c, '[ "$(hostname)" = xpf-day0-c-fixed ]'),
+                   lambda rem: self.guest_sh(c, '[ "$(hostname)" = xpf-day0-c-fixed ]',
+                                             timeout=rem),
                    20, 3, "retry: fixed hostname xpf-day0-c-fixed not applied")
         info("Scenario C PASS (reject survived, fix+reboot applied — retry contract)")
         self.drop(c)
@@ -2164,6 +2262,43 @@ class Harness:
         out = self.guest(name, "sh", "-c",
                     f"lsblk -bno SIZE {src} | head -n1", capture=True).stdout.strip()
         return int(out) / (1024.0 ** 3)
+
+    def _root_disk_gib(self, name):
+        """Total size of the whole disk backing / in GiB (float), via lsblk (#20895)."""
+        src = self.guest(name, "sh", "-c", "findmnt -no SOURCE /",
+                         capture=True).stdout.strip()
+        if not src:
+            fail(f"{name}: could not resolve root source for disk size")
+        disk = self.guest(name, "lsblk", "-no", "PKNAME", src,
+                          capture=True).stdout.strip()
+        if not disk:
+            fail(f"{name}: could not resolve root disk for disk size (root source {src})")
+        out = self.guest(name, "sh", "-c",
+                         f"lsblk -bno SIZE /dev/{disk} | head -n1",
+                         capture=True).stdout.strip()
+        return int(out) / (1024.0 ** 3)
+
+    def _baked_disk_gib(self):
+        """Virtual disk size of the baked qcow2 image in GiB via qemu-img info (#20895)."""
+        res = self._run(["qemu-img", "info", "--output=json", self.qcow2],
+                        capture_output=True, text=True, check=True)
+        data = json.loads(res.stdout)
+        vsize = int(data["virtual-size"])
+        return vsize / (1024.0 ** 3)
+
+    @staticmethod
+    def _d2_grow_transcript_is_nochange(journal_text):
+        """Return True iff xpf-grow-root journal proves a growpart NOCHANGE no-op (#20895).
+
+        `xpf-grow-root` logs `done` unconditionally even after an actual grow,
+        so `done` cannot distinguish a no-op control from real expansion.
+        Require an explicit growpart NOCHANGE line and reject CHANGED.
+        """
+        if not journal_text:
+            return False
+        has_nochange = bool(re.search(r"\bNOCHANGE\b", journal_text))
+        has_changed = bool(re.search(r"\bCHANGED:", journal_text))
+        return has_nochange and not has_changed
 
     def _root_partition_count(self, name):
         """Count partitions on the disk that backs the guest's root filesystem."""
@@ -2246,16 +2381,25 @@ class Harness:
         info("D2 control: launching at the exact bake size (no resize)...")
         self.launch(d2)
         self.wait_xpfd(d2)
+        # #20895: independently verify D2's virtual disk size matches the baked
+        # qcow2 image and require growpart's explicit NOCHANGE line (never
+        # accept unconditional `done` or an actual `CHANGED:` expansion).
+        baked_gib = self._baked_disk_gib()
+        d2_disk_gib = self._root_disk_gib(d2)
+        if abs(d2_disk_gib - baked_gib) > 0.2:
+            fail(f"control boot: root disk size {d2_disk_gib:.2f}GiB does not match "
+                 f"baked image size {baked_gib:.2f}GiB (#20895)")
         # The grow ran (one-shot fired) but was a no-op: growpart NOCHANGE +
         # resize2fs no-op. The stamp is written either way (clean exit), and
         # the box boots clean with the dataplane gate green.
         if self.guest(d2, "test", "-e", "/etc/xpf/.root-grown",
                  check=False).returncode != 0:
             fail("root-grow stamp missing on the control (no-op) boot")
-        if not self.guest_sh(d2,
-                        'journalctl -u xpf-grow-root -b --no-pager | '
-                        'grep -qiE "NOCHANGE|done"'):
-            fail("control boot: xpf-grow-root did not log a no-op grow")
+        d2_journal = self.guest(d2, "journalctl", "-u", "xpf-grow-root",
+                                "-b", "--no-pager", check=False, capture=True)
+        if d2_journal.returncode != 0 or not self._d2_grow_transcript_is_nochange(d2_journal.stdout):
+            fail("control boot: xpf-grow-root did not log growpart NOCHANGE "
+                 "(or logged an actual expansion) (#20895)")
         if self.guest(d2, "nice", "-n", "19", "/usr/local/sbin/xpfd",
                  "verify-dataplane", check=False).returncode != 0:
             fail("verify-dataplane REJECTED on the control boot")

@@ -27,14 +27,14 @@ AST rather than trusting this prose):
   REACHED — subprocess.run to completion, dispatching via
   _dispatch_run / Harness.run / Harness._run (one fake runner):
     * module `incus`        via Harness._incus        (20 call sites)
-    * module `guest`        via Harness.guest         (38 call sites)
-    * module `guest_sh`     via Harness.guest_sh      (30 call sites)
+    * module `guest`        via Harness.guest         (43 call sites)
+    * module `guest_sh`     via Harness.guest_sh      (29 call sites)
     * module `guest_absent` via Harness.guest_absent  ( 4 call sites)
       (the module functions keep an identical optional `runner` for
       their standalone callers — see test_validate_guest_absent_7424.py)
     * `virt-ls` / `virt-cat` in assert_image_sealed   (2 run sites)
     * `rm -rf <work>` in cleanup                      (1 run site)
-    * `qemu-img info` / `qemu-img check` in scenario_qemu (2 run sites)
+    * `qemu-img info` / `qemu-img check` in scenario_qemu + _baked_disk_gib (3 run sites)
     * `incus list` probe in maybe_reexec_incus_admin  (via its `runner`
       parameter; main() still defaults it — no fake needed there)
 
@@ -448,8 +448,8 @@ class SubprocessReachMapTests(unittest.TestCase):
         self.assertEqual(sorted(n for _, n in bare_helpers),
                          ["guest", "guest_absent", "guest_sh", "incus"],
                          f"bare module-helper calls inside Harness: {bare_helpers}")
-        expected = {"run": 1, "_run": 5, "_popen": 1, "_incus": 20,
-                    "guest": 39, "guest_sh": 30, "guest_absent": 4}
+        expected = {"run": 1, "_run": 6, "_popen": 1, "_incus": 20,
+                    "guest": 43, "guest_sh": 29, "guest_absent": 4}
         for name, want in expected.items():
             self.assertEqual(counts.get(name), want,
                              f"Harness dispatch via self.{name}: "

@@ -361,8 +361,10 @@ def validate_appliance(ap, where):
         validate_identifier(ap["image"], f"{where}: image")
     if ap["mode"] not in ("standalone", "cluster"):
         die(f"{where}: mode must be standalone|cluster")
-    if ap["mode"] == "cluster" and ap.get("node_id") not in (0, 1):
-        die(f"{where}: cluster needs node_id 0|1")
+    if ap["mode"] == "cluster":
+        nid = ap.get("node_id")
+        if type(nid) is not int or nid not in (0, 1):
+            die(f"{where}: cluster needs integer node_id 0|1 (got {nid!r})")
     if not ap["interfaces"]:
         die(f"{where}: at least one interface (position 1 = fxp0)")
     for i, ic in enumerate(ap["interfaces"]):
@@ -713,11 +715,17 @@ def preflight_libvirt(ap, runner):
     """Fail BEFORE mutating (fable-165 H-27): the golden qcow2, every bridge/
     macvlan/physical NIC source, and a free domain name must exist/be-free.
     net/sriov sources (libvirt network / operator-defined VF pool) are left to
-    libvirt. Skipped in dry-run."""
+    libvirt. Skipped in dry-run (except name/image collision, which is pure
+    config validation)."""
+    golden = libvirt_golden_path(ap["image"])
+    overlay = libvirt_overlay_path(ap["name"])
+    if os.path.abspath(overlay) == os.path.abspath(golden):
+        die(f"VM name '{ap['name']}' collides with the golden image basename "
+            f"'{ap['image']}' — the per-VM overlay would overwrite the golden "
+            f"image. Rename the appliance (name:) or the image (image:).")
     if runner.dry:
         return
     problems = []
-    golden = libvirt_golden_path(ap["image"])
     if not os.path.isfile(golden):
         problems.append(f"golden image not found: {golden} — fetch it "
                         f"(xpf-deploy.py fetch --install-libvirt ...)")
@@ -800,16 +808,49 @@ def deploy_incus(ap, runner, start):
         else:
             print(f"{name} created (not started): incus start {name}")
     except BaseException:
-        # Cleanup on partial failure (fable-165 H-27): a mid-deploy die() (a
-        # device-add against a missing bridge, a failed VF pin, a start error)
-        # otherwise leaves a half-created instance that dead-ends the re-run on
-        # "already exists". Delete the instance WE created so the retry is clean,
-        # then re-raise the original error (SystemExit keeps its message).
-        if created and not runner.dry:
-            print(f"==> deploy of '{name}' failed after creating it; cleaning up "
-                  f"(incus delete --force {name}) so a re-run starts clean")
-            subprocess.run(["incus", "delete", "--force", name],
-                           capture_output=True, text=True)
+        # Cleanup on partial failure (fable-165 H-27, #20819): a mid-deploy
+        # die() otherwise leaves a half-created instance and/or generated day-0
+        # drive behind. Delete the instance WE created, confirm absence via
+        # _incus_state before reclaiming the generated drive, and report any
+        # cleanup failure alongside the original fault without masking it.
+        if not runner.dry:
+            if created:
+                print(f"==> deploy of '{name}' failed after creating it; cleaning up "
+                      f"(incus delete --force {name}) so a re-run starts clean")
+                try:
+                    res = subprocess.run(["incus", "delete", "--force", name],
+                                         capture_output=True, text=True)
+                except OSError as exc:
+                    res = None
+                    detail = str(exc)
+                else:
+                    detail = (res.stderr or res.stdout or "").strip()
+                state = _incus_state("instance", name)
+                if res is not None and res.returncode == 0 and state == DOMAIN_ABSENT:
+                    if iso and os.path.isfile(iso):
+                        try:
+                            os.remove(iso)
+                        except OSError as exc:
+                            print(f"==> WARNING: could not remove day-0 drive {iso}: {exc}",
+                                  file=sys.stderr)
+                        else:
+                            print(f"==> removed day-0 drive {iso}")
+                else:
+                    rc_msg = "exec-error" if res is None else f"rc={res.returncode}"
+                    detail_msg = f": {detail}" if detail else ""
+                    print(f"==> WARNING: cleanup of incus instance '{name}' did not "
+                          f"confirm absence ({rc_msg}, probe={state}{detail_msg}); "
+                          f"instance '{name}' may still exist"
+                          + (f" — retaining day-0 drive {iso}" if iso else ""),
+                          file=sys.stderr)
+            elif iso and os.path.isfile(iso):
+                try:
+                    os.remove(iso)
+                except OSError as exc:
+                    print(f"==> WARNING: could not remove day-0 drive {iso}: {exc}",
+                          file=sys.stderr)
+                else:
+                    print(f"==> removed day-0 drive {iso}")
         raise
 
 
@@ -1292,17 +1333,16 @@ def deploy_libvirt(ap, runner, start):
     print_map(ap)
     preflight_libvirt(ap, runner)
     iso = build_config_drive(ap, runner)
+    created = {"overlay": None}
     try:
-        _deploy_libvirt_inner(ap, runner, start, iso)
+        _deploy_libvirt_inner(ap, runner, start, iso, created)
     except BaseException:
-        # Cleanup on partial failure (fable-165 H-27): a die() partway through
-        # (bad hostdev resolve, virt-install/virsh error) otherwise leaves the
-        # per-VM overlay (and maybe a defined domain) behind, dead-ending the
-        # re-run. Undefine the domain + remove the overlay and day-0 ISO we
-        # created, then re-raise the original error (SystemExit keeps its message).
+        # Cleanup on partial failure (fable-165 H-27, #20598): undefine the
+        # domain and remove ONLY artifacts created by this deploy attempt
+        # (never recompute overlay path before qemu-img created one, so a
+        # rejected name==image collision can never delete the golden image).
         if not runner.dry:
-            overlay = libvirt_overlay_path(name)
-            _cleanup_libvirt(name, overlay, iso)
+            _cleanup_libvirt(name, created["overlay"], iso)
         raise
 
 
@@ -1381,12 +1421,16 @@ def _cleanup_libvirt(name, overlay, iso=None):
                   f"deleting files of a running VM; remove them by hand once "
                   f"the domain is gone")
             return
-    _remove_libvirt_artifact(overlay, f"overlay {overlay}", fatal=False)
-    _remove_libvirt_artifact(iso, f"day-0 drive {iso}", fatal=False)
+    if overlay:
+        _remove_libvirt_artifact(overlay, f"overlay {overlay}", fatal=False)
+    if iso:
+        _remove_libvirt_artifact(iso, f"day-0 drive {iso}", fatal=False)
 
-def _deploy_libvirt_inner(ap, runner, start, iso):
+def _deploy_libvirt_inner(ap, runner, start, iso, created=None):
     name = ap["name"]
     disk = libvirt_disk(ap, runner)
+    if created is not None:
+        created["overlay"] = disk
     argv = ["virt-install", "--connect", LIBVIRT_SYSTEM_URI, "--name", name, "--memory", str(memory_mb(ap["memory"])),
             "--vcpus", str(ap["cpu"]), "--import",
             "--disk", f"path={disk}",
@@ -1495,7 +1539,12 @@ def destroy_incus(ap, runner):
 
 def destroy_libvirt(ap, runner):
     name = ap["name"]
+    image = ap.get("image") or "xpf-appliance"
+    golden = libvirt_golden_path(image)
     overlay = libvirt_overlay_path(name)
+    if os.path.abspath(overlay) == os.path.abspath(golden):
+        die(f"VM name '{name}' collides with the golden image basename "
+            f"'{image}' — refusing to remove the golden image {golden}.")
     iso = day0_iso_path(name)
     if runner.dry:
         for uri in LIBVIRT_PROBE_URIS:
@@ -1554,11 +1603,25 @@ def cmd_deploy(args):
     if not args.yamls:
         die("deploy needs at least one YAML file")
     appliances = [load_yaml_appliance(path) for path in args.yamls]
-    # A multi-file cluster deploy is one HA pair. Check every node identity
-    # before deploying any appliance, so duplicate node IDs cannot leave a
-    # partially-created pair that can never communicate correctly (#10745).
+    # Apply CLI --image override across all appliances before batch checks and
+    # preflight so collisions and image checks validate the effective config.
+    override_img = getattr(args, "image", None)
+    if override_img:
+        override_img = validate_identifier(override_img, "--image")
+        for ap in appliances:
+            ap["image"] = override_img
+    # #20666: check effective guest names for uniqueness and preflight every
+    # appliance BEFORE mutating the first guest, so a duplicate name or a
+    # second-guest-only missing prerequisite never strands guest 1.
+    seen_names = {}
     cluster_node_ids = {}
     for path, ap in zip(args.yamls, appliances):
+        name = ap["name"]
+        if name in seen_names:
+            die(f"deploy repeats appliance name '{name}' in "
+                f"{seen_names[name]} and {path}; every guest must have a "
+                f"distinct name")
+        seen_names[name] = path
         if ap["mode"] != "cluster":
             continue
         node_id = ap["node_id"]
@@ -1567,6 +1630,12 @@ def cmd_deploy(args):
                 f"{cluster_node_ids[node_id]} and {path}; an HA pair must use "
                 "distinct node IDs 0 and 1")
         cluster_node_ids[node_id] = path
+    hypervisor = getattr(args, "hypervisor", None)
+    if hypervisor is not None:
+        runner = Runner(getattr(args, "dry_run", False))
+        preflight = preflight_incus if hypervisor == "incus" else preflight_libvirt
+        for ap in appliances:
+            preflight(ap, runner)
     for ap in appliances:
         deploy(ap, args)
     return 0

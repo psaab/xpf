@@ -1598,7 +1598,12 @@ def validation_gate_step(skip_validate, qcow_out, meta_out, manifest=None):
     if manifest is not None:
         cmd.extend(["--manifest", manifest])
     cmd.append("all")
-    if subprocess.run(cmd).returncode != 0:
+    validate_timeout = int(os.environ.get("XPF_VALIDATE_TIMEOUT_S", "1800"))
+    try:
+        res = subprocess.run(cmd, timeout=validate_timeout)
+    except subprocess.TimeoutExpired:
+        die(f"validation gate TIMED OUT after {validate_timeout}s — artifacts are NOT publishable (#20683)")
+    if res.returncode != 0:
         die("validation gate FAILED — artifacts are NOT publishable")
     return True
 

@@ -402,15 +402,17 @@ try_device() {
 	rm -f "$tmpconf"
 	# Stamp last: only mark success after node-id (when present) and config are
 	# both durable.
+	# #20709: once xpf.conf is durably installed, clear any stale reject marker
+	# and never return the same retry-next-medium code as a rejected candidate:
+	# a stamp write error is a non-blocking bookkeeping warning, not license
+	# for a lower-priority medium to overwrite the already-installed config.
+	rm -f "$REJECT_MARKER"
 	stamp_line="applied $(basename "$conf") from $dev at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	if ! write_line_durable "$STAMP" "$stamp_line" 0644; then
-		warn "failed to persist day-0 stamp durably"
+		warn "day-0 config installed as $XPF_DIR/xpf.conf, but failed to persist day-0 stamp durably — stopping media probe so lower-priority media cannot overwrite it (#20709)"
 		umount "$MNT"
-		return 1
+		return 2
 	fi
-	# A later medium may have passed after an earlier REJECT. Do not leave
-	# that failure signal behind once a config was durably installed.
-	rm -f "$REJECT_MARKER"
 	log "day-0 config installed as $XPF_DIR/xpf.conf — xpfd will import and commit it at startup"
 	umount "$MNT"
 	return 0
@@ -467,8 +469,16 @@ main() {
 		return 0
 	fi
 
+	local try_rc
 	for dev in $devs; do
-		if try_device "$dev"; then
+		try_rc=0
+		try_device "$dev" || try_rc=$?
+		if [ "$try_rc" -eq 0 ]; then
+			return 0
+		fi
+		if [ "$try_rc" -eq 2 ] || [ -e "$XPF_DIR/xpf.conf" ]; then
+			# Config was durably installed on this medium (bookkeeping stamp
+			# warning only). Never probe lower-priority media or fail boot.
 			return 0
 		fi
 	done

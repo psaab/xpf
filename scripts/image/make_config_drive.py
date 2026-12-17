@@ -71,6 +71,22 @@ def _iso_tool():
     die("need xorriso/genisoimage/mkisofs (apt-get install xorriso)")
 
 
+def _normalize_node_id(node_id):
+    """Validate and normalize cluster node_id to literal '0' or '1' (#20815).
+
+    Rejects booleans (True/False satisfy ``in (0, 1)`` in Python) and floats
+    (0.0/1.0) so ``make_config_drive`` can never write 'True\\n' or '1.0\\n'
+    which ``xpf-day0-config`` rejects at first boot.
+    """
+    if node_id is None:
+        return None
+    if type(node_id) is int and node_id in (0, 1):
+        return str(node_id)
+    if isinstance(node_id, str) and node_id in ("0", "1"):
+        return node_id
+    raise ValueError(f"node-id must be 0 or 1, got {node_id!r}")
+
+
 def write_day0_iso(conf_path, out_path, node_id=None, iso_tool=None, run=subprocess.run):
     """Stage conf_path (+ optional node-id) and build the secret-bearing ISO.
 
@@ -94,6 +110,7 @@ def write_day0_iso(conf_path, out_path, node_id=None, iso_tool=None, run=subproc
     adapter) so a failed mkiso dies with the tool's real error (H-21)
     instead of a bare traceback. Returns out_path.
     """
+    norm_node_id = _normalize_node_id(node_id)
     tool = iso_tool if iso_tool is not None else _iso_tool()
     stage = tempfile.mkdtemp(prefix="xpf-day0-")
     try:
@@ -103,9 +120,9 @@ def write_day0_iso(conf_path, out_path, node_id=None, iso_tool=None, run=subproc
         # The 0700 mkdtemp already shields it, but keep the staged copy
         # owner-only too (#4905-C).
         os.chmod(os.path.join(stage, "xpf.conf"), 0o600)
-        if node_id is not None:
+        if norm_node_id is not None:
             with open(os.path.join(stage, "node-id"), "w") as f:
-                f.write(f"{node_id}\n")
+                f.write(f"{norm_node_id}\n")
         if os.path.basename(tool) == "xorriso":
             argv = ["xorriso", "-as", "mkisofs", "-quiet", "-V", "xpf-config",
                     "-J", "-r", "-o", out_path, stage]
@@ -130,8 +147,11 @@ def build_config_drive(config, out=None, node_id=None, validate=True):
     """Build the day-0 ISO. Returns the output path."""
     if not os.path.isfile(config):
         die(f"config file not found: {config}")
-    if node_id is not None and str(node_id) not in ("0", "1"):
-        die("node-id must be 0 or 1")
+    if node_id is not None:
+        try:
+            _normalize_node_id(node_id)
+        except ValueError:
+            die("node-id must be 0 or 1")
     out = out or (os.path.splitext(os.path.basename(config))[0] + "-config.iso")
 
     if validate:
