@@ -519,20 +519,25 @@ func (m *Manager) syncBPFCountersLocked(status *ProcessStatus) {
 		}
 	}
 
-	// #2218: mirror the helper's per-rule SNAT/DNAT/static-NAT translation hit
-	// counters into the bpfShim offset map so Manager.ReadNATRuleCounter (and
-	// `show security nat source/destination/static rule`) reports live hits.
-	// The helper reports cumulative totals keyed by the compiler-assigned
-	// counter ID; SetNATRuleCounterOffset stores them absolutely.
-	for i := range status.NATRuleCounters {
-		c := &status.NATRuleCounters[i]
-		if c.CounterID == 0 {
-			continue
+	// #2218 / #20901: mirror the helper's per-rule SNAT/DNAT/static-NAT
+	// translation hit counters into the bpfShim offset map by replacing the
+	// entire map on each authoritative status snapshot (matching
+	// ReplaceZoneCounterOffsets) so IDs pruned by Rust do not accumulate
+	// unboundedly in Go. Skip replacement on incomplete/zero-PID status
+	// responses so prior offsets are preserved.
+	if status != nil && (status.PID != 0 || len(status.NATRuleCounters) > 0 || len(status.Bindings) > 0 || len(status.ZoneTrafficCounters) > 0) {
+		natRows := make(map[uint32]dataplane.CounterValue, len(status.NATRuleCounters))
+		for i := range status.NATRuleCounters {
+			c := &status.NATRuleCounters[i]
+			if c.CounterID == 0 {
+				continue
+			}
+			natRows[uint32(c.CounterID)] = dataplane.CounterValue{
+				Packets: c.Packets,
+				Bytes:   c.Bytes,
+			}
 		}
-		m.bpfShim.SetNATRuleCounterOffset(uint32(c.CounterID), dataplane.CounterValue{
-			Packets: c.Packets,
-			Bytes:   c.Bytes,
-		})
+		m.bpfShim.ReplaceNATRuleCounterOffsets(natRows)
 	}
 
 	// #3651: mirror the helper's pre-summed per-zone traffic totals into the

@@ -58,6 +58,31 @@ func (m *Manager) SetNATRuleCounterOffset(counterID uint32, val CounterValue) {
 	m.mu.Unlock()
 }
 
+// ReplaceNATRuleCounterOffsets atomically replaces the entire per-rule NAT
+// counter offset map from a complete authoritative userspace helper status
+// snapshot (#20901). Any historical counter ID pruned by Rust disappears here
+// too instead of growing unboundedly until an explicit operator clear.
+func (m *Manager) ReplaceNATRuleCounterOffsets(rows map[uint32]CounterValue) {
+	m.mu.Lock()
+	if len(rows) == 0 {
+		m.natRuleCounterOffsets = nil
+	} else {
+		next := make(map[uint32]CounterValue, len(rows))
+		for id, val := range rows {
+			if id == 0 {
+				continue
+			}
+			next[id] = val
+		}
+		if len(next) == 0 {
+			m.natRuleCounterOffsets = nil
+		} else {
+			m.natRuleCounterOffsets = next
+		}
+	}
+	m.mu.Unlock()
+}
+
 // ClearNATRuleCounterOffsets zeroes all userspace-reported NAT rule counter
 // offsets (#2218). Called by ClearNATRuleCounters so an operator clear also
 // drops the mirrored helper totals.

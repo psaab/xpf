@@ -109,6 +109,7 @@ func roundTrip(
 	dialTimeout time.Duration,
 	arm func(net.Conn, int) func(),
 	req ControlRequest,
+	preEncoded ...[]byte,
 ) (ControlResponse, rpcFailure) {
 	if path == "" {
 		if kind == "control socket" {
@@ -144,13 +145,20 @@ func roundTrip(
 	// Pre-flight serialize + size check (#2744) BEFORE dial so an encode
 	// failure or over-cap body never touches the socket and is classified
 	// identically as rpcFailUnsent across all four entry points.
-	body, err := marshalControlRequest(&req)
-	if err != nil {
-		return ControlResponse{}, rpcFailure{
-			kind: rpcFailUnsent,
-			err:  &knownUnsentError{msg: err.Error(), cause: errors.Join(errControlRequestEncode, err)},
+	var body []byte
+	if len(preEncoded) > 0 && preEncoded[0] != nil {
+		body = preEncoded[0]
+	} else {
+		var err error
+		body, err = marshalControlRequest(&req)
+		if err != nil {
+			return ControlResponse{}, rpcFailure{
+				kind: rpcFailUnsent,
+				err:  &knownUnsentError{msg: err.Error(), cause: errors.Join(errControlRequestEncode, err)},
+			}
 		}
 	}
+	reqType := req.Type
 	if len(body) > MaxControlRequestBytes {
 		return ControlResponse{}, rpcFailure{
 			kind: rpcFailUnsent,
@@ -161,7 +169,7 @@ func roundTrip(
 						"dynamic-address feed with too many prefixes — reduce the feed "+
 						"size or split the address book (the dataplane would reject this "+
 						"request before applying it)",
-					req.Type, len(body), MaxControlRequestBytes),
+					reqType, len(body), MaxControlRequestBytes),
 				cause: errControlRequestTooLarge,
 			},
 		}
@@ -184,7 +192,10 @@ func roundTrip(
 
 	// Reuse the pre-flight-serialized body; the Rust receiver frames on a
 	// single trailing newline (json.Encoder appends one).
-	if _, err := conn.Write(append(body, '\n')); err != nil {
+	wire := make([]byte, len(body)+1)
+	copy(wire, body)
+	wire[len(body)] = '\n'
+	if _, err := conn.Write(wire); err != nil {
 		return ControlResponse{}, rpcFailure{kind: rpcFailWrite, err: err}
 	}
 
@@ -192,7 +203,7 @@ func roundTrip(
 	// #9003: byte-bounded as well as deadline-bounded.
 	bounded := boundedResponseReader(conn)
 	var decodeErr error
-	if req.Type == "fib_dump" {
+	if reqType == "fib_dump" {
 		decodeErr = decodeFIBDumpResponse(bounded, &resp)
 	} else {
 		decodeErr = json.NewDecoder(bufio.NewReader(bounded)).Decode(&resp)
@@ -207,7 +218,7 @@ func roundTrip(
 			return ControlResponse{}, rpcFailure{
 				kind:     rpcFailRead,
 				readKind: rpcReadCap,
-				err:      responseCapError(req.Type, decodeErr),
+				err:      responseCapError(reqType, decodeErr),
 				received: received,
 			}
 		}
@@ -221,7 +232,7 @@ func roundTrip(
 				err: fmt.Errorf(
 					"%s closed with no response to %q request (EOF); the "+
 						"helper rejected it before replying — check the helper log "+
-						"for a decode/handler error: %w", kind, req.Type, decodeErr),
+						"for a decode/handler error: %w", kind, reqType, decodeErr),
 				received: received,
 			}
 		}

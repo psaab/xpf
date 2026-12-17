@@ -174,7 +174,7 @@ func (m *Manager) requestDetailedLocked(req ControlRequest) (ControlResponse, er
 // the caller's immutable socket snapshot. It deliberately does not read m.cfg,
 // so paged exports can release m.mu while waiting on a helper response and
 // revalidate the helper/config generation before applying the response.
-func (m *Manager) requestDetailedAtSocket(req ControlRequest, controlSocket string) (resp ControlResponse, retErr error) {
+func (m *Manager) requestDetailedAtSocket(req ControlRequest, controlSocket string, preEncoded ...[]byte) (resp ControlResponse, retErr error) {
 	if m.controlQueueHook != nil {
 		m.controlQueueHook(req) // unit-test seam: the caller is about to queue
 	}
@@ -208,7 +208,7 @@ func (m *Manager) requestDetailedAtSocket(req ControlRequest, controlSocket stri
 		m.armControlIO(conn, controlWorkDeadline(req.Type, bodyLen))
 		return func() { m.releaseControlIO(conn) }
 	}
-	resp, fail := roundTrip(controlSocket, "control socket", 2*time.Second, arm, req)
+	resp, fail := roundTrip(controlSocket, "control socket", 2*time.Second, arm, req, preEncoded...)
 	received = fail.received
 	switch fail.kind {
 	case rpcFailNone:

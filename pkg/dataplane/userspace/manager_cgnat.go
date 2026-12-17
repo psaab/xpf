@@ -141,13 +141,17 @@ func (m *Manager) PBAImportSyncLeasesAt(records []PBABlockSyncWire, receivedAt t
 	startConfigGen := m.generation
 	controlSocket := m.cfg.ControlSocket
 	m.pbaSyncPending = false
+	m.pbaReplay.inFlightCount++
 	m.pbaSyncImportInFlight = true
 	m.mu.Unlock()
 
 	imported, err := m.sendPBASyncImportOffLock(toSend, startProcGen, startConfigGen, startSeq, controlSocket)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.pbaSyncImportInFlight = false
+	if m.pbaReplay.inFlightCount > 0 {
+		m.pbaReplay.inFlightCount--
+	}
+	m.pbaSyncImportInFlight = m.pbaReplay.inFlightCount > 0
 	if m.hasActiveRGMasterLocked() {
 		m.clearStandbyPBASyncCacheLocked()
 		return 0, nil
@@ -344,39 +348,182 @@ func (m *Manager) armPBASyncReplayOnBringUpLocked() {
 	m.pbaSyncPending = true
 }
 
-// replayCachedPBALeasesLocked replays the cached authoritative HA PBA lease
-// snapshot (including an authoritative empty flush, #19745) after a transient
-// RPC failure or helper respawn once the config snapshot has been published
-// (#19581). Relative durations are aged by elapsed residence time (#19746).
-func (m *Manager) replayCachedPBALeasesLocked() {
+type pbaReplayPlan struct {
+	records        []PBABlockSyncWire
+	startProcGen   uint64
+	startConfigGen uint64
+	startSeq       uint64
+	controlSocket  string
+}
+
+type pbaReplayRuntimeState struct {
+	inFlightCount  int
+	deferToTickEnd bool
+	pendingPlan    *pbaReplayPlan
+}
+
+// reservePBASyncReplayLocked snapshots and reserves one standby PBA replay
+// batch under m.mu without releasing m.mu (#20609). Caller holds m.mu.
+func (m *Manager) reservePBASyncReplayLocked() (*pbaReplayPlan, bool) {
 	if m.proc == nil {
-		return
+		return nil, false
 	}
 	if m.hasActiveRGMasterLocked() {
 		m.clearStandbyPBASyncCacheLocked()
-		return
+		return nil, false
 	}
-	if m.pbaSyncImportInFlight {
-		return
+	if m.pbaSyncImportInFlight || m.pbaReplay.inFlightCount > 0 {
+		return nil, false
 	}
 	if !m.pbaSyncHasSnapshot {
 		m.pbaSyncPending = false
-		return
+		return nil, false
 	}
 	if m.lastSnapshot != nil && m.publishedSnapshot == 0 {
-		return
+		return nil, false
 	}
 	var elapsed time.Duration
 	if !m.lastPBASyncAt.IsZero() {
 		elapsed = m.nowTime().Sub(m.lastPBASyncAt)
 	}
 	m.pbaSyncSeq++
-	records := ageCachedPBALeases(m.lastPBASyncLeases, elapsed)
-	if _, err := m.sendPBASyncImportLocked(records); err != nil {
-		m.pbaSyncPending = true
+	plan := &pbaReplayPlan{
+		records:        ageCachedPBALeases(m.lastPBASyncLeases, elapsed),
+		startProcGen:   m.procGen,
+		startConfigGen: m.generation,
+		startSeq:       m.pbaSyncSeq,
+		controlSocket:  m.cfg.ControlSocket,
+	}
+	m.pbaSyncPending = false
+	m.pbaReplay.inFlightCount++
+	m.pbaSyncImportInFlight = true
+	return plan, true
+}
+
+// finishPBASyncReplayLocked releases the in-flight reservation unconditionally
+// (even when pbaSyncSeq advanced mid-replay) and updates retry debt (#20609).
+// Caller holds m.mu.
+func (m *Manager) finishPBASyncReplayLocked(plan *pbaReplayPlan, err error) {
+	if m.pbaReplay.inFlightCount > 0 {
+		m.pbaReplay.inFlightCount--
+	}
+	m.pbaSyncImportInFlight = m.pbaReplay.inFlightCount > 0
+	if m.hasActiveRGMasterLocked() {
+		m.clearStandbyPBASyncCacheLocked()
+		return
+	}
+	if err != nil || m.proc == nil || m.procGen != plan.startProcGen || m.generation != plan.startConfigGen || m.pbaSyncSeq != plan.startSeq || m.cfg.ControlSocket != plan.controlSocket {
+		if m.pbaSyncSeq == plan.startSeq && m.pbaSyncHasSnapshot {
+			m.pbaSyncPending = true
+		}
 		return
 	}
 	m.pbaSyncPending = false
+}
+
+// executePBASyncReplayOffLock runs a reserved standby PBA replay completely off
+// m.mu under pbaSyncMu (called by statusLoop after releasing m.mu at tick end)
+// so syncSnapshotLocked and statusLoop never drop m.mu mid-tick (#20609).
+func (m *Manager) executePBASyncReplayOffLock(plan *pbaReplayPlan) {
+	if plan == nil {
+		return
+	}
+	m.pbaSyncMu.Lock()
+	m.mu.Lock()
+	stillValid := m.proc != nil && !m.hasActiveRGMasterLocked() &&
+		m.procGen == plan.startProcGen && m.generation == plan.startConfigGen &&
+		m.pbaSyncSeq == plan.startSeq && m.cfg.ControlSocket == plan.controlSocket
+	m.mu.Unlock()
+
+	var err error
+	if stillValid {
+		_, err = m.sendPBASyncImportOffLock(plan.records, plan.startProcGen, plan.startConfigGen, plan.startSeq, plan.controlSocket)
+	} else {
+		err = errors.New("pba sync replay helper/config generation changed before send")
+	}
+	m.pbaSyncMu.Unlock()
+
+	m.mu.Lock()
+	m.finishPBASyncReplayLocked(plan, err)
+	m.mu.Unlock()
+}
+
+// replayCachedPBALeasesLocked replays the cached authoritative HA PBA lease
+// snapshot (including an authoritative empty flush, #19745) after a transient
+// RPC failure or helper respawn once the config snapshot has been published
+// (#19581). Relative durations are aged by elapsed residence time (#19746).
+//
+// #20609: when invoked from statusLoop (m.pbaReplay.deferToTickEnd == true),
+// reserves the replay plan without ever dropping m.mu so statusLoop and
+// syncSnapshotLocked retain unbroken stale-status/procGen/link-cycle fences,
+// and statusLoop executes the paged RPCs off m.mu right after unlocking.
+// Direct callers outside statusLoop execute the same off-lock paged exchange
+// under pbaSyncMu (canonical order pbaSyncMu -> m.mu) with unconditional
+// in-flight refcount release.
+// Caller holds m.mu on entry and on return.
+func (m *Manager) replayCachedPBALeasesLocked() {
+	plan, ok := m.reservePBASyncReplayLocked()
+	if !ok {
+		return
+	}
+	if m.pbaReplay.deferToTickEnd {
+		m.pbaReplay.pendingPlan = plan
+		return
+	}
+	m.mu.Unlock()
+
+	m.pbaSyncMu.Lock()
+	m.mu.Lock()
+	stillValid := m.proc != nil && !m.hasActiveRGMasterLocked() &&
+		m.procGen == plan.startProcGen && m.generation == plan.startConfigGen &&
+		m.pbaSyncSeq == plan.startSeq && m.cfg.ControlSocket == plan.controlSocket
+	m.mu.Unlock()
+
+	var err error
+	if stillValid {
+		if len(plan.records) == 0 {
+			_, err = m.requestDetailedAtSocket(ControlRequest{
+				Type:                 "pba_sync_import",
+				SuppressStatus:       true,
+				PBASyncSnapshotBegin: true,
+				PBASyncSnapshotEnd:   true,
+			}, plan.controlSocket)
+		} else {
+			for start := 0; start < len(plan.records); start += pbaSyncImportBatchSize {
+				if start > 0 {
+					m.mu.Lock()
+					pageValid := m.proc != nil && !m.hasActiveRGMasterLocked() &&
+						m.procGen == plan.startProcGen && m.generation == plan.startConfigGen &&
+						m.pbaSyncSeq == plan.startSeq && m.cfg.ControlSocket == plan.controlSocket
+					m.mu.Unlock()
+					if !pageValid {
+						err = errors.New("pba sync replay helper/config generation changed mid-batch")
+						break
+					}
+				}
+				end := start + pbaSyncImportBatchSize
+				if end > len(plan.records) {
+					end = len(plan.records)
+				}
+				_, err = m.requestDetailedAtSocket(ControlRequest{
+					Type:                 "pba_sync_import",
+					SuppressStatus:       true,
+					PBASyncImport:        plan.records[start:end],
+					PBASyncSnapshotBegin: start == 0,
+					PBASyncSnapshotEnd:   end == len(plan.records),
+				}, plan.controlSocket)
+				if err != nil {
+					break
+				}
+			}
+		}
+	} else {
+		err = errors.New("pba sync replay helper/config generation changed before send")
+	}
+	m.pbaSyncMu.Unlock()
+
+	m.mu.Lock()
+	m.finishPBASyncReplayLocked(plan, err)
 }
 
 // DrainNATLogs drains buffered RFC 8158 CGNAT attribution events from

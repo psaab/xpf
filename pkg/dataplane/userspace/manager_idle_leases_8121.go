@@ -1,6 +1,7 @@
 package userspace
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -259,6 +260,9 @@ func (m *Manager) exportIdleLeasesLocked() ([]IdleLeaseWire, error) {
 // sender origin/generation. Both are captured under m.mu so a clear cannot
 // stamp a pre-clear lease snapshot with its post-clear generation.
 func (m *Manager) ExportPersistentNatLeaseBatch() (PersistentNatLeaseBatch, error) {
+	m.persistentNatImportMu.Lock()
+	defer m.persistentNatImportMu.Unlock()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.loadPersistentNatLeaseGenerationLocked(); err != nil {
@@ -305,18 +309,40 @@ func (m *Manager) ImportPersistentNatLeaseBatch(batch PersistentNatLeaseBatch) e
 				ErrPersistentNatLeaseScopeProtocolIncompatible, i, err)
 		}
 	}
+	// #20786: plan and single-encode bounded chunks from immutable inputs
+	// BEFORE taking m.mu so large imports never hold Manager.mu across
+	// json.Marshal or double-encode every lease.
+	var planned []plannedIdleLeaseChunk
+	if len(batch.Leases) > 0 {
+		if m.idleLeasePlanHook != nil {
+			m.idleLeasePlanHook()
+		}
+		var err error
+		planned, err = planIdleLeaseImportChunks20786(batch.Leases, true, idleLeaseImportChunkBudget)
+		if err != nil {
+			slog.Warn("userspace: failed to plan persistent-NAT idle lease import",
+				"leases", len(batch.Leases), "err", err)
+			return err
+		}
+	}
+
+	m.persistentNatImportMu.Lock()
+	defer m.persistentNatImportMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if err := m.loadPersistentNatLeaseGenerationLocked(); err != nil {
+		m.mu.Unlock()
 		return err
 	}
 	state := clonePersistentNatLeaseGenerationState11486(m.persistentNatLeaseGeneration)
 	if batch.OriginID == state.OriginID {
+		m.mu.Unlock()
 		return errors.New("refusing persistent-NAT lease batch from local origin")
 	}
 	now := m.persistentNatLeaseNowLocked()
 	if m.prunePersistentNatLocalClearFencesLocked(state, now) {
 		if err := m.storePersistentNatLeaseGenerationLocked(state); err != nil {
+			m.mu.Unlock()
 			return err
 		}
 	}
@@ -334,6 +360,7 @@ func (m *Manager) ImportPersistentNatLeaseBatch(batch PersistentNatLeaseBatch) e
 				"issue", "#13909")
 			m.persistentNatLocalClearDropLoggedAt[batch.OriginID] = now
 		}
+		m.mu.Unlock()
 		return nil
 	}
 	if generation, ok := state.RemoteGenerations[batch.OriginID]; ok && batch.Generation < generation {
@@ -352,19 +379,11 @@ func (m *Manager) ImportPersistentNatLeaseBatch(batch PersistentNatLeaseBatch) e
 				"issue", "#14580")
 			m.persistentNatStaleDropLoggedAt[batch.OriginID] = now
 		}
+		m.mu.Unlock()
 		return nil
 	}
 	generation, known := state.RemoteGenerations[batch.OriginID]
 	if known && batch.Generation > generation {
-		// #14963: mirror the #14580 jump bound that ClearPersistentNATLeases-
-		// WithGeneration applies to forwarded clears. Without it, one forged
-		// or corrupted batch at MaxUint64 advanced the durable watermark
-		// straight to MaxUint64: the importer cleared every local lease and
-		// persisted the poisoned high-water mark, every genuine batch below
-		// it was then dropped as stale indefinitely, and the poison survived
-		// restart. An UNSEEN origin's first batch is accepted at any
-		// generation — there is no watermark to jump from, and rejecting it
-		// would break first contact with a long-lived peer.
 		if batch.Generation-generation > maxPersistentNatGenerationJump14580 {
 			persistentNatGenerationJumpsRejected.Add(1)
 			slog.Warn("persistent-NAT lease batch generation jump refused",
@@ -372,26 +391,18 @@ func (m *Manager) ImportPersistentNatLeaseBatch(batch PersistentNatLeaseBatch) e
 				"watermark", generation, "max_jump", maxPersistentNatGenerationJump14580,
 				"jumps_rejected_total", persistentNatGenerationJumpsRejected.Load(),
 				"issue", "#14963")
+			m.mu.Unlock()
 			return fmt.Errorf("persistent-NAT lease batch generation %d jumps implausibly from observed %d", batch.Generation, generation)
 		}
 	} else if !known && len(state.RemoteGenerations) >= maxPersistentNatGenerationPeers11486 {
-		// #14963/#16417: mirror the #11486 peer-count cap that the
-		// forwarded-clear path applies. Without it, batch imports grew
-		// RemoteGenerations without bound, and a state file already holding
-		// more than maxPersistentNatGenerationPeers11486 peers then failed
-		// the loader peer-limit check on every restart, bricking
-		// persistent-NAT lease export/import. The cap applies to every
-		// unseen origin, generation 0 included: the gen-0 arm below still
-		// persists a new RemoteGenerations key, so exempting it let 17+
-		// gen-0 origins write a state file the loader rejects on restart.
-		// Gen-0 first contact keeps its no-clear-barrier semantics for
-		// origins within the cap; it is not uncapped.
+		m.mu.Unlock()
 		return errors.New("persistent-NAT lease generation peer limit reached")
 	}
 	if !known && batch.Generation == 0 {
 		state = clonePersistentNatLeaseGenerationState11486(state)
 		state.RemoteGenerations[batch.OriginID] = 0
 		if err := m.storePersistentNatLeaseGenerationLocked(state); err != nil {
+			m.mu.Unlock()
 			return err
 		}
 	} else if !known || batch.Generation > generation {
@@ -401,19 +412,32 @@ func (m *Manager) ImportPersistentNatLeaseBatch(batch PersistentNatLeaseBatch) e
 		delete(state.LocalClearRemoteGenerations, batch.OriginID)
 		delete(state.LocalClearRemoteGenerationEnds, batch.OriginID)
 		if err := m.storePersistentNatLeaseGenerationLocked(state); err != nil {
+			m.mu.Unlock()
 			return err
 		}
 	}
 	if err := m.finishPendingPersistentNatClearLocked(); err != nil {
+		m.mu.Unlock()
 		return err
 	}
-	if len(batch.Leases) == 0 {
+	if len(planned) == 0 {
+		m.mu.Unlock()
 		return nil
 	}
 	if err := m.ensurePersistentNatLeasePermissionProtocolLocked(); err != nil {
+		m.mu.Unlock()
 		return err
 	}
-	return m.sendImportIdleLeasesChunkedLocked(batch.Leases, true)
+	if m.controlLockedTransportHook == nil && m.proc == nil {
+		m.mu.Unlock()
+		return errors.New("userspace dataplane helper not running")
+	}
+	startProcGen := m.procGen
+	controlSocket := m.cfg.ControlSocket
+	hasTransportHook := m.controlLockedTransportHook != nil
+	m.mu.Unlock()
+
+	return m.sendPlannedIdleLeaseChunksOffLock(planned, len(batch.Leases), true, startProcGen, controlSocket, hasTransportHook, batch.OriginID, batch.Generation)
 }
 
 // prunePersistentNatLocalClearFencesLocked drops fences that have reached
@@ -440,6 +464,9 @@ func (m *Manager) ImportIdleLeases(leases []IdleLeaseWire) error {
 	if len(leases) == 0 {
 		return nil
 	}
+	m.persistentNatImportMu.Lock()
+	defer m.persistentNatImportMu.Unlock()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.importIdleLeasesLocked(leases)
@@ -464,36 +491,48 @@ func (m *Manager) importIdleLeasesLocked(leases []IdleLeaseWire) error {
 	return m.sendImportIdleLeasesChunkedLocked(leases, false)
 }
 
-// splitIdleLeaseImportChunks20199 partitions leases into contiguous slices
-// whose JSON ControlRequest fits within budget (never exceeding
-// MaxControlRequestBytes). Because `import_idle_leases` is strictly additive
-// on the helper side (clears happen via a separate verb before the chunks),
-// splitting preserves generation-barrier semantics and reconstructs the entire
-// batch without dropping leases (#20199).
-func splitIdleLeaseImportChunks20199(leases []IdleLeaseWire, clearGenValidated bool, budget int) ([][]IdleLeaseWire, error) {
+type plannedIdleLeaseChunk struct {
+	leases []IdleLeaseWire
+	body   []byte
+}
+
+// planIdleLeaseImportChunks20786 serializes each IdleLeaseWire ONCE and
+// assembles bounded JSON ControlRequest bodies ready for direct socket
+// transmission without double json.Marshal (#20199, #20786).
+func planIdleLeaseImportChunks20786(leases []IdleLeaseWire, clearGenValidated bool, budget int) ([]plannedIdleLeaseChunk, error) {
 	if len(leases) == 0 {
 		return nil, nil
 	}
 	if budget <= 0 || budget > MaxControlRequestBytes {
 		budget = MaxControlRequestBytes
 	}
-	// Envelope overhead for ControlRequest without leases, plus `"idle_leases":[]`
-	// and a small margin for trailing newline / framing.
-	baseReq := ControlRequest{
-		Type:                     "import_idle_leases",
-		SuppressStatus:           true,
-		ClearGenerationValidated: clearGenValidated,
+	var prefix []byte
+	if clearGenValidated {
+		prefix = []byte(`{"type":"import_idle_leases","suppress_status":true,"clear_generation_validated":true,"idle_leases":[`)
+	} else {
+		prefix = []byte(`{"type":"import_idle_leases","suppress_status":true,"idle_leases":[`)
 	}
-	envBody, err := marshalControlRequest(&baseReq)
-	if err != nil {
-		return nil, fmt.Errorf("marshal import_idle_leases envelope: %w", err)
-	}
-	const listKeyOverhead = len(`,"idle_leases":[]`) + 32
-	envBytes := len(envBody) + listKeyOverhead
+	suffix := []byte(`]}`)
+	envBytes := len(prefix) + len(suffix)
 
-	var chunks [][]IdleLeaseWire
+	var chunks []plannedIdleLeaseChunk
+	var buf bytes.Buffer
 	start := 0
-	curBytes := envBytes
+	flush := func(end int) {
+		if end <= start {
+			return
+		}
+		buf.Write(suffix)
+		body := make([]byte, buf.Len())
+		copy(body, buf.Bytes())
+		chunks = append(chunks, plannedIdleLeaseChunk{
+			leases: leases[start:end],
+			body:   body,
+		})
+		buf.Reset()
+		start = end
+	}
+
 	for i := range leases {
 		item, err := json.Marshal(&leases[i])
 		if err != nil {
@@ -508,40 +547,101 @@ func splitIdleLeaseImportChunks20199(leases []IdleLeaseWire, clearGenValidated b
 				cause: errControlRequestTooLarge,
 			}
 		}
-		addBytes := itemBytes
-		if i > start {
-			addBytes++ // JSON array comma separator
-		}
-		if i > start && curBytes+addBytes > budget {
-			chunks = append(chunks, leases[start:i])
-			start = i
-			curBytes = envBytes + itemBytes
+		if buf.Len() == 0 {
+			buf.Write(prefix)
+			buf.Write(item)
 			continue
 		}
-		curBytes += addBytes
+		// Existing chunk has at least one item; check if adding "," + item + suffix exceeds budget.
+		if buf.Len()+1+itemBytes+len(suffix) > budget {
+			flush(i)
+			buf.Write(prefix)
+			buf.Write(item)
+			continue
+		}
+		buf.WriteByte(',')
+		buf.Write(item)
 	}
-	if start < len(leases) {
-		chunks = append(chunks, leases[start:])
-	}
+	flush(len(leases))
 	return chunks, nil
 }
 
+// splitIdleLeaseImportChunks20199 partitions leases into contiguous slices
+// whose JSON ControlRequest fits within budget (never exceeding
+// MaxControlRequestBytes) (#20199).
+func splitIdleLeaseImportChunks20199(leases []IdleLeaseWire, clearGenValidated bool, budget int) ([][]IdleLeaseWire, error) {
+	planned, err := planIdleLeaseImportChunks20786(leases, clearGenValidated, budget)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]IdleLeaseWire, len(planned))
+	for i := range planned {
+		out[i] = planned[i].leases
+	}
+	return out, nil
+}
+
+func (m *Manager) sendPlannedIdleLeaseChunksOffLock(
+	chunks []plannedIdleLeaseChunk,
+	totalLeases int,
+	clearGenValidated bool,
+	startProcGen uint64,
+	controlSocket string,
+	hasTransportHook bool,
+	originID string,
+	batchGen uint64,
+) error {
+	for idx, chunk := range chunks {
+		if idx > 0 {
+			m.mu.Lock()
+			valid := (hasTransportHook || m.proc != nil) &&
+				m.procGen == startProcGen && m.cfg.ControlSocket == controlSocket
+			if valid && originID != "" {
+				if cur, ok := m.persistentNatLeaseGeneration.RemoteGenerations[originID]; ok && batchGen < cur {
+					valid = false
+				}
+				if clearGen, cleared := m.persistentNatLeaseGeneration.LocalClearRemoteGenerations[originID]; cleared && batchGen <= clearGen {
+					valid = false
+				}
+			}
+			m.mu.Unlock()
+			if !valid {
+				return errors.New("persistent-NAT idle lease import helper/generation changed mid-batch")
+			}
+		}
+		_, err := m.requestDetailedAtSocket(ControlRequest{
+			Type:                     "import_idle_leases",
+			SuppressStatus:           true,
+			IdleLeases:               chunk.leases,
+			ClearGenerationValidated: clearGenValidated,
+		}, controlSocket, chunk.body)
+		if err != nil {
+			slog.Warn("userspace: persistent-NAT idle lease import chunk failed",
+				"chunk", idx+1, "chunks", len(chunks), "chunk_leases", len(chunk.leases),
+				"total_leases", totalLeases, "err", err)
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *Manager) sendImportIdleLeasesChunkedLocked(leases []IdleLeaseWire, clearGenValidated bool) error {
-	chunks, err := splitIdleLeaseImportChunks20199(leases, clearGenValidated, idleLeaseImportChunkBudget)
+	chunks, err := planIdleLeaseImportChunks20786(leases, clearGenValidated, idleLeaseImportChunkBudget)
 	if err != nil {
 		slog.Warn("userspace: failed to chunk persistent-NAT idle lease import",
 			"leases", len(leases), "err", err)
 		return err
 	}
 	for idx, chunk := range chunks {
-		if _, err := m.requestDetailedLocked(ControlRequest{
+		_, err := m.requestDetailedAtSocket(ControlRequest{
 			Type:                     "import_idle_leases",
 			SuppressStatus:           true,
-			IdleLeases:               chunk,
+			IdleLeases:               chunk.leases,
 			ClearGenerationValidated: clearGenValidated,
-		}); err != nil {
+		}, m.cfg.ControlSocket, chunk.body)
+		if err != nil {
 			slog.Warn("userspace: persistent-NAT idle lease import chunk failed",
-				"chunk", idx+1, "chunks", len(chunks), "chunk_leases", len(chunk),
+				"chunk", idx+1, "chunks", len(chunks), "chunk_leases", len(chunk.leases),
 				"total_leases", len(leases), "err", err)
 			return err
 		}
@@ -637,6 +737,13 @@ func (m *Manager) ClearPersistentNATLeases() (uint64, error) {
 // The pending marker is fsynced before the helper mutation; retries complete
 // that clear before any leases can be exported or imported.
 func (m *Manager) ClearPersistentNATLeasesWithGeneration(peerOrigin string, peerGeneration uint64) (uint64, string, uint64, error) {
+	// #20786: serialize clear barriers against off-lock chunked
+	// ImportPersistentNatLeaseBatch so a clear can never finish ahead of an
+	// in-flight import whose remaining chunks would resurrect revoked leases.
+	// Canonical lock order: persistentNatImportMu -> m.mu.
+	m.persistentNatImportMu.Lock()
+	defer m.persistentNatImportMu.Unlock()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.proc == nil {

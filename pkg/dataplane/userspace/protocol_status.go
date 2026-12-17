@@ -997,7 +997,11 @@ type ProcessStatus struct {
 	// xpf_userspace_ipsec_inner_worker_retired_total, and
 	// xpf_userspace_ipsec_inner_worker_orphan_reaped_total. Omitempty for
 	// wire compat with older helpers (defaults to 0).
-	IpsecInnerWorkerQueueFullTotal  uint64 `json:"ipsec_inner_worker_queue_full_total,omitempty"`
+	IpsecInnerWorkerQueueFullTotal uint64 `json:"ipsec_inner_worker_queue_full_total,omitempty"`
+	// #20733: Rust separates contended try_lock refusals (busy) from queue-depth
+	// exhaustion (full) on the status wire since #15151. Decode busy alongside
+	// full so contention-only intervals are visible rather than silently dropped.
+	IpsecInnerWorkerQueueBusyTotal  uint64 `json:"ipsec_inner_worker_queue_busy_total,omitempty"`
 	IpsecInnerVerdictQueueFullTotal uint64 `json:"ipsec_inner_verdict_queue_full_total,omitempty"`
 	// Retired (#17295): production verdict `post` blocks on contention; kept on
 	// the JSON status wire for rolling-upgrade skew compatibility (always 0, no

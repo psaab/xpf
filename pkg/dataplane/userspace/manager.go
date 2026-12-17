@@ -235,9 +235,15 @@ type Manager struct {
 	// with an active off-lock multi-batch import (#20161).
 	pbaSyncSeq            uint64
 	pbaSyncImportInFlight bool
+	pbaReplay             pbaReplayRuntimeState
 	// pbaSyncMu serializes multi-page PBA export/import sequences without
 	// holding m.mu across control-socket round trips (#20161).
 	pbaSyncMu sync.Mutex
+	// persistentNatImportMu serializes generation validation, single clear
+	// barriers, and off-lock chunked idle-lease imports (#20786). Canonical
+	// lock order: persistentNatImportMu -> m.mu.
+	persistentNatImportMu sync.Mutex
+	idleLeasePlanHook     func() // test seam invoked during off-lock chunk planning (#20786)
 	// natLogInterimMu serializes multi-page `nat_log_interim` walks across the
 	// helper's single snapshot slot without holding m.mu across exporter I/O (#19749).
 	natLogInterimMu sync.Mutex
@@ -900,6 +906,7 @@ type Manager struct {
 	// unknown-verb suppression per helper procGen. Guarded by mu.
 	standbyNeighbors               []NeighborSnapshot
 	standbyNeighborRGIDs           []int
+	standbyNeighborsByRG           map[int]standbyNeighborRGCache // per-RG replay cache (#20761)
 	standbyNeighborsValid          bool
 	standbyNeighborsReceivedAt     time.Time
 	standbyNeighborsCacheSeq       uint64

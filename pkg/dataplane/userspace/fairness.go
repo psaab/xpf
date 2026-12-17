@@ -152,20 +152,12 @@ func summarizeCoSFairnessRSSDistribution(
 	var activeWorkers uint64
 	var minWorkerFlows uint32
 	var maxWorkerFlows uint32
-	var weightedMean float64
-	var weightedM2 float64
+	nonZero := make([]uint32, 0, len(distribution))
 	for _, active := range distribution {
 		if active == 0 {
 			continue
 		}
-		weight := float64(active)
-		value := 1.0 / weight
-		oldTotal := float64(totalActiveFlows)
-		newTotal := oldTotal + weight
-		delta := value - weightedMean
-		weightedMean += (weight / newTotal) * delta
-		weightedM2 += weight * delta * (value - weightedMean)
-
+		nonZero = append(nonZero, active)
 		totalActiveFlows += uint64(active)
 		activeWorkers++
 		if minWorkerFlows == 0 || active < minWorkerFlows {
@@ -176,10 +168,25 @@ func summarizeCoSFairnessRSSDistribution(
 		}
 	}
 	cstruct := 0.0
-	if totalActiveFlows > 0 && weightedMean > 0 {
-		variance := weightedM2 / float64(totalActiveFlows)
-		if variance > 0 {
-			cstruct = math.Sqrt(variance) / weightedMean
+	// #20803: compute Cstruct in canonical sorted-count order using the exact
+	// algebraic identity for weights w_i=n_i and values v_i=1/n_i (mean=K/N):
+	//   Cstruct^2 = (1 / (K^2 * N)) * sum((N - K*n_i)^2 / n_i).
+	// Sorting nonZero guarantees permutation invariance across worker IDs and
+	// eliminates incremental Welford ULP drift on inclusive threshold boundaries
+	// (e.g. [179, 716] and [716, 179] both produce exact 0.75).
+	if totalActiveFlows > 0 && activeWorkers > 1 {
+		sort.Slice(nonZero, func(i, j int) bool { return nonZero[i] < nonZero[j] })
+		nFloat := float64(totalActiveFlows)
+		kFloat := float64(activeWorkers)
+		var sumScaled float64
+		for _, active := range nonZero {
+			af := float64(active)
+			diff := nFloat - kFloat*af
+			sumScaled += (diff * diff) / af
+		}
+		cstructSq := sumScaled / (kFloat * kFloat * nFloat)
+		if cstructSq > 0 {
+			cstruct = math.Sqrt(cstructSq)
 		}
 	}
 	maxWorkerFlowShare := 0.0

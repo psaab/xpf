@@ -29,7 +29,7 @@ func TestGeoIPOverCapDoesNotPoisonRetainedTableOrBlockCompile19986(t *testing.T)
 	}
 
 	prevCap := geoIPControlRequestCap
-	geoIPControlRequestCap = 1024
+	geoIPControlRequestCap = 7000
 	t.Cleanup(func() { geoIPControlRequestCap = prevCap })
 
 	cfg := &config.Config{
@@ -116,8 +116,8 @@ func TestGeoIPOverCapDoesNotPoisonRetainedTableOrBlockCompile19986(t *testing.T)
 	m.lastSnapshot.ContentDigest = "digest-after-good"
 	m.mu.Unlock()
 
-	// Step 2: Attempt an oversized Gen 2 GeoIP table (> 1024 bytes).
-	hugeEntries := make([]geoip.CountryPrefixEntry, 60)
+	// Step 2: Attempt an oversized Gen 2 GeoIP table (> 7000 bytes).
+	hugeEntries := make([]geoip.CountryPrefixEntry, 200)
 	for i := range hugeEntries {
 		hugeEntries[i] = geoip.CountryPrefixEntry{
 			Prefix:  fmt.Sprintf("10.%d.%d.0/24", i/256, i%256),

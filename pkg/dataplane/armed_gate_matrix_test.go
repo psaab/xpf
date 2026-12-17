@@ -162,15 +162,16 @@ var managerMethodClasses = map[string]string{
 	// m.mu-protected floodCounterOffsets map from the caller's rows (nil on an
 	// empty set) and returns; it touches neither m.maps nor m.programs, so its
 	// behaviour is identical fresh, armed, and retained.
-	"ReplaceFloodCounterOffsets": "catG",
-	"ClearFloodCounterOffsets":   "catG",
-	"ReadNATRuleCounter":         "catG",
-	"SetNATRuleCounterOffset":    "catG",
-	"ClearNATRuleCounterOffsets": "catG",
-	"IsLoaded":                   "catG", // the gate read itself
-	"GetPersistentNAT":           "catG",
-	"XDPLinks":                   "catG",
-	"TCLinks":                    "catG",
+	"ReplaceFloodCounterOffsets":   "catG",
+	"ClearFloodCounterOffsets":     "catG",
+	"ReadNATRuleCounter":           "catG",
+	"SetNATRuleCounterOffset":      "catG",
+	"ReplaceNATRuleCounterOffsets": "catG",
+	"ClearNATRuleCounterOffsets":   "catG",
+	"IsLoaded":                     "catG", // the gate read itself
+	"GetPersistentNAT":             "catG",
+	"XDPLinks":                     "catG",
+	"TCLinks":                      "catG",
 	// #6740: the guarded siblings of XDPLinks/TCLinks — pure reads of link
 	// membership under m.mu, same class as the accessors they replace on the
 	// 1 Hz status path. SetLinkForTest is a test seam (see its doc comment) and
@@ -259,8 +260,8 @@ func TestManager_PreArmMethodMatrix(t *testing.T) {
 			}
 		}
 	}
-	if len(inventory) != 147 {
-		t.Fatalf("exported *Manager method inventory = %d, want 147", len(inventory))
+	if len(inventory) != 148 {
+		t.Fatalf("exported *Manager method inventory = %d, want 148", len(inventory))
 	}
 	for name := range inventory {
 		if _, ok := managerMethodClasses[name]; !ok {

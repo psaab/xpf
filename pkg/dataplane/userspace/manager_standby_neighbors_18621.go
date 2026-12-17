@@ -16,7 +16,18 @@ const (
 	// (90s). Cached entries older than this are evicted instead of replayed on
 	// apply_snapshot / helper restart.
 	standbyNeighborsMaxAge = 90 * time.Second
+
+	// maxStandbyNeighborCachedRGs bounds per-RG cache growth.
+	maxStandbyNeighborCachedRGs = 256
 )
+
+type standbyNeighborRGCache struct {
+	neighbors  []NeighborSnapshot
+	receivedAt time.Time
+	sent       bool
+	sentGen    uint64
+	sentAt     time.Time
+}
 
 func (m *Manager) standbyNow() time.Time {
 	if m != nil && m.standbyNeighborsNow != nil {
@@ -25,18 +36,94 @@ func (m *Manager) standbyNow() time.Time {
 	return time.Now()
 }
 
+// partitionStandbyNeighborsByRGLocked groups normalized neighbor snapshots by
+// their owning standby RG ID so partial refreshes only supersede the RGs
+// present in the incoming update while preserving omitted still-fresh RGs for
+// helper restart replay (#20761). Caller holds m.mu.
+func (m *Manager) partitionStandbyNeighborsByRGLocked(
+	normRGs []int,
+	normNeighbors []NeighborSnapshot,
+) map[int][]NeighborSnapshot {
+	out := make(map[int][]NeighborSnapshot, len(normRGs))
+	for _, rg := range normRGs {
+		out[rg] = nil
+	}
+	if len(normNeighbors) == 0 || len(normRGs) == 0 {
+		return out
+	}
+	if len(normRGs) == 1 {
+		out[normRGs[0]] = append([]NeighborSnapshot(nil), normNeighbors...)
+		return out
+	}
+	var ifindexToRG map[int]int
+	if m.lastSnapshot != nil && len(m.lastSnapshot.Interfaces) > 0 {
+		ifindexToRG = make(map[int]int, len(m.lastSnapshot.Interfaces))
+		for _, ifc := range m.lastSnapshot.Interfaces {
+			if ifc.Ifindex > 0 && ifc.RedundancyGroup > 0 {
+				ifindexToRG[ifc.Ifindex] = ifc.RedundancyGroup
+			}
+		}
+	}
+	for _, n := range normNeighbors {
+		if rg, ok := ifindexToRG[n.Ifindex]; ok {
+			if _, present := out[rg]; present {
+				out[rg] = append(out[rg], n)
+				continue
+			}
+		}
+		// Unmapped ifindex (e.g. unit fixture without lastSnapshot): attach to
+		// the lowest named RG in this update so replay still carries it.
+		out[normRGs[0]] = append(out[normRGs[0]], n)
+	}
+	return out
+}
+
+// rebuildFlatStandbyNeighborsLocked refreshes the legacy flat slice views and
+// standbyNeighborsValid from the per-RG cache after pruning expired RGs.
+// Caller holds m.mu.
+func (m *Manager) rebuildFlatStandbyNeighborsLocked(now time.Time) {
+	if len(m.standbyNeighborsByRG) == 0 {
+		m.standbyNeighborRGIDs = nil
+		m.standbyNeighbors = nil
+		m.standbyNeighborsValid = false
+		m.standbyNeighborsReceivedAt = time.Time{}
+		return
+	}
+	var rgs []int
+	var neighbors []NeighborSnapshot
+	var newest time.Time
+	for rg, entry := range m.standbyNeighborsByRG {
+		if entry.receivedAt.IsZero() || now.Sub(entry.receivedAt) >= standbyNeighborsMaxAge {
+			delete(m.standbyNeighborsByRG, rg)
+			continue
+		}
+		rgs = append(rgs, rg)
+		neighbors = append(neighbors, entry.neighbors...)
+		if entry.receivedAt.After(newest) {
+			newest = entry.receivedAt
+		}
+	}
+	if len(rgs) == 0 {
+		m.standbyNeighborRGIDs = nil
+		m.standbyNeighbors = nil
+		m.standbyNeighborsValid = false
+		m.standbyNeighborsReceivedAt = time.Time{}
+		return
+	}
+	sort.Ints(rgs)
+	m.standbyNeighborRGIDs = rgs
+	m.standbyNeighbors = normalizeStandbyNeighbors(neighbors)
+	m.standbyNeighborsValid = true
+	m.standbyNeighborsReceivedAt = newest
+}
+
 // SyncStandbyNeighbors pushes the latest peer-synced RETH neighbor hints for
-// standby redundancy groups to the userspace helper (#18621).
+// standby redundancy groups to the userspace helper (#18621, #20761).
 //
-// The normalized set is cached on Manager with its receipt timestamp so it is
-// replayed automatically after a helper apply_snapshot or restart while fresh
-// (< standbyNeighborsMaxAge). Identical sets for the current helper generation
-// are deduplicated only within standbyNeighborsRefreshInterval (25s) so 30s
-// periodic reconciles continue refreshing Rust's 90s PEER_SYNCED TTL.
-// Control-socket IPC runs off m.mu so a slow helper never stalls Compile or HA
-// state transitions. If the running helper predates #18621 and returns
-// "unknown request type", the unsupported state is latched for the current
-// helper procGen and nil is returned so rolling upgrades degrade cleanly.
+// Each named RG's complete entry set and observation time are cached per RG on
+// Manager so a partial refresh omitting another RG preserves that omitted RG
+// for helper-restart replay until its own 90s TTL expires or an explicit clear
+// supersedes it.
 func (m *Manager) SyncStandbyNeighbors(rgIDs []int, neighbors []NeighborSnapshot) error {
 	if m == nil {
 		return nil
@@ -45,28 +132,77 @@ func (m *Manager) SyncStandbyNeighbors(rgIDs []int, neighbors []NeighborSnapshot
 	normNeighbors := normalizeStandbyNeighbors(neighbors)
 
 	m.mu.Lock()
+	byRG := m.partitionStandbyNeighborsByRGLocked(normRGs, normNeighbors)
+	m.mu.Unlock()
+	return m.SyncStandbyNeighborsByRG(byRG)
+}
+
+// SyncStandbyNeighborsByRG pushes explicit per-RG standby neighbor sets,
+// updating only the named RGs in Manager's per-RG replay cache (#20761).
+func (m *Manager) SyncStandbyNeighborsByRG(byRG map[int][]NeighborSnapshot) error {
+	if m == nil {
+		return nil
+	}
+	normRGs := make([]int, 0, len(byRG))
+	cleanByRG := make(map[int][]NeighborSnapshot, len(byRG))
+	var combined []NeighborSnapshot
+	for rg, list := range byRG {
+		if rg <= 0 {
+			continue
+		}
+		norm := normalizeStandbyNeighbors(list)
+		normRGs = append(normRGs, rg)
+		cleanByRG[rg] = norm
+		combined = append(combined, norm...)
+	}
+	sort.Ints(normRGs)
+	normNeighbors := normalizeStandbyNeighbors(combined)
+
+	m.mu.Lock()
 	now := m.standbyNow()
-	unchanged := m.standbyNeighborsValid &&
-		standbyRGIDsEqual(m.standbyNeighborRGIDs, normRGs) &&
-		standbyNeighborsEqual(m.standbyNeighbors, normNeighbors)
+	if m.standbyNeighborsByRG == nil {
+		m.standbyNeighborsByRG = make(map[int]standbyNeighborRGCache, len(normRGs))
+	}
+	// Evict any already-expired RGs before evaluating dedup / bounds.
+	for rg, entry := range m.standbyNeighborsByRG {
+		if entry.receivedAt.IsZero() || now.Sub(entry.receivedAt) >= standbyNeighborsMaxAge {
+			delete(m.standbyNeighborsByRG, rg)
+		}
+	}
 
-	m.standbyNeighborRGIDs = normRGs
-	m.standbyNeighbors = normNeighbors
-	m.standbyNeighborsValid = true
-	m.standbyNeighborsReceivedAt = now
+	allUnchangedAndFresh := len(normRGs) > 0
+	for _, rg := range normRGs {
+		prev, exists := m.standbyNeighborsByRG[rg]
+		sameContent := exists && standbyNeighborsEqual(prev.neighbors, cleanByRG[rg])
+		if !sameContent ||
+			!prev.sent ||
+			prev.sentGen != m.procGen ||
+			prev.sentAt.IsZero() ||
+			now.Sub(prev.sentAt) >= standbyNeighborsRefreshInterval {
+			allUnchangedAndFresh = false
+		}
+		if !exists && len(m.standbyNeighborsByRG) >= maxStandbyNeighborCachedRGs {
+			continue
+		}
+		next := standbyNeighborRGCache{
+			neighbors:  cleanByRG[rg],
+			receivedAt: now,
+		}
+		if sameContent {
+			next.sent = prev.sent
+			next.sentGen = prev.sentGen
+			next.sentAt = prev.sentAt
+		}
+		m.standbyNeighborsByRG[rg] = next
+	}
+	m.rebuildFlatStandbyNeighborsLocked(now)
 
-	if unchanged &&
-		m.standbyNeighborsSent &&
-		m.standbyNeighborsSentGen == m.procGen &&
-		!m.standbyNeighborsSentAt.IsZero() &&
-		now.Sub(m.standbyNeighborsSentAt) < standbyNeighborsRefreshInterval {
+	if allUnchangedAndFresh {
 		m.mu.Unlock()
 		return nil
 	}
-	if !unchanged {
-		m.standbyNeighborsSent = false
-		m.standbyNeighborsCacheSeq++
-	}
+	m.standbyNeighborsSent = false
+	m.standbyNeighborsCacheSeq++
 
 	hook := m.controlRequestHook
 	hasProc := m.proc != nil && m.proc.Process != nil
@@ -82,8 +218,8 @@ func (m *Manager) SyncStandbyNeighbors(rgIDs []int, neighbors []NeighborSnapshot
 	req := ControlRequest{
 		Type:                 "sync_standby_neighbors",
 		SuppressStatus:       true,
-		StandbyNeighbors:     append([]NeighborSnapshot(nil), m.standbyNeighbors...),
-		StandbyNeighborRGIDs: append([]int(nil), m.standbyNeighborRGIDs...),
+		StandbyNeighbors:     append([]NeighborSnapshot(nil), normNeighbors...),
+		StandbyNeighborRGIDs: append([]int(nil), normRGs...),
 	}
 	m.mu.Unlock()
 
@@ -104,9 +240,18 @@ func (m *Manager) SyncStandbyNeighbors(rgIDs []int, neighbors []NeighborSnapshot
 		return err
 	}
 	if m.procGen == procGen && m.standbyNeighborsValid && m.standbyNeighborsCacheSeq == cacheSeq {
+		sentAt := m.standbyNow()
+		for _, rg := range normRGs {
+			if entry, ok := m.standbyNeighborsByRG[rg]; ok {
+				entry.sent = true
+				entry.sentGen = procGen
+				entry.sentAt = sentAt
+				m.standbyNeighborsByRG[rg] = entry
+			}
+		}
 		m.standbyNeighborsSent = true
 		m.standbyNeighborsSentGen = procGen
-		m.standbyNeighborsSentAt = m.standbyNow()
+		m.standbyNeighborsSentAt = sentAt
 	}
 	return nil
 }
@@ -123,19 +268,22 @@ func (m *Manager) ClearStandbyNeighbors() {
 	m.mu.Unlock()
 }
 
-// replayStandbyNeighborsLocked replays the cached peer standby neighbor set
-// after an apply_snapshot / HA-state publish so a freshly started or
-// restarted helper regains standby neighbor warmth immediately (#18621).
-// Stale cached entries (>= standbyNeighborsMaxAge) are evicted and never
-// replayed. Best-effort: failures are logged at Debug and never fail snapshot
-// apply. Caller must hold m.mu (same lock order as syncHAStateLocked ->
-// controlReqMu; SyncStandbyNeighbors never holds m.mu across controlReqMu).
+// replayStandbyNeighborsLocked replays all still-fresh cached per-RG peer
+// standby neighbor sets after an apply_snapshot / HA-state publish so a
+// freshly started or restarted helper regains standby neighbor warmth
+// immediately (#18621, #20761). Each RG expires independently at
+// standbyNeighborsMaxAge (90s). Caller must hold m.mu.
 func (m *Manager) replayStandbyNeighborsLocked() {
 	if !m.standbyNeighborsValid || !m.clusterHA {
 		return
 	}
 	now := m.standbyNow()
-	if m.standbyNeighborsReceivedAt.IsZero() || now.Sub(m.standbyNeighborsReceivedAt) >= standbyNeighborsMaxAge {
+	if len(m.standbyNeighborsByRG) > 0 {
+		m.rebuildFlatStandbyNeighborsLocked(now)
+		if !m.standbyNeighborsValid {
+			return
+		}
+	} else if m.standbyNeighborsReceivedAt.IsZero() || now.Sub(m.standbyNeighborsReceivedAt) >= standbyNeighborsMaxAge {
 		m.clearStandbyNeighborsCacheLocked()
 		return
 	}
@@ -163,9 +311,16 @@ func (m *Manager) replayStandbyNeighborsLocked() {
 		slog.Debug("userspace: standby neighbor replay after apply_snapshot failed", "err", err)
 		return
 	}
+	sentAt := m.standbyNow()
+	for rg, entry := range m.standbyNeighborsByRG {
+		entry.sent = true
+		entry.sentGen = m.procGen
+		entry.sentAt = sentAt
+		m.standbyNeighborsByRG[rg] = entry
+	}
 	m.standbyNeighborsSent = true
 	m.standbyNeighborsSentGen = m.procGen
-	m.standbyNeighborsSentAt = m.standbyNow()
+	m.standbyNeighborsSentAt = sentAt
 }
 
 // clearStandbyNeighborsCacheLocked drops cached peer standby neighbor state
@@ -174,6 +329,7 @@ func (m *Manager) replayStandbyNeighborsLocked() {
 func (m *Manager) clearStandbyNeighborsCacheLocked() {
 	m.standbyNeighbors = nil
 	m.standbyNeighborRGIDs = nil
+	m.standbyNeighborsByRG = nil
 	m.standbyNeighborsValid = false
 	m.standbyNeighborsReceivedAt = time.Time{}
 	m.standbyNeighborsSent = false

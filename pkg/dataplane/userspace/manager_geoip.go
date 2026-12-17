@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/psaab/xpf/pkg/geoip"
@@ -148,34 +149,56 @@ func (m *Manager) resetGeoIPHelperAckLocked() {
 }
 
 // preflightGeoIPUpdateSize validates that wire serializes within the
-// control-socket request cap BEFORE UpdateGeoIP replaces m.lastGeoIP (#19986).
-// Retaining an oversized table would attach it to every subsequent full
-// snapshot and fail unrelated config commits pre-dial (which cannot retain
-// the prior classifier plan and disables userspace ctrl).
-func preflightGeoIPUpdateSize(wire *GeoIPTableSnapshot) error {
-	req := ControlRequest{
-		Type:  "update_geoip",
-		GeoIP: wire,
-	}
-	body, err := marshalControlRequest(&req)
-	if err != nil {
-		return &knownUnsentError{
-			msg:   err.Error(),
-			cause: errors.Join(errControlRequestEncode, err),
-		}
-	}
+// control-socket request cap BEFORE UpdateGeoIP replaces m.lastGeoIP (#19986,
+// #20715). Retaining a table that fits update_geoip alone but pushes the
+// prepared full apply_snapshot over the same cap would poison subsequent full
+// compiles and helper restarts pre-dial.
+func preflightGeoIPUpdateSize(wire *GeoIPTableSnapshot, baseSnapshot *ConfigSnapshot) error {
 	capBytes := geoIPControlRequestCap
 	if capBytes <= 0 || capBytes > MaxControlRequestBytes {
 		capBytes = MaxControlRequestBytes
 	}
-	if len(body) > capBytes {
-		return &knownUnsentError{
-			msg: fmt.Sprintf(
-				"userspace control request %q is %d bytes, exceeding the dataplane "+
-					"control-socket limit of %d bytes; refusing oversized GeoIP table "+
-					"and retaining the previously active GeoIP table",
-				req.Type, len(body), capBytes),
-			cause: errControlRequestTooLarge,
+	checkReq := func(req *ControlRequest, label string) error {
+		body, err := marshalControlRequest(req)
+		if err != nil {
+			return &knownUnsentError{
+				msg:   err.Error(),
+				cause: errors.Join(errControlRequestEncode, err),
+			}
+		}
+		if len(body) > capBytes {
+			return &knownUnsentError{
+				msg: fmt.Sprintf(
+					"userspace control request %q is %d bytes, exceeding the dataplane "+
+						"control-socket limit of %d bytes; refusing oversized GeoIP table "+
+						"and retaining the previously active GeoIP table",
+					label, len(body), capBytes),
+				cause: errControlRequestTooLarge,
+			}
+		}
+		return nil
+	}
+	if err := checkReq(&ControlRequest{
+		Type:  "update_geoip",
+		GeoIP: wire,
+	}, "update_geoip"); err != nil {
+		return err
+	}
+	if baseSnapshot != nil {
+		combined := *baseSnapshot
+		combined.GeoIP = wire
+		// Stamp a 64-hex placeholder matching the SHA-256 content_digest
+		// emitted at publish time so preflight does not undercount by 84 bytes
+		// (#20715).
+		combined.ContentDigest = strings.Repeat("0", 64)
+		// Use a 14-byte placeholder type matching the full-snapshot verb length
+		// so the serialized envelope size is exact without adding a second
+		// apply_snapshot literal site (#9520, #20715).
+		if err := checkReq(&ControlRequest{
+			Type:     "full_snap_size",
+			Snapshot: &combined,
+		}, "combined_full_snapshot"); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -191,9 +214,22 @@ func (m *Manager) UpdateGeoIP(src *geoip.TableSnapshot) error {
 	if wire == nil {
 		wire = &GeoIPTableSnapshot{}
 	}
-	// #19986: preflight the encoded size off-lock before replacing m.lastGeoIP
-	// so an over-cap table never poisons subsequent full snapshots.
-	if err := preflightGeoIPUpdateSize(wire); err != nil {
+	// #19986/#20715: preflight both update_geoip and the combined full
+	// apply_snapshot off-lock before replacing m.lastGeoIP, re-checking the
+	// sampled snapshot generation once under m.mu before committing desired state.
+	var snapCopy *ConfigSnapshot
+	var snapGen uint64
+	var snapPtr *ConfigSnapshot
+	m.mu.Lock()
+	if m.lastSnapshot != nil {
+		cp := *m.lastSnapshot
+		snapCopy = &cp
+		snapGen = m.generation
+		snapPtr = m.lastSnapshot
+	}
+	m.mu.Unlock()
+
+	if err := preflightGeoIPUpdateSize(wire, snapCopy); err != nil {
 		slog.Warn("userspace: rejecting oversized geoip table update; retaining previous table",
 			"generation", wire.Generation, "err", err)
 		return err
@@ -204,6 +240,16 @@ func (m *Manager) UpdateGeoIP(src *geoip.TableSnapshot) error {
 	// reload can never overwrite or resurrect a newer GeoIP table.
 	if wire.Generation != 0 && wire.Generation < m.geoIPDesiredGen {
 		return nil
+	}
+	// #20715: if m.lastSnapshot changed while preflight ran off-lock, re-check
+	// against the live prepared snapshot before mutating m.lastGeoIP.
+	if m.lastSnapshot != nil && (m.lastSnapshot != snapPtr || m.generation != snapGen) {
+		liveCopy := *m.lastSnapshot
+		if err := preflightGeoIPUpdateSize(wire, &liveCopy); err != nil {
+			slog.Warn("userspace: rejecting oversized geoip table update after snapshot change; retaining previous table",
+				"generation", wire.Generation, "err", err)
+			return err
+		}
 	}
 	prevGeoIP := m.lastGeoIP
 	prevDesiredGen := m.geoIPDesiredGen

@@ -378,7 +378,9 @@ func (m *Manager) syncSnapshotLocked() error {
 	freshHelperPublish := m.publishedSnapshot == 0
 	m.publishedSnapshot = m.lastSnapshot.Generation
 	m.noteSnapshotGeoIPAckedLocked(publishSnap.GeoIP)
-	m.replayPendingForwardingGroupsLocked()
+	// #20912: forwarding-group post-snapshot replay is owned solely by
+	// runPostSnapshotReplaysLocked() below so a failed RPC is attempted once
+	// per snapshot completion rather than retried twice immediately.
 	m.publishXSKLivenessProvenLocked()
 	m.publishedPlanKey = snapshotBindingPlanKey(&publishSnap)
 	// #2079: deferred full apply_snapshot succeeded — record applied.
@@ -406,10 +408,11 @@ func (m *Manager) syncSnapshotLocked() error {
 	// peer session-inventory bulk sync.
 	m.armPendingHAStateReplayLocked(retryDebtConvergence || (freshHelperPublish && !m.helperHAStatePublished && len(m.haGroups) > 0))
 
-	if err := m.applyHelperStatusLocked(&status); err != nil {
-		return fmt.Errorf("sync helper status: %w", err)
-	}
+	statusErr := m.applyHelperStatusLocked(&status)
 	m.runPostSnapshotReplaysLocked()
+	if statusErr != nil {
+		return fmt.Errorf("sync helper status: %w", statusErr)
+	}
 	// #10034: Compile's successful apply tail also replays the HA inventory.
 	// A timeout-but-landed apply_snapshot is adopted as retry debt and
 	// converges through this function, so repeat that tail here before
@@ -852,7 +855,14 @@ func (m *Manager) statusLoop(ctx context.Context, firstPassNow bool) {
 					m.maybeAutoRebindBusyBindingsLocked(time.Now(), repaired)
 					if m.lastSnapshot != nil && m.prepareDeferredPolicySnapshotLocked() {
 						haReplayAttemptedThisTick = m.clusterHA && m.snapshotRetryDebtLocked()
-						if err := m.syncSnapshotLocked(); err != nil {
+						// #20609: reserve standby PBA replay under m.mu without
+						// dropping m.mu mid-tick so stale-status, procGen, and
+						// #6871 link-cycle fences hold across lines 857-933.
+						m.pbaReplay.deferToTickEnd = true
+						syncErr := m.syncSnapshotLocked()
+						m.pbaReplay.deferToTickEnd = false
+						if syncErr != nil {
+							err := syncErr
 							// #9642: an indebted failure retries next tick. Warn
 							// on the transition and at most once a minute while
 							// the debt persists (recurring, rate-limited — a
@@ -928,7 +938,13 @@ func (m *Manager) statusLoop(ctx context.Context, firstPassNow bool) {
 				tick = ticker.C
 				ticker.Reset(interval)
 			}
+			pbaPlan := m.pbaReplay.pendingPlan
+			m.pbaReplay.pendingPlan = nil
+			m.pbaReplay.deferToTickEnd = false
 			m.mu.Unlock()
+			if pbaPlan != nil {
+				m.executePBASyncReplayOffLock(pbaPlan)
+			}
 			// #19207: observeDataMembers runs on its own dedicated
 			// memberObsLoop goroutine (started by startStatusLoopLocked) off
 			// m.mu so helper round-trip stalls and statusLoop early-continues

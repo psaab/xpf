@@ -286,7 +286,7 @@ var fixtureOnlyKeys = map[string][]string{
 	"ProcessStatus": {
 		"debug_identity_slots", "debug_live_slots", "debug_planned_bindings",
 		"debug_planned_workers", "debug_reconcile_calls", "debug_reconcile_stage",
-		"debug_worker_threads", "ipsec_inner_worker_queue_busy_total",
+		"debug_worker_threads",
 	},
 	// Rust BindingStatus carries socket/debug fields Go does not mirror.
 	"BindingStatus": {

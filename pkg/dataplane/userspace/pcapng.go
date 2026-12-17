@@ -67,12 +67,13 @@ type pcapngNameKey struct {
 // IDBs with nanosecond if_tsresol=9, and EPBs with direction flags + comments)
 // to any io.Writer (HTTP response stream, file, or tcpdump pipe).
 type PCAPNGStreamWriter struct {
-	w           io.Writer
-	snaplen     uint32
-	shbWritten  bool
-	ifaces      map[pcapngIfaceKey]uint32
-	ifaceByName map[pcapngNameKey]uint32
-	nextIface   uint32
+	w                io.Writer
+	snaplen          uint32
+	shbWritten       bool
+	ifaces           map[pcapngIfaceKey]uint32
+	ifaceByName      map[pcapngNameKey]uint32
+	deliveredByIface map[uint32]uint64 // per-ID EPB delivery totals (#20739)
+	nextIface        uint32
 }
 
 // NewPCAPNGStreamWriter creates a streaming PCAPNG writer.
@@ -81,10 +82,11 @@ func NewPCAPNGStreamWriter(w io.Writer, snaplen uint32) *PCAPNGStreamWriter {
 		snaplen = 2048
 	}
 	return &PCAPNGStreamWriter{
-		w:           w,
-		snaplen:     snaplen,
-		ifaces:      make(map[pcapngIfaceKey]uint32),
-		ifaceByName: make(map[pcapngNameKey]uint32),
+		w:                w,
+		snaplen:          snaplen,
+		ifaces:           make(map[pcapngIfaceKey]uint32),
+		ifaceByName:      make(map[pcapngNameKey]uint32),
+		deliveredByIface: make(map[uint32]uint64),
 	}
 }
 
@@ -166,7 +168,14 @@ func (pw *PCAPNGStreamWriter) WritePacket(pkt CapturePacketWire) error {
 			}
 		}
 	}
-	return pw.writeEPB(ifaceID, pkt, ifaceName, data)
+	if err := pw.writeEPB(ifaceID, pkt, ifaceName, data); err != nil {
+		return err
+	}
+	if pw.deliveredByIface == nil {
+		pw.deliveredByIface = make(map[uint32]uint64)
+	}
+	pw.deliveredByIface[ifaceID]++
+	return nil
 }
 
 // PCAPNGInterfaceStats carries cumulative capture statistics emitted in a
@@ -180,9 +189,17 @@ type PCAPNGInterfaceStats struct {
 	Comment     string // opt_comment (option 1), e.g. drain abort reason
 }
 
-// WriteInterfaceStats emits a standard PCAPNG Interface Statistics Block (ISB)
-// recording cumulative received, ring-dropped, and delivered packet counts plus
-// an optional completion/abort comment (#20051).
+// WriteInterfaceStats emits standard PCAPNG Interface Statistics Block(s)
+// recording cumulative capture statistics plus an optional completion/abort
+// comment (#20051, #20739).
+//
+// For single-interface and empty captures (nextIface <= 1), one ISB is written
+// with exact Received, Dropped, and Delivered options on stats.InterfaceID.
+// For mixed-link / multi-interface captures (nextIface > 1) where callers pass
+// session-wide totals on InterfaceID 0, one ISB is emitted per emitted
+// interface ID carrying that ID's exact delivered packet count; unattributable
+// session-wide received/dropped counts are omitted from per-ID ifrecv/ifdrop
+// options and carried in explicit aggregate comment metadata instead (#20739).
 func (pw *PCAPNGStreamWriter) WriteInterfaceStats(stats PCAPNGInterfaceStats) error {
 	if err := pw.WriteHeader(); err != nil {
 		return err
@@ -199,22 +216,53 @@ func (pw *PCAPNGStreamWriter) WriteInterfaceStats(stats PCAPNGInterfaceStats) er
 	if tsNs == 0 {
 		tsNs = uint64(time.Now().UnixNano())
 	}
+	if pw.nextIface > 1 && stats.InterfaceID == 0 {
+		aggComment := fmt.Sprintf("session_totals received=%d dropped=%d delivered=%d",
+			stats.Received, stats.Dropped, stats.Delivered)
+		if stats.Comment != "" {
+			aggComment = stats.Comment + "; " + aggComment
+		}
+		for id := uint32(0); id < pw.nextIface; id++ {
+			comment := ""
+			if id == 0 {
+				comment = aggComment
+			}
+			if err := pw.writeISBBlock(id, tsNs, pw.deliveredByIface[id], 0, 0, false, comment); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return pw.writeISBBlock(stats.InterfaceID, tsNs, stats.Delivered, stats.Received, stats.Dropped, true, stats.Comment)
+}
+
+func (pw *PCAPNGStreamWriter) writeISBBlock(
+	ifaceID uint32,
+	tsNs uint64,
+	delivered uint64,
+	received uint64,
+	dropped uint64,
+	includePerIDRecvDrop bool,
+	comment string,
+) error {
 	tsHigh := uint32(tsNs >> 32)
 	tsLow := uint32(tsNs & 0xffffffff)
 
 	var body bytes.Buffer
-	_ = binary.Write(&body, binary.LittleEndian, stats.InterfaceID)
+	_ = binary.Write(&body, binary.LittleEndian, ifaceID)
 	_ = binary.Write(&body, binary.LittleEndian, tsHigh)
 	_ = binary.Write(&body, binary.LittleEndian, tsLow)
-	if stats.Comment != "" {
-		writePCAPNGOption(&body, pcapngOptComm, []byte(stats.Comment))
+	if comment != "" {
+		writePCAPNGOption(&body, pcapngOptComm, []byte(comment))
 	}
 	var u64 [8]byte
-	binary.LittleEndian.PutUint64(u64[:], stats.Received)
-	writePCAPNGOption(&body, pcapngOptIsbIfRecv, u64[:])
-	binary.LittleEndian.PutUint64(u64[:], stats.Dropped)
-	writePCAPNGOption(&body, pcapngOptIsbIfDrop, u64[:])
-	binary.LittleEndian.PutUint64(u64[:], stats.Delivered)
+	if includePerIDRecvDrop {
+		binary.LittleEndian.PutUint64(u64[:], received)
+		writePCAPNGOption(&body, pcapngOptIsbIfRecv, u64[:])
+		binary.LittleEndian.PutUint64(u64[:], dropped)
+		writePCAPNGOption(&body, pcapngOptIsbIfDrop, u64[:])
+	}
+	binary.LittleEndian.PutUint64(u64[:], delivered)
 	writePCAPNGOption(&body, pcapngOptIsbDeliv, u64[:])
 	writePCAPNGEndOpt(&body)
 	return writePCAPNGBlock(pw.w, pcapngBlockISB, body.Bytes())

@@ -63,11 +63,12 @@ type FairnessEqualFlowWorkerEstimate struct {
 // concurrency-safe; callers must serialize calls to Update (satisfied in
 // production by xpfCollector.mu).
 type FairnessThroughputWindow struct {
-	window       time.Duration
-	maxBaselines int
-	lastUpdate   time.Time
-	prev         map[fairnessFlowCounterKey]fairnessFlowThroughputBaseline
-	queues       map[fairnessQueueKey]*fairnessQueueThroughputWindow
+	window        time.Duration
+	maxBaselines  int
+	lastUpdate    time.Time
+	prev          map[fairnessFlowCounterKey]fairnessFlowThroughputBaseline
+	queues        map[fairnessQueueKey]*fairnessQueueThroughputWindow
+	starvedTotals map[fairnessQueueKey]uint64 // monotonic per-configured-queue totals (#20643)
 }
 
 // fairnessFlowCounterKey identifies one FlowCacheEntry's monotonic
@@ -133,10 +134,11 @@ func NewFairnessThroughputWindow(window time.Duration) *FairnessThroughputWindow
 		window = defaultFairnessThroughputWindow
 	}
 	return &FairnessThroughputWindow{
-		window:       window,
-		maxBaselines: defaultFairnessThroughputMaxBaselines,
-		prev:         make(map[fairnessFlowCounterKey]fairnessFlowThroughputBaseline),
-		queues:       make(map[fairnessQueueKey]*fairnessQueueThroughputWindow),
+		window:        window,
+		maxBaselines:  defaultFairnessThroughputMaxBaselines,
+		prev:          make(map[fairnessFlowCounterKey]fairnessFlowThroughputBaseline),
+		queues:        make(map[fairnessQueueKey]*fairnessQueueThroughputWindow),
+		starvedTotals: make(map[fairnessQueueKey]uint64),
 	}
 }
 
@@ -158,6 +160,21 @@ func (w *FairnessThroughputWindow) Update(now time.Time, status ProcessStatus) [
 	}
 	if w.queues == nil {
 		w.queues = make(map[fairnessQueueKey]*fairnessQueueThroughputWindow)
+	}
+	if w.starvedTotals == nil {
+		w.starvedTotals = make(map[fairnessQueueKey]uint64)
+	}
+	configuredQueues := make(map[fairnessQueueKey]struct{})
+	for _, ifc := range status.CoSInterfaces {
+		if ifc.Ifindex <= 0 {
+			continue
+		}
+		for _, q := range ifc.Queues {
+			if q.QueueID < 0 || q.QueueID > 255 {
+				continue
+			}
+			configuredQueues[fairnessQueueKey{ifindex: ifc.Ifindex, queueID: uint8(q.QueueID)}] = struct{}{}
+		}
 	}
 
 	prevLastUpdate := w.lastUpdate
@@ -293,8 +310,24 @@ func (w *FairnessThroughputWindow) Update(now time.Time, status ProcessStatus) [
 		_, current := currentQueues[key]
 		_, hasBaseline := baselineQueues[key]
 		if !current && !hasBaseline && state.isDrained() {
+			if state.starvedTotal > w.starvedTotals[key] {
+				w.starvedTotals[key] = state.starvedTotal
+			}
 			delete(w.queues, key)
+			if _, configured := configuredQueues[key]; !configured {
+				delete(w.starvedTotals, key)
+			}
 		}
+	}
+	// Reclaim retained starvation totals for queues removed from CoSInterfaces (#20643).
+	for key := range w.starvedTotals {
+		if _, configured := configuredQueues[key]; configured {
+			continue
+		}
+		if _, active := w.queues[key]; active {
+			continue
+		}
+		delete(w.starvedTotals, key)
 	}
 
 	keys := make([]fairnessQueueKey, 0, len(w.queues))
@@ -448,6 +481,7 @@ func (w *FairnessThroughputWindow) queueState(key fairnessQueueKey) *fairnessQue
 			bytesByFlow:   make(map[fairnessFlowThroughputKey]uint64),
 			bytesByWorker: make(map[uint32]uint64),
 			starvedFlows:  make(map[fairnessFlowThroughputKey]struct{}),
+			starvedTotal:  w.starvedTotals[key],
 		}
 		w.queues[key] = state
 	}
@@ -506,8 +540,11 @@ func (q *fairnessQueueThroughputWindow) prune(cutoff time.Time) {
 		keepFrom++
 	}
 	if keepFrom > 0 {
+		remaining := len(q.samples) - keepFrom
 		copy(q.samples, q.samples[keepFrom:])
-		q.samples = q.samples[:len(q.samples)-keepFrom]
+		// #20876: zero obsolete tail slots so expired sample maps become GC-eligible.
+		clear(q.samples[remaining:])
+		q.samples = q.samples[:remaining]
 	}
 	for flow := range q.starvedFlows {
 		if _, ok := q.bytesByFlow[flow]; !ok {
