@@ -63,6 +63,26 @@ var mapStatsReportDescriptors = []mapStatDescriptor{
 	{"filter_rules", false},
 }
 
+type mapEntryIterator interface {
+	Next(keyOut, valueOut interface{}) bool
+	Err() error
+}
+
+// countMapEntries counts entries from an eBPF map iterator and fails closed
+// when iter.Err() is non-nil so a partial prefix is never published as a
+// complete occupancy count (#20708).
+func countMapEntries(iter mapEntryIterator) (uint32, error) {
+	var count uint32
+	var key, val []byte
+	for iter.Next(&key, &val) {
+		count++
+	}
+	if err := iter.Err(); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
 // GetMapStats returns utilization statistics for key BPF maps.
 func (m *Manager) GetMapStats() []MapStats {
 	var stats []MapStats
@@ -84,12 +104,11 @@ func (m *Manager) GetMapStats() []MapStats {
 		}
 
 		if rm.countable {
-			// Count entries by iterating the map
-			var count uint32
-			iter := bm.Iterate()
-			var key, val []byte
-			for iter.Next(&key, &val) {
-				count++
+			// Count entries by iterating the map; omit the row if iteration
+			// fails so a truncated count cannot suppress occupancy warnings (#20708).
+			count, err := countMapEntries(bm.Iterate())
+			if err != nil {
+				continue
 			}
 			ms.UsedCount = count
 		}

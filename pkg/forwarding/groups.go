@@ -568,11 +568,14 @@ type Manager struct {
 	// never hold dpSyncMu across onTargetsChanged which may re-enter SetEligibility).
 	dpSyncMu sync.Mutex
 
-	cfg          ProgramConfig
-	nextMemberID uint16
-	memberIDs    map[string]uint16
-	tableIDs     map[string]uint8
-	eligBits     map[string]map[netip.Addr]uint32
+	cfg              ProgramConfig
+	nextMemberID     uint16
+	memberIDs        map[string]uint16
+	retiredMemberIDs map[uint16]uint64 // retired ID -> retirement generation (#20660)
+	programGen       uint64            // monotonic ApplyConfig generation (#20660)
+	ackedProgramGen  uint64            // latest dataplane-acknowledged generation (#20660)
+	tableIDs         map[string]uint8
+	eligBits         map[string]map[netip.Addr]uint32
 
 	adminOverrides map[MemberRef]adminOverride
 	linkHealth     map[string]bool
@@ -740,7 +743,8 @@ func (m *Manager) ApplyConfig(cfg ProgramConfig) error {
 		nextTableIDs[k] = v
 	}
 	nextEligBits := cloneEligBitsMap(m.eligBits)
-	prog, recycledSlots, err := m.compileWithConfigLocked(cfg, nextTableIDs, nextEligBits)
+	stagedIDs := m.newStagedMemberIDsLocked()
+	prog, recycledSlots, err := m.compileWithConfigLocked(cfg, nextTableIDs, nextEligBits, stagedIDs)
 	if err != nil {
 		m.mu.Unlock()
 		return err
@@ -749,6 +753,8 @@ func (m *Manager) ApplyConfig(cfg ProgramConfig) error {
 	m.cfg = cfg
 	m.tableIDs = nextTableIDs
 	m.eligBits = nextEligBits
+	appliedGen := m.programGen + 1
+	m.commitStagedMemberIDsLocked(stagedIDs, appliedGen)
 	m.program.Store(prog)
 	cbTargets := m.onTargetsChanged
 	targetsCopy := cloneAllTargets(prog.EligTargets)
@@ -800,6 +806,7 @@ func (m *Manager) ApplyConfig(cfg ProgramConfig) error {
 	}
 	if cbProg != nil && latestProg != nil {
 		cbProg(dpSpec)
+		m.AcknowledgeProgramGeneration(appliedGen)
 	}
 	m.dpSyncMu.Unlock()
 
@@ -820,7 +827,7 @@ func (m *Manager) SetLinkHealth(iface string, up bool) {
 		return
 	}
 	m.linkHealth[iface] = up
-	prog, _, err := m.compileWithConfigLocked(m.cfg, m.tableIDs, m.eligBits)
+	prog, _, err := m.compileWithConfigLocked(m.cfg, m.tableIDs, m.eligBits, nil)
 	shouldPush := false
 	if err == nil {
 		m.program.Store(prog)
@@ -982,7 +989,7 @@ func (m *Manager) UpdateMemberRuntime(
 	}
 
 	shouldPush := false
-	if prog, _, err := m.compileWithConfigLocked(m.cfg, m.tableIDs, m.eligBits); err == nil {
+	if prog, _, err := m.compileWithConfigLocked(m.cfg, m.tableIDs, m.eligBits, nil); err == nil {
 		m.program.Store(prog)
 		shouldPush = m.onProgramChanged != nil
 	}
@@ -1029,7 +1036,7 @@ func (m *Manager) allocMemberIDLocked(group string, ms MemberSpec) (uint16, erro
 	return id, nil
 }
 
-func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[string]uint8, nextEligBits map[string]map[netip.Addr]uint32) (*compiledProgram, map[uint8]bool, error) {
+func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[string]uint8, nextEligBits map[string]map[netip.Addr]uint32, stagedIDs *stagedMemberIDs) (*compiledProgram, map[uint8]bool, error) {
 	ifaceIdx := newIfaceAliasIndex(cfg.Interfaces)
 	prog := &compiledProgram{
 		GroupByName: make(map[string]int, len(cfg.Groups)),
@@ -1116,7 +1123,13 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[st
 			if ms.Interface != "" {
 				ifaceIdx.ensureKnown(ms.Interface)
 			}
-			id, err := m.allocMemberIDLocked(g.Name, ms)
+			var id uint16
+			var err error
+			if stagedIDs != nil {
+				id, err = stagedIDs.alloc(m.memberIDs, g.Name, ms)
+			} else {
+				id, err = m.allocMemberIDLocked(g.Name, ms)
+			}
 			if err != nil {
 				return nil, nil, err
 			}

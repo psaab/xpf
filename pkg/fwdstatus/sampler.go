@@ -224,6 +224,10 @@ func computeCPUWindows(snap SamplerSnapshot) (
 		1 * time.Minute,
 		5 * time.Minute,
 	}
+	// #20625: a starting sample more than 2*SampleInterval older than the
+	// nominal window target means a sampling gap occurred; do not publish a
+	// stale long-gap average under the shorter nominal window label.
+	const maxWindowStartSlack = 2 * SampleInterval
 	for i, w := range windows {
 		target := newest.wall.Add(-w)
 		idx := findSampleAtOrBefore(snap.Samples, target)
@@ -231,6 +235,9 @@ func computeCPUWindows(snap SamplerSnapshot) (
 			continue
 		}
 		then := snap.Samples[idx]
+		if target.Sub(then.wall) > maxWindowStartSlack {
+			continue
+		}
 		wallDelta := newest.wall.Sub(then.wall)
 		if wallDelta <= 0 {
 			continue

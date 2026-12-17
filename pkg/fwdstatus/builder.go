@@ -230,11 +230,14 @@ func Build(
 	if hasStatm {
 		rssBytes := uint64(selfStatm.ResidentPages) * uint64(pageSize())
 		limitBytes := uint64(0)
-		if cgroupMax, err := proc.ReadCgroupMemoryMax(); err == nil && cgroupMax > 0 {
-			limitBytes = cgroupMax
-		}
-		if limitBytes == 0 {
-			if mi, err := proc.ReadMemInfo(); err == nil && mi.MemTotalBytes > 0 {
+		// #20802: only fall back to host MemTotal when ReadCgroupMemoryMax
+		// confirms unlimited/unsupported (0, nil). On a read/parse error the
+		// actual service limit is unknown, so leave HeapPercentValid=false
+		// rather than fabricating a host-wide ratio.
+		if cgroupMax, err := proc.ReadCgroupMemoryMax(); err == nil {
+			if cgroupMax > 0 {
+				limitBytes = cgroupMax
+			} else if mi, err := proc.ReadMemInfo(); err == nil && mi.MemTotalBytes > 0 {
 				limitBytes = mi.MemTotalBytes
 			}
 		}
@@ -306,8 +309,16 @@ func Build(
 		fs.LastSnapshotRejectReasons = append([]string(nil), usStatus.LastSnapshotRejectReasons...)
 		degradedReasons = userspaceDegradedReasons(usStatus, time.Now())
 	}
+	if isUserspace {
+		if usErr == nil {
+			fs.WorkerCPUMode = CPUModeWorkers
+		} else {
+			// #20797: preserve userspace backend identity when helper Status()
+			// is unavailable so Format never reports the retired eBPF path.
+			fs.WorkerCPUMode = CPUModeUserspaceUnavailable
+		}
+	}
 	if isUserspace && usErr == nil {
-		fs.WorkerCPUMode = CPUModeWorkers
 		// #878: derive Buffer% from per-binding UMEM in-flight and
 		// TX-ring depth. Both inputs come from atomics published by
 		// the worker thread itself in a single store per signal per

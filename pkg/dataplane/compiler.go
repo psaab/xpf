@@ -270,7 +270,8 @@ type CompileResult struct {
 	// collision is resolved by finalizeNATCounterIDs in a stable sorted order
 	// after all NAT phases, so the assignment is independent of compile order
 	// even on a collision (#5099). 0 = no counter.
-	NATCounterIDs map[string]uint32
+	NATCounterIDs     map[string]uint32
+	natCounterIDsUsed map[uint32]string // inverse O(1) provisional collision index (#20780)
 
 	// SnapshotPublishDeferred reports that this successful compile did NOT
 	// publish its snapshot to the helper: the pendingXSKStartup branch
@@ -2188,6 +2189,53 @@ func parseDuplex(d string) string {
 	}
 }
 
+var (
+	tuneQueueGlob = filepath.Glob
+	tuneWriteFile = os.WriteFile
+	tuneNumCPU    = runtime.NumCPU
+)
+
+// buildRingIncreaseArgs returns the ethtool -G arguments needed to increase
+// TX and/or RX ring sizes up to each direction's independent maximum without
+// ever shrinking either direction or exceeding its maximum (#20682).
+func buildRingIncreaseArgs(name string, maxRX, curRX, maxTX, curTX int) []string {
+	var args []string
+	if maxTX > 0 && curTX > 0 && curTX < maxTX {
+		args = append(args, "tx", strconv.Itoa(maxTX))
+	}
+	if maxRX > 0 && curRX > 0 && curRX < maxRX {
+		args = append(args, "rx", strconv.Itoa(maxRX))
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	return append([]string{"-G", name}, args...)
+}
+
+// parseTXQueueNumber extracts the numeric TX queue ID from a sysfs xps_cpus
+// path (`.../queues/tx-<N>/xps_cpus`) so XPS pins by queue ordinal rather than
+// lexical glob position (#20826).
+func parseTXQueueNumber(path string) (int, bool) {
+	dir := filepath.Base(filepath.Dir(path))
+	if !strings.HasPrefix(dir, "tx-") {
+		return 0, false
+	}
+	raw := dir[len("tx-"):]
+	if raw == "" {
+		return 0, false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
 // tuneInterfaceBuffers increases txqueuelen and TX/RX ring buffer sizes on
 // data-plane interfaces to reduce packet drops from XDP redirect overflow.
 // Must be called BEFORE XDP attachment since ethtool -G can reset the NIC.
@@ -2205,53 +2253,52 @@ func (r *CompileResult) tuneInterfaceBuffers(link netlink.Link) {
 		}
 	}
 
-	// Increase ring buffers via ethtool -G. Query current/max first.
-	out, err := runEthtool("-g", name)
-	if err != nil {
-		// A failed ring query does not prevent RSS programming. No subsequent
-		// ethtool -G reset can erase this key because the query failed.
-		r.applyAndRecordRSSHashKey(link)
-		r.ethtoolApplied["buffers:"+name] = true
-		return
-	}
-
-	maxTX, curTX := parseRingParams(string(out))
-	if maxTX > 0 && curTX < maxTX {
-		if out, err := runEthtool("-G", name,
-			"tx", strconv.Itoa(maxTX),
-			"rx", strconv.Itoa(maxTX),
-		); err != nil {
-			slog.Debug("failed to increase ring buffers",
-				"interface", name, "err", fmt.Sprintf("%v: %s", err, strings.TrimSpace(string(out))))
-		} else {
-			slog.Info("increased ring buffers",
-				"interface", name, "tx", maxTX)
+	// Increase ring buffers via ethtool -G independently per direction (#20682).
+	// A failed/unsupported -g query skips only hardware ring resizing and still
+	// proceeds with independent RPS/RFS/XPS steering and RSS key setup (#20830).
+	if out, err := runEthtool("-g", name); err == nil {
+		maxRX, curRX, maxTX, curTX := parseRingParamsAll(string(out))
+		if args := buildRingIncreaseArgs(name, maxRX, curRX, maxTX, curTX); len(args) > 0 {
+			if out, err := runEthtool(args...); err != nil {
+				slog.Debug("failed to increase ring buffers",
+					"interface", name, "args", args, "err", fmt.Sprintf("%v: %s", err, strings.TrimSpace(string(out))))
+			} else {
+				slog.Info("increased ring buffers", "interface", name, "args", args[2:])
+			}
 		}
 	}
 
 	// Enable RPS on all RX queues to spread softirq processing across CPUs.
 	// Without this, generic XDP redirect concentrates TX on whichever CPU
 	// received the packet, causing ksoftirqd imbalance.
-	numCPU := runtime.NumCPU()
+	numCPU := tuneNumCPU()
+	if numCPU < 1 {
+		numCPU = 1
+	}
 	cpuMask := allCPUMask(numCPU)
 	// Global RFS flow table (set once, idempotent).
-	os.WriteFile("/proc/sys/net/core/rps_sock_flow_entries", []byte("32768"), 0644)
-	rxQueues, _ := filepath.Glob(fmt.Sprintf("/sys/class/net/%s/queues/rx-*/rps_cpus", name))
+	tuneWriteFile("/proc/sys/net/core/rps_sock_flow_entries", []byte("32768"), 0644)
+	rxQueues, _ := tuneQueueGlob(fmt.Sprintf("/sys/class/net/%s/queues/rx-*/rps_cpus", name))
 	for _, path := range rxQueues {
-		os.WriteFile(path, []byte(cpuMask), 0644)
+		tuneWriteFile(path, []byte(cpuMask), 0644)
 	}
 	// Set per-queue flow count for RFS (Receive Flow Steering) consistent hashing.
 	flowCnt := 32768 / max(len(rxQueues), 1)
 	for _, path := range rxQueues {
 		fcPath := strings.Replace(path, "rps_cpus", "rps_flow_cnt", 1)
-		os.WriteFile(fcPath, []byte(strconv.Itoa(flowCnt)), 0644)
+		tuneWriteFile(fcPath, []byte(strconv.Itoa(flowCnt)), 0644)
 	}
 
-	// Enable XPS: pin each TX queue to its corresponding CPU for locality.
-	txQueues, _ := filepath.Glob(fmt.Sprintf("/sys/class/net/%s/queues/tx-*/xps_cpus", name))
-	for i, path := range txQueues {
-		cpu := i % numCPU
-		os.WriteFile(path, []byte(singleCPUMask(cpu)), 0644)
+	// Enable XPS: pin each TX queue to its corresponding CPU by numeric queue
+	// index rather than lexical glob position (#20826).
+	txQueues, _ := tuneQueueGlob(fmt.Sprintf("/sys/class/net/%s/queues/tx-*/xps_cpus", name))
+	for _, path := range txQueues {
+		qNum, ok := parseTXQueueNumber(path)
+		if !ok {
+			continue
+		}
+		cpu := qNum % numCPU
+		tuneWriteFile(path, []byte(singleCPUMask(cpu)), 0644)
 	}
 
 	// Set RSS hash key for better queue distribution with AF_XDP.
@@ -2331,6 +2378,13 @@ func configureRSSHashKeyWithKey(name string, key [rssHashKeySize]byte) {
 
 // parseRingParams extracts max and current TX ring sizes from ethtool -g output.
 func parseRingParams(output string) (maxTX, curTX int) {
+	_, _, maxTX, curTX = parseRingParamsAll(output)
+	return
+}
+
+// parseRingParamsAll extracts independent RX and TX maximum and current ring
+// depths from ethtool -g output (#20682).
+func parseRingParamsAll(output string) (maxRX, curRX, maxTX, curTX int) {
 	lines := strings.Split(output, "\n")
 	inMax := false
 	inCur := false
@@ -2346,14 +2400,30 @@ func parseRingParams(output string) (maxTX, curTX int) {
 			inMax = false
 			continue
 		}
+		if strings.HasPrefix(line, "RX:") {
+			parts := strings.Fields(line)
+			if len(parts) >= 2 {
+				val, err := strconv.Atoi(parts[1])
+				if err == nil && val > 0 {
+					if inMax {
+						maxRX = val
+					} else if inCur {
+						curRX = val
+					}
+				}
+			}
+			continue
+		}
 		if strings.HasPrefix(line, "TX:") {
 			parts := strings.Fields(line)
 			if len(parts) >= 2 {
-				val, _ := strconv.Atoi(parts[1])
-				if inMax {
-					maxTX = val
-				} else if inCur {
-					curTX = val
+				val, err := strconv.Atoi(parts[1])
+				if err == nil && val > 0 {
+					if inMax {
+						maxTX = val
+					} else if inCur {
+						curTX = val
+					}
 				}
 			}
 		}

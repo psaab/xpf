@@ -302,14 +302,27 @@ func TestBuildRecipeRecordsProvenance15218(t *testing.T) {
 // recipe then fails at the verifier gate (fake object / stub gate),
 // which is expected — the probe asserts only what cargo saw.
 func TestBuildRecipeScrubsCargoEnv16657(t *testing.T) {
-	if _, err := os.Stat("/home/ps/.cargo/bin/bpf-linker"); err != nil {
-		t.Skip("bpf-linker not installed on this host")
-	}
 	repoRoot, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
+	// #20878: build a self-contained temporary HOME with stub bpf-linker and
+	// rustup so this tainted-environment test runs deterministically on every
+	// builder without depending on any developer-specific /home/ps path.
+	fakeHome := filepath.Join(dir, "home")
+	fakeBin := filepath.Join(fakeHome, ".cargo", "bin")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeLinker := filepath.Join(fakeBin, "bpf-linker")
+	if err := os.WriteFile(fakeLinker, []byte("#!/usr/bin/env bash\necho 'bpf-linker 0.10.2'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeRustup := filepath.Join(fakeBin, "rustup")
+	if err := os.WriteFile(fakeRustup, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	fakeCargo := filepath.Join(dir, "fake-cargo.sh")
 	envOut := filepath.Join(dir, "env.txt")
 	argvOut := filepath.Join(dir, "argv.txt")
@@ -334,8 +347,10 @@ func TestBuildRecipeScrubsCargoEnv16657(t *testing.T) {
 	targetDir := filepath.Join(dir, "target")
 	cmd := exec.Command("bash", filepath.Join(repoRoot, "pkg/dataplane/build-userspace-xdp.sh"))
 	cmd.Dir = repoRoot
-	cmd.Env = append(os.Environ(),
-		"CARGO="+fakeCargo, "GO="+goStub, "CARGO_TARGET_DIR="+targetDir,
+	cmd.Env = []string{
+		"HOME=" + fakeHome,
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"CARGO=" + fakeCargo, "GO=" + goStub, "CARGO_TARGET_DIR=" + targetDir,
 		"RUSTFLAGS=-C evil", "CARGO_ENCODED_RUSTFLAGS=evil",
 		"CARGO_PROFILE_RELEASE_OPT_LEVEL=1", "CARGO_PROFILE_RELEASE_LTO=off",
 		"CARGO_PROFILE_RELEASE_DEBUG=true", "CARGO_PROFILE_RELEASE_INCREMENTAL=true",
@@ -346,7 +361,7 @@ func TestBuildRecipeScrubsCargoEnv16657(t *testing.T) {
 		"RUSTC=/tmp/evil-rustc", "RUSTC_WRAPPER=/tmp/evil-wrapper",
 		"RUSTC_WORKSPACE_WRAPPER=/tmp/evil", "RUSTDOCFLAGS=-C evil",
 		"CARGO_HOME=/tmp/evil-home", "CARGO_INCREMENTAL=1",
-	)
+	}
 	_ = cmd.Run() // verifier gate must fail on the fake object; cargo env is the assertion
 	envBytes, err := os.ReadFile(envOut)
 	if err != nil {

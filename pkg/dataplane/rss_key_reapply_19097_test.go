@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -40,6 +41,10 @@ func newEthtoolRecorder19097(t *testing.T, hook func(args ...string) ([]byte, er
 		hook:   hook,
 	}
 	orig := runEthtool
+	origGlob := tuneQueueGlob
+	origWrite := tuneWriteFile
+	tuneQueueGlob = func(string) ([]string, error) { return nil, nil }
+	tuneWriteFile = func(string, []byte, os.FileMode) error { return nil }
 	runEthtool = func(args ...string) ([]byte, error) {
 		copied := append([]string(nil), args...)
 		call := ethtoolCall19097{args: copied}
@@ -55,7 +60,11 @@ func newEthtoolRecorder19097(t *testing.T, hook func(args ...string) ([]byte, er
 		}
 		return nil, nil
 	}
-	t.Cleanup(func() { runEthtool = orig })
+	t.Cleanup(func() {
+		runEthtool = orig
+		tuneQueueGlob = origGlob
+		tuneWriteFile = origWrite
+	})
 	return rec
 }
 

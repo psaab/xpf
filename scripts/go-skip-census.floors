@@ -334,7 +334,11 @@
 # instead of passing it to the kernel). Net delta: +1 total (1313 -> 1314),
 # +1 priv-absent (557 -> 558); priv-present (20), other (735), and unparsed (1)
 # unchanged.
-total        = 1314
+# #20878 makes pkg/dataplane/userspace_xdp_build_provenance_15218_test.go
+# hermetic using a temp fakeHome instead of skipping when /home/ps is absent.
+# Net delta: -1 total (1314 -> 1313), -1 other (735 -> 734); priv-absent (558),
+# priv-present (20), and unparsed (1) unchanged.
+total        = 1313
 
 # Privilege-dependent, split by DIRECTION because that split is the finding:
 # no single run examines both groups. Running the suite as root does not close
@@ -343,7 +347,7 @@ priv-absent  = 558
 priv-present = 20
 
 # Everything else: environment-, tool- and fixture-gated skips.
-other        = 735
+other        = 734
 
 # Skips this census counted but could NOT classify: `t.SkipNow()` (no message
 # by construction) and non-literal messages. Deliberately a REPORTED bucket

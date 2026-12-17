@@ -32,6 +32,10 @@ const (
 	// in XDP/TC hooks, not user-space workers.  The row renders an
 	// explicit N/A label instead of a bare "0 percent".
 	CPUModeEBPFNoWorkers
+	// CPUModeUserspaceUnavailable is a userspace-dp backend whose helper
+	// Status() telemetry is currently unavailable (startup or outage). It
+	// must NOT render the retired eBPF path diagnosis (#20797).
+	CPUModeUserspaceUnavailable
 )
 
 // ForwardingStatus is the flat struct passed to Format.  All fields
@@ -202,10 +206,14 @@ func Format(fs *ForwardingStatus) string {
 	}
 	writeRow(&b, "Daemon CPU utilization", daemonCPU)
 
-	if fs.WorkerCPUMode == CPUModeEBPFNoWorkers {
+	switch fs.WorkerCPUMode {
+	case CPUModeEBPFNoWorkers:
 		writeRow(&b, "Worker threads CPU utilization",
 			"N/A — eBPF path has no worker threads")
-	} else {
+	case CPUModeUserspaceUnavailable:
+		writeRow(&b, "Worker threads CPU utilization",
+			"unavailable (userspace helper status unavailable)")
+	default:
 		workerCPU := formatWindowRow(fs.WorkerCPUWindows, fs.WorkerCPUWindowValid, true)
 		workerCPU += " (busy-poll can show ~100% idle)"
 		if fs.CPUDataStale {

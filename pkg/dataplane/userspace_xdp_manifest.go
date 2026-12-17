@@ -214,17 +214,56 @@ func ShimCodegenEnvDigest(maxInterfaces, toolchain string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// parseCDefineIntValue parses `#define <name> <digits>` from C header text,
+// stripping optional trailing `//...` or `/*...*/` comments so Go and
+// build-userspace-xdp.sh accept identical valid C macro syntax (#20881).
+func parseCDefineIntValue(content, name string) (string, bool) {
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := rawLine
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
+		}
+		for {
+			start := strings.Index(line, "/*")
+			if start < 0 {
+				break
+			}
+			end := strings.Index(line[start+2:], "*/")
+			if end < 0 {
+				line = line[:start]
+				break
+			}
+			line = line[:start] + " " + line[start+2+end+2:]
+		}
+		f := strings.Fields(line)
+		if len(f) == 3 && f[0] == "#define" && f[1] == name {
+			val := f[2]
+			if len(val) == 0 {
+				continue
+			}
+			allDigits := true
+			for i := 0; i < len(val); i++ {
+				if val[i] < '0' || val[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return val, true
+			}
+		}
+	}
+	return "", false
+}
+
 // ShimMaxInterfaces returns MAX_INTERFACES from bpf/headers/xpf_common.h.
 func ShimMaxInterfaces(repoRoot string) (string, error) {
 	b, err := os.ReadFile(filepath.Join(repoRoot, "bpf", "headers", "xpf_common.h"))
 	if err != nil {
 		return "", err
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) == 3 && f[0] == "#define" && f[1] == "MAX_INTERFACES" {
-			return f[2], nil
-		}
+	if val, ok := parseCDefineIntValue(string(b), "MAX_INTERFACES"); ok {
+		return val, nil
 	}
 	return "", fmt.Errorf("MAX_INTERFACES not found in bpf/headers/xpf_common.h")
 }

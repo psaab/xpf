@@ -139,9 +139,20 @@ func natCounterIDForKey(ruleKey string) uint32 {
 // rather than the retired 256-entry BPF array, so assignment is not capped at
 // MaxNATRuleCounters (#20240).
 func assignNATCounterID(result *CompileResult, natType, ruleSet, rule string) uint32 {
+	if result.NATCounterIDs == nil {
+		result.NATCounterIDs = make(map[string]uint32)
+	}
 	ruleKey := NATCounterKey(natType, ruleSet, rule)
 	if existing, ok := result.NATCounterIDs[ruleKey]; ok {
 		return existing
+	}
+	// #20780: maintain an O(1) inverse used-ID index for provisional assignment
+	// instead of linearly scanning result.NATCounterIDs on every distinct key.
+	if result.natCounterIDsUsed == nil {
+		result.natCounterIDsUsed = make(map[uint32]string, len(result.NATCounterIDs)+8)
+		for k, id := range result.NATCounterIDs {
+			result.natCounterIDsUsed[id] = k
+		}
 	}
 	// Derive the stable id; resolve the rare distinct-key collision against the
 	// ids already assigned in this compile by deterministic re-hash.
@@ -153,13 +164,17 @@ func assignNATCounterID(result *CompileResult, natType, ruleSet, rule string) ui
 		}
 	}
 	result.NATCounterIDs[ruleKey] = counterID
+	result.natCounterIDsUsed[counterID] = ruleKey
 	return counterID
 }
 
 // natCounterIDInUse reports whether counterID is already assigned to a rule key
-// OTHER than ruleKey in this compile. Used by assignNATCounterID to detect a
-// distinct-key hash collision before claiming the id.
+// OTHER than ruleKey in this compile (#20780: O(1) via natCounterIDsUsed).
 func natCounterIDInUse(result *CompileResult, ruleKey string, counterID uint32) bool {
+	if result.natCounterIDsUsed != nil {
+		owner, ok := result.natCounterIDsUsed[counterID]
+		return ok && owner != ruleKey
+	}
 	for k, id := range result.NATCounterIDs {
 		if id == counterID && k != ruleKey {
 			return true

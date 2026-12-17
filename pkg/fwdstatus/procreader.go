@@ -172,17 +172,23 @@ func parseMemInfo(r io.Reader) (ProcMemInfo, error) {
 }
 
 // ReadCgroupMemoryMax returns the cgroup-v2 memory.max if the caller
-// is in a memory-capped cgroup, else 0 + nil error.  A "max" literal
-// (no cap) also returns 0 + nil.
+// is in a memory-capped cgroup, else 0 + nil error when confirmed unlimited
+// ("max") or unsupported (absent proc/cgroup file). Unreadable or malformed
+// cgroup files return a non-nil error so Build does not fabricate a host-wide
+// utilization ratio when a finite service limit is unreadable (#20802).
 func (OSProcReader) ReadCgroupMemoryMax() (uint64, error) {
-	// cgroup v2 layout: /sys/fs/cgroup/<path>/memory.max.  We resolve
+	return readCgroupMemoryMaxFrom("/proc/self/cgroup", "/sys/fs/cgroup")
+}
+
+func readCgroupMemoryMaxFrom(procCgroupPath, cgroupRoot string) (uint64, error) {
+	// cgroup v2 layout: <cgroupRoot>/<path>/memory.max. We resolve
 	// <path> from /proc/self/cgroup's `0::<path>` entry.
-	data, err := os.ReadFile("/proc/self/cgroup")
+	data, err := os.ReadFile(procCgroupPath)
 	if err != nil {
-		// No cgroup file → not in a cgroup or proc unreadable.  Not
-		// an error the caller should treat as fatal; Build falls back
-		// to MemTotal.
-		return 0, nil
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read %s: %w", procCgroupPath, err)
 	}
 	path := ""
 	for _, line := range strings.Split(string(data), "\n") {
@@ -194,10 +200,13 @@ func (OSProcReader) ReadCgroupMemoryMax() (uint64, error) {
 	if path == "" {
 		return 0, nil
 	}
-	maxPath := "/sys/fs/cgroup" + path + "/memory.max"
+	maxPath := cgroupRoot + path + "/memory.max"
 	raw, err := os.ReadFile(maxPath)
 	if err != nil {
-		return 0, nil
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read %s: %w", maxPath, err)
 	}
 	s := strings.TrimSpace(string(raw))
 	if s == "max" {
