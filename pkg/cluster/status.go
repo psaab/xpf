@@ -12,8 +12,10 @@ import (
 
 // FormatStatus returns a Junos-style status string for all RGs.
 func (m *Manager) FormatStatus() string {
-	states := m.GroupStates()
+	// #20661: snapshot local groups and peer groups in ONE RLock hold before
+	// invoking unlocked transfer-readiness callbacks.
 	m.mu.RLock()
+	states, transferFn := m.snapshotGroupStatesLocked()
 	peerAlive := m.peerAlive
 	peerNodeID := m.peerNodeID
 	localVersion := m.localSoftwareVersion
@@ -42,6 +44,8 @@ func (m *Manager) FormatStatus() string {
 	transferRetries := m.abortedTransferRetryStatusLocked(time.Now()) // #18715
 	transferFences := m.abortedTransferFenceStatusLocked()            // #19345
 	m.mu.RUnlock()
+
+	enrichGroupTransferReadiness(states, transferFn)
 
 	var b strings.Builder
 	fmt.Fprintln(&b, "Monitor Failure codes:")
@@ -359,9 +363,14 @@ func (m *Manager) FormatInformation() string {
 		kernelHold = m.kernelUpgradeHoldReason
 	}
 	transferFences := m.abortedTransferFenceStatusLocked() // #19345
+	states, transferFn := m.snapshotGroupStatesLocked()
+	peerGroups := make(map[int]PeerGroupState, len(m.peerGroups))
+	for k, v := range m.peerGroups {
+		peerGroups[k] = v
+	}
 	m.mu.RUnlock()
 
-	states := m.GroupStates()
+	enrichGroupTransferReadiness(states, transferFn)
 
 	var b strings.Builder
 
@@ -463,7 +472,15 @@ func (m *Manager) FormatInformation() string {
 	for _, rg := range states {
 		fmt.Fprintf(&b, "Redundancy group %d:\n", rg.GroupID)
 		fmt.Fprintf(&b, "  Local priority: %d\n", rg.LocalPriority)
-		fmt.Fprintf(&b, "  Peer priority: %d\n", rg.PeerPriority)
+		if peerAlive {
+			if pg, ok := peerGroups[rg.GroupID]; ok {
+				fmt.Fprintf(&b, "  Peer priority: %d\n", pg.Priority)
+			} else {
+				fmt.Fprintf(&b, "  Peer priority: unavailable\n")
+			}
+		} else {
+			fmt.Fprintf(&b, "  Peer priority: unavailable\n")
+		}
 		fmt.Fprintf(&b, "  Local state: %s\n", rg.State)
 		fmt.Fprintf(&b, "  Weight: %d/255 (threshold: 0)\n", rg.Weight)
 		fmt.Fprintf(&b, "  Effective priority: %d\n", EffectivePriority(rg.LocalPriority, rg.Weight))

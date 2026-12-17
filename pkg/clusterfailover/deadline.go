@@ -41,6 +41,27 @@ const DefaultCommitSettle = 3 * time.Second
 // received a bare DeadlineExceeded while the peer completed the transfer.
 const ProxyFailoverTimeout = 2*FailoverAckTimeout + 2*DefaultCommitSettle
 
+// RemoteTransferOutLease returns the canonical owner-side transfer-out lease
+// window for a given local commit settle duration:
+// 2*commitSettle + FailoverAckTimeout (#20888). Non-positive durations fall
+// back to DefaultCommitSettle.
+func RemoteTransferOutLease(commitSettle time.Duration) time.Duration {
+	if commitSettle <= 0 {
+		commitSettle = DefaultCommitSettle
+	}
+	return 2*commitSettle + FailoverAckTimeout
+}
+
+// ProxyFailoverTimeoutFor returns the forwarded failover proxy deadline for a
+// given local commit settle duration: 2*FailoverAckTimeout + 2*commitSettle
+// (#20888). Non-positive durations fall back to DefaultCommitSettle.
+func ProxyFailoverTimeoutFor(commitSettle time.Duration) time.Duration {
+	if commitSettle <= 0 {
+		commitSettle = DefaultCommitSettle
+	}
+	return 2*FailoverAckTimeout + 2*commitSettle
+}
+
 // IsFailoverActionString reports whether the wire action belongs to the
 // failover family AND names an explicit target node — the only forms a
 // node proxies to its peer. Malformed family members return false: they

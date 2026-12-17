@@ -2,15 +2,16 @@ package cluster
 
 import (
 	"testing"
+	"time"
 
 	"github.com/psaab/xpf/pkg/clusterfailover"
 )
 
-// #15081: the failover proxy budget in pkg/clusterfailover duplicates
+// #15081 / #20888: the failover proxy budget in pkg/clusterfailover duplicates
 // this package's failoverAckTimeout (pkg/cluster cannot be imported
 // from clusterfailover — cluster imports it for the grammar). Pin the
-// copies together so a future change to the ACK cap cannot silently
-// desize the proxy deadline.
+// copies together and verify the shared lease/proxy formulas across default
+// and extended commit-settle windows.
 func TestFailoverProxyBudgetMatchesAckTimeout15081(t *testing.T) {
 	if clusterfailover.FailoverAckTimeout != failoverAckTimeout {
 		t.Fatalf("clusterfailover.FailoverAckTimeout = %v, want failoverAckTimeout %v",
@@ -26,6 +27,35 @@ func TestFailoverProxyBudgetMatchesAckTimeout15081(t *testing.T) {
 	if clusterfailover.ProxyFailoverTimeout <= DefaultRemoteTransferOutLease {
 		t.Fatalf("ProxyFailoverTimeout = %v must exceed DefaultRemoteTransferOutLease %v",
 			clusterfailover.ProxyFailoverTimeout, DefaultRemoteTransferOutLease)
+	}
+	defaultLease := clusterfailover.RemoteTransferOutLease(clusterfailover.DefaultCommitSettle)
+	if defaultLease != 2*clusterfailover.DefaultCommitSettle+failoverAckTimeout {
+		t.Fatalf("RemoteTransferOutLease(default) = %v, want %v",
+			defaultLease, 2*clusterfailover.DefaultCommitSettle+failoverAckTimeout)
+	}
+	if clusterfailover.ProxyFailoverTimeout <= defaultLease {
+		t.Fatalf("ProxyFailoverTimeout = %v must exceed canonical default lease %v",
+			clusterfailover.ProxyFailoverTimeout, defaultLease)
+	}
+	if got := clusterfailover.ProxyFailoverTimeoutFor(0); got != clusterfailover.ProxyFailoverTimeout {
+		t.Fatalf("ProxyFailoverTimeoutFor(0) = %v, want %v", got, clusterfailover.ProxyFailoverTimeout)
+	}
+	// #20888: a longer commit settle (e.g. 14s -> 48s lease) must scale the
+	// proxy budget strictly above the corresponding lease window.
+	longSettle := 14 * time.Second
+	longLease := clusterfailover.RemoteTransferOutLease(longSettle)
+	longProxy := clusterfailover.ProxyFailoverTimeoutFor(longSettle)
+	if longLease != 48*time.Second {
+		t.Fatalf("RemoteTransferOutLease(14s) = %v, want 48s", longLease)
+	}
+	if longProxy <= longLease {
+		t.Fatalf("ProxyFailoverTimeoutFor(14s) = %v must exceed RemoteTransferOutLease(14s) = %v",
+			longProxy, longLease)
+	}
+	// Guard against stale static ProxyFailoverTimeout covering a 14s daemon lease.
+	if clusterfailover.ProxyFailoverTimeout > longLease {
+		t.Fatalf("static ProxyFailoverTimeout = %v unexpectedly exceeds 14s lease %v",
+			clusterfailover.ProxyFailoverTimeout, longLease)
 	}
 }
 

@@ -968,10 +968,13 @@ func (m *Manager) handlePeerHeartbeat(pkt *HeartbeatPacket) {
 		m.peerMonitors = nil
 	}
 
-	// Update PeerPriority on local RG state for display.
+	// Update PeerPriority on local RG state for display, clearing groups
+	// omitted from the peer heartbeat (#20813).
 	for _, rg := range m.groups {
 		if pg, ok := m.peerGroups[rg.GroupID]; ok {
 			rg.PeerPriority = pg.Priority
+		} else {
+			rg.PeerPriority = 0
 		}
 	}
 
@@ -1022,6 +1025,9 @@ func (m *Manager) handlePeerTimeout() {
 
 	m.peerAlive = false
 	m.peerGroups = make(map[int]PeerGroupState)
+	for _, rg := range m.groups {
+		rg.PeerPriority = 0
+	}
 	m.lastPeerHeartbeatAt = time.Time{}
 	// #18549: a lost peer's heartbeat run proves nothing about the next.
 	m.resetPeerHeartbeatRunLocked()

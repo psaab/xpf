@@ -241,11 +241,15 @@ func (s *SessionSync) recordPeerPDPIOsLocked(entries []PeerPDPIOEntry, now time.
 		if _, exists := s.peerPDPIOs[key]; !exists && len(s.peerPDPIOs) >= maxPDPIOEntries {
 			continue
 		}
+		// #20621: anchor expiresAt to the untruncated monotonic receive time
+		// (now.Truncate strips Go's monotonic reading) so wall-clock steps
+		// cannot prematurely expire or extend peer PD PIO deprecation.
+		remSec := rem.Truncate(time.Second)
 		s.peerPDPIOs[key] = peerPDPIORecord{
 			raIface:      e.RAIface,
 			prefix:       masked,
-			initialValid: rem.Truncate(time.Second),
-			expiresAt:    now.Truncate(time.Second).Add(rem.Truncate(time.Second)),
+			initialValid: remSec,
+			expiresAt:    now.Add(remSec),
 		}
 	}
 }

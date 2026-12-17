@@ -424,9 +424,10 @@ func (m *Manager) updateConfig(cfg *config.ClusterConfig, source clusterConfigUp
 	}
 }
 
-// GroupStates returns a snapshot of all redundancy group states.
-func (m *Manager) GroupStates() []RedundancyGroupState {
-	m.mu.RLock()
+// snapshotGroupStatesLocked copies all local redundancy group states and the
+// transfer-readiness callback under m.mu.RLock/Lock (#20661). Callers enrich
+// TransferReady outside the lock via enrichGroupTransferReadiness.
+func (m *Manager) snapshotGroupStatesLocked() ([]RedundancyGroupState, func(int) (bool, []string)) {
 	states := make([]RedundancyGroupState, 0, len(m.groups))
 	for _, rg := range m.groups {
 		cp := *rg
@@ -440,9 +441,13 @@ func (m *Manager) GroupStates() []RedundancyGroupState {
 		}
 		states = append(states, cp)
 	}
-	fn := m.transferReadinessFn
-	m.mu.RUnlock()
+	sort.Slice(states, func(i, j int) bool {
+		return states[i].GroupID < states[j].GroupID
+	})
+	return states, m.transferReadinessFn
+}
 
+func enrichGroupTransferReadiness(states []RedundancyGroupState, fn func(int) (bool, []string)) {
 	if fn != nil {
 		for i := range states {
 			ready, reasons := fn(states[i].GroupID)
@@ -451,15 +456,20 @@ func (m *Manager) GroupStates() []RedundancyGroupState {
 				states[i].TransferReadinessReasons = append([]string(nil), reasons...)
 			}
 		}
-	} else {
-		for i := range states {
-			states[i].TransferReady = true
-		}
+		return
 	}
+	for i := range states {
+		states[i].TransferReady = true
+	}
+}
 
-	sort.Slice(states, func(i, j int) bool {
-		return states[i].GroupID < states[j].GroupID
-	})
+// GroupStates returns a snapshot of all redundancy group states.
+func (m *Manager) GroupStates() []RedundancyGroupState {
+	m.mu.RLock()
+	states, fn := m.snapshotGroupStatesLocked()
+	m.mu.RUnlock()
+
+	enrichGroupTransferReadiness(states, fn)
 	return states
 }
 
@@ -806,6 +816,39 @@ func (m *Manager) LocalGroupPrimary(rgID int) (primary bool, known bool) {
 	}
 	primary, known = snap.overflow[rgID]
 	return primary, known
+}
+
+// ReconcileGroupSnapshot captures local group membership, local primary role,
+// and peer primary/alive state for one RG from a single coherent manager lock
+// hold so timed-out failover reconciliation distinguishes a removed local
+// group from a known local secondary (#20672).
+type ReconcileGroupSnapshot struct {
+	LocalKnown   bool
+	LocalPrimary bool
+	PeerAlive    bool
+	PeerPrimary  bool
+}
+
+// ReconcileGroupState returns a coherent local-membership and local/peer
+// primary snapshot for rgID under a single m.mu.RLock (#20672).
+func (m *Manager) ReconcileGroupState(rgID int) ReconcileGroupSnapshot {
+	if m == nil {
+		return ReconcileGroupSnapshot{}
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var snap ReconcileGroupSnapshot
+	if rg, ok := m.groups[rgID]; ok {
+		snap.LocalKnown = true
+		snap.LocalPrimary = rg.State == StatePrimary
+	}
+	snap.PeerAlive = m.peerAlive
+	if m.peerAlive {
+		if pg, ok := m.peerGroups[rgID]; ok {
+			snap.PeerPrimary = pg.State == StatePrimary
+		}
+	}
+	return snap
 }
 
 // IsPeerPrimary reports whether the PEER node is primary for the given RG,

@@ -1619,19 +1619,9 @@ func (m *Manager) requestPeerFailover(rgID int, admit func() error, operator boo
 		return err
 	}
 	if !rg.IsReadyForTakeover(m.takeoverHoldTime) {
-		readySince := "<zero>"
-		if !rg.ReadySince.IsZero() {
-			readySince = rg.ReadySince.Format(time.RFC3339Nano)
-		}
-		reasons := append([]string(nil), rg.ReadinessReasons...)
+		err := formatNotReadyForExplicitFailoverLocked(rgID, rg)
 		m.mu.Unlock()
-		return fmt.Errorf(
-			"local redundancy group %d not ready for explicit failover ready=%t ready_since=%s reasons=%v",
-			rgID,
-			rg.Ready,
-			readySince,
-			reasons,
-		)
+		return err
 	}
 	owner := m.nextFailoverOwnerLocked()
 	m.failoverInProgress[rgID] = owner
@@ -2651,19 +2641,9 @@ func (m *Manager) RequestPeerFailoverBatch(rgIDs []int) error {
 	for _, rgID := range ids {
 		rg := m.groups[rgID]
 		if !rg.IsReadyForTakeover(m.takeoverHoldTime) {
-			readySince := "<zero>"
-			if !rg.ReadySince.IsZero() {
-				readySince = rg.ReadySince.Format(time.RFC3339Nano)
-			}
-			reasons := append([]string(nil), rg.ReadinessReasons...)
+			err := formatNotReadyForExplicitFailoverLocked(rgID, rg)
 			m.mu.Unlock()
-			return fmt.Errorf(
-				"local redundancy group %d not ready for explicit failover ready=%t ready_since=%s reasons=%v",
-				rgID,
-				rg.Ready,
-				readySince,
-				reasons,
-			)
+			return err
 		}
 	}
 	batchOwners := make(map[int]uint64, len(ids))
@@ -3176,4 +3156,23 @@ func (m *Manager) applyTransferCommitOverridesOnPeerStateLocked(newPeerGroups ma
 			delete(m.localTransferOutHoldUntil, rgID)
 		}
 	}
+}
+
+// formatNotReadyForExplicitFailoverLocked snapshots Ready, ReadySince, and
+// ReadinessReasons while m.mu is held so single and batch failover refusals
+// never race concurrent SetRGReady updates (#20658).
+func formatNotReadyForExplicitFailoverLocked(rgID int, rg *RedundancyGroupState) error {
+	ready := rg.Ready
+	readySince := "<zero>"
+	if !rg.ReadySince.IsZero() {
+		readySince = rg.ReadySince.Format(time.RFC3339Nano)
+	}
+	reasons := append([]string(nil), rg.ReadinessReasons...)
+	return fmt.Errorf(
+		"local redundancy group %d not ready for explicit failover ready=%t ready_since=%s reasons=%v",
+		rgID,
+		ready,
+		readySince,
+		reasons,
+	)
 }

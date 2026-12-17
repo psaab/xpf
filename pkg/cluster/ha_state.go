@@ -86,9 +86,11 @@ type HARGState struct {
 // fields, and the parity test in status_ha_state_17095_test.go pins
 // them to agree on every gate input.
 func (m *Manager) HAState() HAState {
-	states := m.GroupStates()
-
+	// #20661: snapshot local groups and peer groups in ONE RLock hold so a
+	// handover cannot interleave across unlocked transfer-readiness callbacks
+	// and fabricate a dual-primary row.
 	m.mu.RLock()
+	states, transferFn := m.snapshotGroupStatesLocked()
 	peerAlive := m.peerAlive
 	peerNodeID := m.peerNodeID
 	localProtocol := normalizeHAProtocolVersion(m.localHAProtocolVersion)
@@ -124,6 +126,8 @@ func (m *Manager) HAState() HAState {
 	}
 	m.mu.RUnlock()
 
+	enrichGroupTransferReadiness(states, transferFn)
+
 	st := HAState{
 		LocalNodeID:                m.nodeID,
 		ClusterID:                  m.clusterID,
@@ -153,7 +157,6 @@ func (m *Manager) HAState() HAState {
 			Weight:          rg.Weight,
 			FailoverCount:   rg.FailoverCount,
 			LocalPriority:   rg.LocalPriority,
-			PeerPriority:    rg.PeerPriority,
 			MonitorFailures: append([]string(nil), rg.MonitorFails...),
 			TransferReady:   rg.TransferReady,
 			TransferReasons: append([]string(nil), rg.TransferReadinessReasons...),
@@ -173,6 +176,7 @@ func (m *Manager) HAState() HAState {
 				g.PeerState = pg.State
 				g.PeerStateKnown = true
 				g.PeerWeight = pg.Weight
+				g.PeerPriority = pg.Priority
 				g.PeerMonitorFailures = append([]string(nil), peerMonitorFails[rg.GroupID]...)
 				if pg.takeoverReadyKnown {
 					g.PeerTakeoverReadyKnown = true
