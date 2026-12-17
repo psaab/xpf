@@ -1,7 +1,9 @@
 package api
 
 import (
+	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -87,26 +89,39 @@ func (c *xpfCollector) initLBDescriptors() {
 		"Number of active stateful DNAT load-balancer reverse sessions in userspace-dp (#19580).",
 		nil, nil,
 	)
+	// Include canonical VIP address and backend target_port in per-backend
+	// metric labels so target-port-only or VIP-address-only replacements
+	// produce distinct Prometheus time series instead of continuing an
+	// unrelated cumulative counter (#20710).
+	lbBackendLabels := []string{"vip", "vip_address", "protocol", "port", "mode", "backend", "target_port"}
 	c.lbBackendPacketsTotal = prometheus.NewDesc(
 		"xpf_lb_backend_packets_total",
-		"Cumulative forward packets steered by the Maglev L4 load balancer to a backend (#19580).",
-		[]string{"vip", "protocol", "port", "mode", "backend"}, nil,
+		"Cumulative forward packets steered by the Maglev L4 load balancer to a backend (#19580, #20710).",
+		lbBackendLabels, nil,
 	)
 	c.lbBackendBytesTotal = prometheus.NewDesc(
 		"xpf_lb_backend_bytes_total",
-		"Cumulative forward L3 bytes steered by the Maglev L4 load balancer to a backend (#19580).",
-		[]string{"vip", "protocol", "port", "mode", "backend"}, nil,
+		"Cumulative forward L3 bytes steered by the Maglev L4 load balancer to a backend (#19580, #20710).",
+		lbBackendLabels, nil,
 	)
 	c.lbBackendConnectionsTotal = prometheus.NewDesc(
 		"xpf_lb_backend_connections_total",
-		"Cumulative connections steered by the Maglev L4 load balancer to a backend (#19580).",
-		[]string{"vip", "protocol", "port", "mode", "backend"}, nil,
+		"Cumulative connections steered by the Maglev L4 load balancer to a backend (#19580, #20710).",
+		lbBackendLabels, nil,
 	)
 	c.lbBackendWeight = prometheus.NewDesc(
 		"xpf_lb_backend_weight",
-		"Effective Maglev weight of a load-balancer backend (0 = gracefully draining, #19580).",
-		[]string{"vip", "protocol", "port", "mode", "backend"}, nil,
+		"Effective Maglev weight of a load-balancer backend (0 = gracefully draining, #19580, #20710).",
+		lbBackendLabels, nil,
 	)
+}
+
+func canonicalLBMetricAddr(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.Unmap().String()
+	}
+	return trimmed
 }
 
 func (c *xpfCollector) collectLBMetrics(ch chan<- prometheus.Metric) {
@@ -127,17 +142,20 @@ func (c *xpfCollector) collectLBMetrics(ch chan<- prometheus.Metric) {
 	}
 	for _, v := range st.VIPs {
 		portStr := strconv.Itoa(int(v.Port))
+		vipAddr := canonicalLBMetricAddr(v.Address)
 		for _, b := range v.Backends {
+			beAddr := canonicalLBMetricAddr(b.Address)
+			targetPortStr := strconv.Itoa(int(b.TargetPort))
 			if st.DataplaneStatsOK && !b.StatsUnavailable {
 				c.emitConstMetric(ch, c.lbBackendPacketsTotal, prometheus.CounterValue,
-					float64(b.Packets), v.Name, v.Protocol, portStr, v.Mode, b.Address)
+					float64(b.Packets), v.Name, vipAddr, v.Protocol, portStr, v.Mode, beAddr, targetPortStr)
 				c.emitConstMetric(ch, c.lbBackendBytesTotal, prometheus.CounterValue,
-					float64(b.Bytes), v.Name, v.Protocol, portStr, v.Mode, b.Address)
+					float64(b.Bytes), v.Name, vipAddr, v.Protocol, portStr, v.Mode, beAddr, targetPortStr)
 				c.emitConstMetric(ch, c.lbBackendConnectionsTotal, prometheus.CounterValue,
-					float64(b.Connections), v.Name, v.Protocol, portStr, v.Mode, b.Address)
+					float64(b.Connections), v.Name, vipAddr, v.Protocol, portStr, v.Mode, beAddr, targetPortStr)
 			}
 			c.emitConstMetric(ch, c.lbBackendWeight, prometheus.GaugeValue,
-				float64(b.Weight), v.Name, v.Protocol, portStr, v.Mode, b.Address)
+				float64(b.Weight), v.Name, vipAddr, v.Protocol, portStr, v.Mode, beAddr, targetPortStr)
 		}
 	}
 }

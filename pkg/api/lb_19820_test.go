@@ -102,7 +102,7 @@ func TestLBMetricsOmitMismatchedReplacementServiceCounters_19820(t *testing.T) {
 		strings.Contains(bodyMismatch, "xpf_lb_dnat_sessions_active") {
 		t.Fatalf("mismatched replacement service leaked old counters into /metrics:\n%s", bodyMismatch)
 	}
-	if !strings.Contains(bodyMismatch, `xpf_lb_backend_weight{backend="10.0.1.11",mode="dnat",port="443",protocol="tcp",vip="web"} 100`) {
+	if !strings.Contains(bodyMismatch, `xpf_lb_backend_weight{backend="10.0.1.11",mode="dnat",port="443",protocol="tcp",target_port="8443",vip="web",vip_address="203.0.113.10"} 100`) {
 		t.Fatalf("desired weight gauge missing during stats mismatch")
 	}
 
@@ -129,9 +129,9 @@ func TestLBMetricsOmitMismatchedReplacementServiceCounters_19820(t *testing.T) {
 	bodyMatch := scrape()
 	for _, want := range []string{
 		"xpf_lb_dnat_sessions_active 4",
-		`xpf_lb_backend_packets_total{backend="10.0.1.11",mode="dnat",port="443",protocol="tcp",vip="web"} 21`,
-		`xpf_lb_backend_bytes_total{backend="10.0.1.11",mode="dnat",port="443",protocol="tcp",vip="web"} 2400`,
-		`xpf_lb_backend_connections_total{backend="10.0.1.11",mode="dnat",port="443",protocol="tcp",vip="web"} 2`,
+		`xpf_lb_backend_packets_total{backend="10.0.1.11",mode="dnat",port="443",protocol="tcp",target_port="8443",vip="web",vip_address="203.0.113.10"} 21`,
+		`xpf_lb_backend_bytes_total{backend="10.0.1.11",mode="dnat",port="443",protocol="tcp",target_port="8443",vip="web",vip_address="203.0.113.10"} 2400`,
+		`xpf_lb_backend_connections_total{backend="10.0.1.11",mode="dnat",port="443",protocol="tcp",target_port="8443",vip="web",vip_address="203.0.113.10"} 2`,
 	} {
 		if !strings.Contains(bodyMatch, want) {
 			t.Errorf("converged /metrics missing %q", want)

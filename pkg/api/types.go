@@ -457,10 +457,15 @@ type SessionEntry struct {
 	// Application is the resolved application name (#3419 M1), mirroring
 	// gRPC's appid.ResolveSessionName. Empty when enrichment is unavailable.
 	Application string `json:"application,omitempty"`
-	FwdPackets  uint64 `json:"fwd_packets"`
-	FwdBytes    uint64 `json:"fwd_bytes"`
-	RevPackets  uint64 `json:"rev_packets"`
-	RevBytes    uint64 `json:"rev_bytes"`
+	// AppID and ApplicationCategory mirror gRPC SessionEntry fields 32/33
+	// (#20368, #20678) so REST consumers can distinguish custom L7 categories
+	// and same-named L4 vs L7 classifications without name-only heuristics.
+	AppID               uint32 `json:"app_id,omitempty"`
+	ApplicationCategory string `json:"application_category,omitempty"`
+	FwdPackets          uint64 `json:"fwd_packets"`
+	FwdBytes            uint64 `json:"fwd_bytes"`
+	RevPackets          uint64 `json:"rev_packets"`
+	RevBytes            uint64 `json:"rev_bytes"`
 	// NAT keeps the human-readable summary, but a session with BOTH SNAT
 	// and DNAT now joins both parts instead of the DNAT branch overwriting
 	// the SNAT branch (#3419 H2). The structured NatSrc*/NatDst* fields

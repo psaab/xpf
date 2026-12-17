@@ -672,25 +672,34 @@ func (s *Server) configShowHandler(w http.ResponseWriter, r *http.Request) {
 		_, tree, nodeID, _ = s.store.ShowConfigSnapshot(normTarget)
 	}
 
+	showVariant := "show|" + normTarget + "|" + normFormat + "|" + strings.Join(path, " ")
+	etag := configstore.ConfigTreeETagVariant(tree, showVariant)
 	var output string
 	if normFormat == "inheritance" {
+		// Inheritance expansion can return a 400 error; preserve that
+		// validation before answering 304 (#20778).
 		inh, err := configstore.RenderShowInheritanceRedacted(tree, path, nodeID)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if checkIfNoneMatch(w, r, etag) {
+			return
+		}
 		output = inh
 	} else {
-		output = configstore.RenderShowRedacted(tree, path, normFormat)
-	}
-	showVariant := "show|" + normTarget + "|" + normFormat + "|" + strings.Join(path, " ")
-	etag := configstore.ConfigTreeETagVariant(tree, showVariant)
-	if checkIfNoneMatch(w, r, etag) {
-		return
+		// #20778: check conditional validator against the immutable snapshot
+		// before allocating/rendering the discarded redacted body on 304 hits.
+		if checkIfNoneMatch(w, r, etag) {
+			return
+		}
+		output = renderConfigShowRedacted(tree, path, normFormat)
 	}
 	setConfigETag(w, etag)
 	writeOK(w, TextResponse{Output: output})
 }
+
+var renderConfigShowRedacted = configstore.RenderShowRedacted
 
 func (s *Server) configExportHandler(w http.ResponseWriter, r *http.Request) {
 	format := r.URL.Query().Get("format")
@@ -712,12 +721,12 @@ func (s *Server) configExportHandler(w http.ResponseWriter, r *http.Request) {
 	} else if s.store != nil {
 		_, tree, _, _ = s.store.ShowConfigSnapshot("active")
 	}
-	output := configstore.RenderShowRedacted(tree, nil, format)
 	exportVariant := "export|" + format
 	etag := configstore.ConfigTreeETagVariant(tree, exportVariant)
 	if checkIfNoneMatch(w, r, etag) {
 		return
 	}
+	output := renderConfigShowRedacted(tree, nil, format)
 	setConfigETag(w, etag)
 	writeOK(w, TextResponse{Output: output})
 }

@@ -141,8 +141,8 @@ func TestLoadBalancerHealthAgentAPIAndMetrics(t *testing.T) {
 		"xpf_lb_vips_configured 1",
 		"xpf_lb_agents_active 1",
 		"xpf_lb_dnat_sessions_active 7",
-		`xpf_lb_backend_packets_total{backend="10.0.1.11",mode="dnat",port="443",protocol="tcp",vip="web"} 500`,
-		`xpf_lb_backend_weight{backend="10.0.1.12",mode="dnat",port="443",protocol="tcp",vip="web"} 0`,
+		`xpf_lb_backend_packets_total{backend="10.0.1.11",mode="dnat",port="443",protocol="tcp",target_port="8443",vip="web",vip_address="203.0.113.10"} 500`,
+		`xpf_lb_backend_weight{backend="10.0.1.12",mode="dnat",port="443",protocol="tcp",target_port="0",vip="web",vip_address="203.0.113.10"} 0`,
 	} {
 		if !strings.Contains(metricsBody, want) {
 			t.Errorf("expected metric %q in /metrics output", want)

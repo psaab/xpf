@@ -12,7 +12,57 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
 	"github.com/psaab/xpf/pkg/dhcp"
+	"github.com/psaab/xpf/pkg/linkstate"
+	"github.com/vishvananda/netlink"
 )
+
+var (
+	apiNetInterfaceByName = net.InterfaceByName
+	apiNetlinkLinkByName  = netlink.LinkByName
+	apiReadOperStateFile  = os.ReadFile
+)
+
+// apiLinkOperStatus evaluates physical link carrier status using the shared
+// linkstate.Up predicate (#20764). Administrative IFF_UP never overrides a
+// definite OperDown/OperLowerLayerDown state; admin fallback applies solely
+// when OperState is OperUnknown (e.g., virtual devices). When neither netlink
+// nor sysfs operstate can be read, returns ("unknown", false) instead of
+// synthesizing Up from IFF_UP.
+func apiLinkOperStatus(kernelName string, fallbackFlags net.Flags) (state string, known bool) {
+	if nlLink, err := apiNetlinkLinkByName(kernelName); err == nil && nlLink != nil && nlLink.Attrs() != nil {
+		if linkstate.Up(nlLink.Attrs()) {
+			return "up", true
+		}
+		return "down", true
+	}
+	data, err := apiReadOperStateFile("/sys/class/net/" + kernelName + "/operstate")
+	if err != nil {
+		return "unknown", false
+	}
+	var oper netlink.LinkOperState
+	switch strings.TrimSpace(string(data)) {
+	case "up":
+		oper = netlink.OperUp
+	case "unknown":
+		oper = netlink.OperUnknown
+	case "down":
+		oper = netlink.OperDown
+	case "lowerlayerdown":
+		oper = netlink.OperLowerLayerDown
+	case "dormant":
+		oper = netlink.OperDormant
+	case "testing":
+		oper = netlink.OperTesting
+	case "notpresent":
+		oper = netlink.OperNotPresent
+	default:
+		return "unknown", false
+	}
+	if linkstate.Up(&netlink.LinkAttrs{Flags: fallbackFlags, OperState: oper}) {
+		return "up", true
+	}
+	return "down", true
+}
 
 func (s *Server) interfacesHandler(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.store.ActiveConfig()
@@ -131,17 +181,13 @@ func (s *Server) writeInterfacesTerse(w http.ResponseWriter, cfg *config.Config,
 		// Physical RETH member: show aenet --> rethN[.M]
 		if rethName, ok := physToReth[baseName]; ok {
 			kernelIf := config.LinuxIfName(baseName)
-			iface, err := net.InterfaceByName(kernelIf)
+			iface, err := apiNetInterfaceByName(kernelIf)
 			admin, link := "down", "down"
 			if err == nil {
 				if iface.Flags&net.FlagUp != 0 {
 					admin = "up"
 				}
-				if data, err := os.ReadFile("/sys/class/net/" + kernelIf + "/operstate"); err == nil {
-					if strings.TrimSpace(string(data)) == "up" {
-						link = "up"
-					}
-				}
+				link, _ = apiLinkOperStatus(kernelIf, iface.Flags)
 			}
 			aenetTarget := rethName
 			if parts := strings.SplitN(ifName, ".", 2); len(parts) == 2 {
@@ -154,17 +200,13 @@ func (s *Server) writeInterfacesTerse(w http.ResponseWriter, cfg *config.Config,
 		// RETH interface: get addresses from config, status from physical member
 		if physMember, ok := rethToPhys[baseName]; ok {
 			kernelPhys := config.LinuxIfName(physMember)
-			iface, err := net.InterfaceByName(kernelPhys)
+			iface, err := apiNetInterfaceByName(kernelPhys)
 			admin, link := "down", "down"
 			if err == nil {
 				if iface.Flags&net.FlagUp != 0 {
 					admin = "up"
 				}
-				if data, err := os.ReadFile("/sys/class/net/" + kernelPhys + "/operstate"); err == nil {
-					if strings.TrimSpace(string(data)) == "up" {
-						link = "up"
-					}
-				}
+				link, _ = apiLinkOperStatus(kernelPhys, iface.Flags)
 			}
 			var addrs []string
 			if ifCfg, ok := config.LookupInterface(cfg, baseName); ok {
@@ -191,18 +233,14 @@ func (s *Server) writeInterfacesTerse(w http.ResponseWriter, cfg *config.Config,
 		// correctly. Plain LinuxIfName would mis-resolve gr-0/0/0.0
 		// to gr-0-0-0.0 (#1565).
 		kernelName := cfg.ResolveKernelIfName(ifName)
-		iface, err := net.InterfaceByName(kernelName)
+		iface, err := apiNetInterfaceByName(kernelName)
 		admin, link := "down", "down"
 		var addrs []string
 		if err == nil {
 			if iface.Flags&net.FlagUp != 0 {
 				admin = "up"
 			}
-			if data, err := os.ReadFile("/sys/class/net/" + kernelName + "/operstate"); err == nil {
-				if strings.TrimSpace(string(data)) == "up" {
-					link = "up"
-				}
-			}
+			link, _ = apiLinkOperStatus(kernelName, iface.Flags)
 			if ifAddrs, err := iface.Addrs(); err == nil {
 				for _, a := range ifAddrs {
 					addrs = append(addrs, a.String())
@@ -236,20 +274,18 @@ func (s *Server) writeInterfacesDetail(w http.ResponseWriter, cfg *config.Config
 		// Translate Junos config name to Linux kernel ifname before
 		// kernel lookups (#1565).
 		kernel := cfg.ResolveKernelIfName(ifName)
-		iface, err := net.InterfaceByName(kernel)
+		iface, err := apiNetInterfaceByName(kernel)
 		if err != nil {
 			fmt.Fprintf(&b, "Interface: %s, Not present\n\n", ifName)
 			continue
 		}
 
 		linkUp := "Down"
-		if iface.Flags&net.FlagUp != 0 {
+		switch st, _ := apiLinkOperStatus(kernel, iface.Flags); st {
+		case "up":
 			linkUp = "Up"
-		}
-		if data, err := os.ReadFile("/sys/class/net/" + kernel + "/operstate"); err == nil {
-			if strings.TrimSpace(string(data)) == "up" {
-				linkUp = "Up"
-			}
+		case "unknown":
+			linkUp = "Unknown"
 		}
 
 		fmt.Fprintf(&b, "Interface: %s, Physical link is %s\n", ifName, linkUp)

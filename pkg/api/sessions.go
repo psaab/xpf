@@ -644,59 +644,7 @@ func peerSessionsRequestWithBound(r *http.Request, limit, pageSize int) *pb.GetS
 	return req
 }
 
-// sessionListFromPB maps a protobuf session-list response (the peer node's
-// view) onto the REST SessionListResponse shape (#3423 M5).
-func sessionListFromPB(p *pb.GetSessionsResponse) *SessionListResponse {
-	out := &SessionListResponse{
-		Total:         int(p.GetTotal()),
-		Limit:         int(p.GetLimit()),
-		Offset:        int(p.GetOffset()),
-		NextPageToken: p.GetNextPageToken(),
-		NodeID:        int(p.GetNodeId()),
-		Sessions:      make([]SessionEntry, 0, len(p.GetSessions())),
-	}
-	for _, e := range p.GetSessions() {
-		out.Sessions = append(out.Sessions, sessionEntryFromPB(e))
-	}
-	return out
-}
-
-// sessionEntryFromPB maps one protobuf SessionEntry onto the REST shape.
-func sessionEntryFromPB(e *pb.SessionEntry) SessionEntry {
-	return SessionEntry{
-		SrcAddr:          e.GetSrcAddr(),
-		DstAddr:          e.GetDstAddr(),
-		SrcPort:          uint16(e.GetSrcPort()),
-		DstPort:          uint16(e.GetDstPort()),
-		Protocol:         e.GetProtocol(),
-		State:            e.GetState(),
-		PolicyID:         e.GetPolicyId(),
-		PolicyName:       e.GetPolicyName(),
-		IngressZoneName:  e.GetIngressZoneName(),
-		EgressZoneName:   e.GetEgressZoneName(),
-		InZone:           uint16(e.GetIngressZone()),
-		OutZone:          uint16(e.GetEgressZone()),
-		IngressInterface: e.GetIngressInterface(),
-		EgressInterface:  e.GetEgressInterface(),
-		Application:      e.GetApplication(),
-		FwdPackets:       e.GetFwdPackets(),
-		FwdBytes:         e.GetFwdBytes(),
-		RevPackets:       e.GetRevPackets(),
-		RevBytes:         e.GetRevBytes(),
-		NAT:              e.GetNat(),
-		NATSrcAddr:       e.GetNatSrcAddr(),
-		NATSrcPort:       uint16(e.GetNatSrcPort()),
-		NATDstAddr:       e.GetNatDstAddr(),
-		NATDstPort:       uint16(e.GetNatDstPort()),
-		Age:              e.GetAgeSeconds(),
-		Idle:             e.GetIdleSeconds(),
-		Timeout:          e.GetTimeoutSeconds(),
-		SessionID:        e.GetSessionId(),
-		HAActive:         e.GetHaActive(),
-		HAState:          e.GetHaState(),
-		Origin:           e.GetOrigin(),
-	}
-}
+// sessionListFromPB and sessionEntryFromPB live in sessions_wire.go (#20678).
 
 // sessionSummaryFromPB maps a protobuf session summary (the peer node's view)
 // onto the REST SessionSummary shape (#3423 M5). The peer carries its OWN
@@ -1245,11 +1193,12 @@ type sessionEgressKey = config.SessionIfaceKey
 // active state. It mirrors the maps the gRPC sessionFilter precomputes
 // (#3419 M1/M4/M6) so the REST session view exposes the same fields.
 type sessionView struct {
-	zoneNames   map[uint16]string
-	zoneIDs     map[string]uint32
-	policyNames map[uint32]string
-	appNames    map[config.AssignedAppID]string
-	appFallback *appid.FallbackIndex
+	zoneNames     map[uint16]string
+	zoneIDs       map[string]uint32
+	policyNames   map[uint32]string
+	appNames      map[config.AssignedAppID]string
+	appCategories map[config.AssignedAppID]string
+	appFallback   *appid.FallbackIndex
 	// zoneIfaces holds EVERY interface bound to a zone, not just the first
 	// (#6960): collapsing a multi-interface zone to zone.Interfaces[0] made
 	// the ingress arm of the interface filter independent of the session, so
@@ -1271,6 +1220,7 @@ type sessionView struct {
 func (s *Server) buildSessionView() sessionView {
 	v := sessionView{
 		zoneNames:            make(map[uint16]string),
+		appCategories:        make(map[config.AssignedAppID]string),
 		zoneIfaces:           make(map[uint16][]string),
 		egressIfaces:         make(map[sessionEgressKey]string),
 		ambiguousKeys:        make(map[sessionEgressKey]struct{}),
@@ -1747,6 +1697,7 @@ func sessionEntryV4(key dataplane.SessionKey, val dataplane.SessionValue, now ui
 		outIf = view.zoneNames[val.EgressZone]
 	}
 	haActive, haState := sessionHAForView(view, inIf, outIf, val.IngressZone, val.EgressZone)
+	appName, appID, appCat := resolveRESTSessionApp(view, key.Protocol, ntohs(key.SrcPort), ntohs(key.DstPort), val.AppID)
 	se := SessionEntry{
 		SrcAddr:  net.IP(key.SrcIP[:]).String(),
 		DstAddr:  net.IP(key.DstIP[:]).String(),
@@ -1756,23 +1707,25 @@ func sessionEntryV4(key dataplane.SessionKey, val dataplane.SessionValue, now ui
 		State:    sessionStateName(val.State),
 		PolicyID: val.PolicyID,
 		// #4626: reserved ids must not be resolved through the compiled map.
-		PolicyName:       dataplane.SessionPolicyName(view.policyNames, val.PolicyID),
-		IngressZoneName:  view.zoneNames[val.IngressZone],
-		EgressZoneName:   view.zoneNames[val.EgressZone],
-		InZone:           val.IngressZone,
-		OutZone:          val.EgressZone,
-		IngressInterface: inIf,
-		EgressInterface:  outIf,
-		Application:      appid.ResolveSessionNameWithIndex(view.appNames, view.cfg, view.appFallback, key.Protocol, ntohs(key.SrcPort), ntohs(key.DstPort), val.AppID),
-		FwdPackets:       val.FwdPackets,
-		FwdBytes:         val.FwdBytes,
-		RevPackets:       val.RevPackets,
-		RevBytes:         val.RevBytes,
-		Timeout:          val.Timeout,
-		SessionID:        val.SessionID,
-		HAActive:         haActive,
-		HAState:          haState,
-		Origin:           sessionOriginLabel(val.Flags),
+		PolicyName:          dataplane.SessionPolicyName(view.policyNames, val.PolicyID),
+		IngressZoneName:     view.zoneNames[val.IngressZone],
+		EgressZoneName:      view.zoneNames[val.EgressZone],
+		InZone:              val.IngressZone,
+		OutZone:             val.EgressZone,
+		IngressInterface:    inIf,
+		EgressInterface:     outIf,
+		Application:         appName,
+		AppID:               appID,
+		ApplicationCategory: appCat,
+		FwdPackets:          val.FwdPackets,
+		FwdBytes:            val.FwdBytes,
+		RevPackets:          val.RevPackets,
+		RevBytes:            val.RevBytes,
+		Timeout:             val.Timeout,
+		SessionID:           val.SessionID,
+		HAActive:            haActive,
+		HAState:             haState,
+		Origin:              sessionOriginLabel(val.Flags),
 	}
 	if val.Created > 0 && now > val.Created {
 		se.Age = int64(now - val.Created)
@@ -1807,6 +1760,7 @@ func sessionEntryV6(key dataplane.SessionKeyV6, val dataplane.SessionValueV6, no
 		outIf = view.zoneNames[val.EgressZone]
 	}
 	haActive, haState := sessionHAForView(view, inIf, outIf, val.IngressZone, val.EgressZone)
+	appName, appID, appCat := resolveRESTSessionApp(view, key.Protocol, ntohs(key.SrcPort), ntohs(key.DstPort), val.AppID)
 	se := SessionEntry{
 		SrcAddr:  net.IP(key.SrcIP[:]).String(),
 		DstAddr:  net.IP(key.DstIP[:]).String(),
@@ -1816,23 +1770,25 @@ func sessionEntryV6(key dataplane.SessionKeyV6, val dataplane.SessionValueV6, no
 		State:    sessionStateName(val.State),
 		PolicyID: val.PolicyID,
 		// #4626: reserved ids must not be resolved through the compiled map.
-		PolicyName:       dataplane.SessionPolicyName(view.policyNames, val.PolicyID),
-		IngressZoneName:  view.zoneNames[val.IngressZone],
-		EgressZoneName:   view.zoneNames[val.EgressZone],
-		InZone:           val.IngressZone,
-		OutZone:          val.EgressZone,
-		IngressInterface: inIf,
-		EgressInterface:  outIf,
-		Application:      appid.ResolveSessionNameWithIndex(view.appNames, view.cfg, view.appFallback, key.Protocol, ntohs(key.SrcPort), ntohs(key.DstPort), val.AppID),
-		FwdPackets:       val.FwdPackets,
-		FwdBytes:         val.FwdBytes,
-		RevPackets:       val.RevPackets,
-		RevBytes:         val.RevBytes,
-		Timeout:          val.Timeout,
-		SessionID:        val.SessionID,
-		HAActive:         haActive,
-		HAState:          haState,
-		Origin:           sessionOriginLabel(val.Flags),
+		PolicyName:          dataplane.SessionPolicyName(view.policyNames, val.PolicyID),
+		IngressZoneName:     view.zoneNames[val.IngressZone],
+		EgressZoneName:      view.zoneNames[val.EgressZone],
+		InZone:              val.IngressZone,
+		OutZone:             val.EgressZone,
+		IngressInterface:    inIf,
+		EgressInterface:     outIf,
+		Application:         appName,
+		AppID:               appID,
+		ApplicationCategory: appCat,
+		FwdPackets:          val.FwdPackets,
+		FwdBytes:            val.FwdBytes,
+		RevPackets:          val.RevPackets,
+		RevBytes:            val.RevBytes,
+		Timeout:             val.Timeout,
+		SessionID:           val.SessionID,
+		HAActive:            haActive,
+		HAState:             haState,
+		Origin:              sessionOriginLabel(val.Flags),
 	}
 	if val.Created > 0 && now > val.Created {
 		se.Age = int64(now - val.Created)
