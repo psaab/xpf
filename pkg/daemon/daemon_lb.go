@@ -161,6 +161,9 @@ func (d *Daemon) stopLBAgentPeerSync() {
 		return
 	}
 	d.lbSyncShuttingDown.Store(true)
+	if ss := d.getSessionSync(); ss != nil {
+		ss.ResetLBAgentPeerState()
+	}
 	d.lbSyncMu.Lock()
 	cancel := d.lbSyncCancel
 	done := d.lbSyncDone
@@ -184,6 +187,8 @@ func (d *Daemon) wireLBAgentPeerSyncCallbacks(ss *cluster.SessionSync) {
 		return
 	}
 	importCh, _ := d.ensureLBAgentSyncLoop()
+	assembler := lb.NewAgentSyncAssembler()
+	ss.SetOnLBAgentPeerDisconnected(assembler.Reset)
 	d.lb.SetOnAgentStateNotify(func() {
 		d.syncLocalLBAgentsToPeer()
 	})
@@ -192,15 +197,16 @@ func (d *Daemon) wireLBAgentPeerSyncCallbacks(ss *cluster.SessionSync) {
 		if err := json.Unmarshal(raw, &snap); err != nil {
 			return err
 		}
-		if err := lb.ValidatePeerAgentState(snap); err != nil {
+		assembled, recvAt, complete, err := assembler.Add(snap, time.Now())
+		if err != nil {
 			return err
 		}
-		if d.lbSyncShuttingDown.Load() {
+		if !complete || d.lbSyncShuttingDown.Load() {
 			return nil
 		}
 		batch := lbAgentImportBatch{
-			snap:       snap,
-			receivedAt: time.Now(),
+			snap:       assembled,
+			receivedAt: recvAt,
 		}
 		select {
 		case importCh <- batch:
@@ -231,12 +237,14 @@ func (d *Daemon) sendLatestLocalLBAgentsToPeer() {
 		return
 	}
 	snap := d.lb.ExportLocalAgentState()
-	raw, err := json.Marshal(snap)
+	frames, err := lb.MarshalAgentSyncFrames(snap, cluster.MaxLBAgentSyncFramePayload)
 	if err != nil {
 		slog.Warn("load-balancer: failed to encode health-agent sync snapshot", "err", err)
 		return
 	}
-	ss.QueueLBAgentState(raw)
+	if !ss.QueueLBAgentStateFrames(frames) && ss.IsConnected() {
+		slog.Warn("load-balancer: failed to queue health-agent sync snapshot frames", "parts", len(frames))
+	}
 }
 
 func (d *Daemon) syncLocalLBAgentsToPeer() {

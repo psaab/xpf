@@ -21,16 +21,52 @@ const (
 
 	// maxLBAgentSyncPayload caps the JSON payload + fullSetSeq trailer at 512 KiB.
 	maxLBAgentSyncPayload = 512 * 1024
+
+	// MaxLBAgentSyncFramePayload is the exact per-frame JSON payload budget
+	// available inside syncMsgLBAgentState after reserving fullSetSeqTrailerLen
+	// (#20747).
+	MaxLBAgentSyncFramePayload = maxLBAgentSyncPayload - fullSetSeqTrailerLen
 )
 
-// QueueLBAgentState sends a sequenced full-set LB health-agent snapshot to the
-// connected HA peer (#20174). Returns true when the frame was written.
-func (s *SessionSync) QueueLBAgentState(base []byte) bool {
-	if s == nil || len(base) == 0 {
-		return false
+// SetOnLBAgentPeerDisconnected registers a replaceable callback invoked after
+// peer incarnation retirement (full disconnect, supersession/epoch-raise, or
+// boot-ID switch), strictly outside SessionSync locks, so partial multipart LB
+// health-agent assemblies are discarded immediately (#20747).
+func (s *SessionSync) SetOnLBAgentPeerDisconnected(fn func()) {
+	if s == nil {
+		return
 	}
-	conn := s.getActiveConn()
-	if conn == nil {
+	if fn == nil {
+		s.onLBAgentReset.Store(nil)
+		return
+	}
+	f := fn
+	s.onLBAgentReset.Store(&f)
+}
+
+func (s *SessionSync) notifyLBAgentPeerReset() {
+	if s == nil {
+		return
+	}
+	if fn := s.onLBAgentReset.Load(); fn != nil {
+		(*fn)()
+	}
+}
+
+// ResetLBAgentPeerState clears the registered LB peer-disconnect reset hook
+// and invokes it once so teardown discards any buffered partial multipart
+// assembly without retaining the retired receiver (#20747).
+func (s *SessionSync) ResetLBAgentPeerState() {
+	if s == nil {
+		return
+	}
+	if fn := s.onLBAgentReset.Swap(nil); fn != nil {
+		(*fn)()
+	}
+}
+
+func (s *SessionSync) sendLBAgentStateOnConn(conn net.Conn, base []byte) bool {
+	if s == nil || conn == nil || len(base) == 0 {
 		return false
 	}
 	if len(base)+fullSetSeqTrailerLen > maxLBAgentSyncPayload {
@@ -52,6 +88,44 @@ func (s *SessionSync) QueueLBAgentState(base []byte) bool {
 	}
 	slog.Debug("cluster sync: LB health-agent snapshot sent", "bytes", len(base), "seq", seq)
 	return true
+}
+
+// QueueLBAgentStateFrames sends one or more sequenced LB health-agent snapshot
+// frames in order over a single pinned HA peer connection (#20747), preventing
+// dual-fabric reordering across parts. Pre-validates every frame against
+// maxLBAgentSyncPayload before writing so an oversized multipart batch is
+// rejected cleanly without emitting partial frames.
+func (s *SessionSync) QueueLBAgentStateFrames(frames [][]byte) bool {
+	if s == nil || len(frames) == 0 {
+		return false
+	}
+	conn := s.getActiveConn()
+	if conn == nil {
+		return false
+	}
+	for i, base := range frames {
+		if len(base) == 0 || len(base)+fullSetSeqTrailerLen > maxLBAgentSyncPayload {
+			slog.Warn("cluster sync: refusing invalid or oversize LB health-agent snapshot frame",
+				"part", i, "parts", len(frames), "bytes", len(base)+fullSetSeqTrailerLen, "cap", maxLBAgentSyncPayload)
+			s.stats.MalformedRecordsDropped.Add(1)
+			return false
+		}
+	}
+	for _, base := range frames {
+		if !s.sendLBAgentStateOnConn(conn, base) {
+			return false
+		}
+	}
+	return true
+}
+
+// QueueLBAgentState sends a sequenced full-set LB health-agent snapshot to the
+// connected HA peer (#20174). Returns true when the frame was written.
+func (s *SessionSync) QueueLBAgentState(base []byte) bool {
+	if s == nil || len(base) == 0 {
+		return false
+	}
+	return s.sendLBAgentStateOnConn(s.getActiveConn(), base)
 }
 
 func (s *SessionSync) handleLBAgentState(_ net.Conn, payload []byte) bool {

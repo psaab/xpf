@@ -1328,6 +1328,10 @@ type SessionSync struct {
 	// non-nil error rejects the frame before advancing lbAgentRecvSeq or
 	// refreshing peer liveness.
 	OnLBAgentStateReceived func(payload []byte) error
+	// onLBAgentReset holds a replaceable reset hook invoked after peer
+	// incarnation retirement (full disconnect, supersession/epoch-raise, or
+	// boot-ID switch) once SessionSync locks are released (#20747).
+	onLBAgentReset atomic.Pointer[func()]
 	// OnRemoteFailover is called when the peer requests a transfer-out for one RG.
 	// reqID is the request-scoped identifier carried on the wire; the demoted
 	// owner binds its auto-restore lease to it so a stale commit cannot clear a

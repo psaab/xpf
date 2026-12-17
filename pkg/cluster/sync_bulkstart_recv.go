@@ -210,6 +210,9 @@ func (s *SessionSync) handleBulkStart(conn net.Conn, payload []byte) bool {
 	s.mu.Lock()
 	pc := s.classifyPrimeLocked(conn, switched, priorInc.known())
 	s.mu.Unlock()
+	if pc.retired {
+		s.notifyLBAgentPeerReset()
+	}
 	if pc.announce && s.OnPeerConnected != nil {
 		// No install classified this reboot, so the new process's
 		// OnPeerConnected comes from here.

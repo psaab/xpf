@@ -1075,6 +1075,12 @@ func (s *SessionSync) installConn(fabricIdx int, conn net.Conn) connColdPrimeDec
 		return connColdPrimeDecision{activeBefore: -1, activeAfter: -1}
 	}
 	s.retirePeerClosedSlot(fabricIdx, conn)
+	retired := false
+	defer func() {
+		if retired {
+			s.notifyLBAgentPeerReset()
+		}
+	}()
 	s.mu.Lock()
 	if s.unkeyedAuthorityExpired() {
 		s.mu.Unlock()
@@ -1233,6 +1239,7 @@ func (s *SessionSync) installConn(fabricIdx int, conn net.Conn) connColdPrimeDec
 		// disconnect would otherwise inherit them and pass gates before
 		// advertising). No seed: the new incarnation starts unlearned.
 		s.retirePeerIncarnationLocked(nil)
+		retired = true
 		s.evictStaleIncarnationConnsLocked(fabricIdx, retiredIdentity)
 		if installed := s.installedPeerIdentityLocked(retiredIdentity); installed.known() {
 			s.peerIdentity = installed
@@ -1557,6 +1564,12 @@ func (s *SessionSync) fabricConnectLoop(ctx context.Context, fabricIdx int, peer
 	}
 }
 func (s *SessionSync) handleDisconnect(conn net.Conn) {
+	retired := false
+	defer func() {
+		if retired {
+			s.notifyLBAgentPeerReset()
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.peerSnaps.peerSnapshotProtocolWriteMu.Lock()
@@ -1663,6 +1676,7 @@ func (s *SessionSync) handleDisconnect(conn net.Conn) {
 		// list lived only here; the supersession and boot-ID-switch
 		// advances inherited everything below the capability triple.
 		s.retirePeerIncarnationLocked(nil)
+		retired = true
 		// #15274 C03-02: the authoritative peer process identity is
 		// incarnation-scoped exactly like the capability set above. A full
 		// disconnect ends the incarnation; leaving the identity latched

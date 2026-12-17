@@ -1,15 +1,31 @@
 package lb
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const agentSyncWireVersion uint8 = 1
+const (
+	agentSyncWireVersion          uint8 = 1
+	agentSyncMultipartWireVersion uint8 = 2
+
+	// MaxAgentSyncParts caps the number of frames in one multipart LB
+	// health-agent HA sync snapshot (#20747).
+	MaxAgentSyncParts = 256
+
+	// maxAgentSyncAssemblyAge bounds how long an incomplete multipart LB
+	// health-agent assembly may remain open before being discarded (#20747).
+	maxAgentSyncAssemblyAge = 30 * time.Second
+)
+
+var agentSyncPartIDGen atomic.Uint64
 
 // ReplicatedBackendSpec is one health-agent backend override carried in an HA
 // peer replication snapshot (#20174).
@@ -33,10 +49,18 @@ type ReplicatedAgentEntry struct {
 // agents replicated to the HA peer over the authenticated cluster sync channel
 // so RG failover preserves drained/removed backends until their original lease
 // deadline without resurrecting static seeds (#20174).
+//
+// Small snapshots omit PartID/PartIndex/PartTotal (single-frame full set).
+// Oversized snapshots exceeding the per-frame HA sync budget split across
+// PartTotal >= 2 ordered frames sharing a non-zero PartID and are committed
+// atomically by AgentSyncAssembler only once all parts arrive (#20747).
 type AgentSyncSnapshot struct {
-	Version uint8                  `json:"version"`
-	Seq     uint64                 `json:"seq"`
-	Agents  []ReplicatedAgentEntry `json:"agents,omitempty"`
+	Version   uint8                  `json:"version"`
+	Seq       uint64                 `json:"seq"`
+	PartID    uint64                 `json:"part_id,omitempty"`
+	PartIndex int                    `json:"part_index,omitempty"`
+	PartTotal int                    `json:"part_total,omitempty"`
+	Agents    []ReplicatedAgentEntry `json:"agents,omitempty"`
 }
 
 // SetOnAgentStateChange installs a callback invoked outside m.mu whenever
@@ -171,25 +195,66 @@ type validatedReplicatedAgent struct {
 	backends  map[string][]agentBackendSpec
 }
 
-// ValidatePeerAgentState performs stateless validation of an incoming HA peer
-// health-agent snapshot without acquiring any locks or touching dataplane IPC,
-// so SessionSync.receiveLoop can reject malformed payloads before refreshing
-// peer liveness (#20174).
+// ValidatePeerAgentState performs stateless validation of an incoming complete
+// HA peer health-agent snapshot without acquiring any locks or touching
+// dataplane IPC, so SessionSync.receiveLoop can reject malformed payloads
+// before refreshing peer liveness (#20174).
 func ValidatePeerAgentState(snap AgentSyncSnapshot) error {
 	_, err := parsePeerAgentState(snap)
 	return err
 }
 
+// ValidatePeerAgentStatePart performs stateless validation of either a
+// single-frame complete snapshot (Version=1, PartTotal=0) or one bounded
+// fragment of a multipart AgentSyncSnapshot (Version=2, PartTotal>=2) (#20747).
+// Requiring Version=2 on multipart frames ensures pre-#20747 HA peers reject
+// partial frames cleanly rather than applying each part as a full-set wipe.
+func ValidatePeerAgentStatePart(snap AgentSyncSnapshot) error {
+	if snap.PartTotal == 0 {
+		if snap.PartID != 0 || snap.PartIndex != 0 {
+			return fmt.Errorf("single-frame LB agent sync snapshot must not set part_id=%d part_index=%d",
+				snap.PartID, snap.PartIndex)
+		}
+		_, err := parsePeerAgentState(snap)
+		return err
+	}
+	if snap.Version != agentSyncMultipartWireVersion {
+		return fmt.Errorf("multipart LB agent sync requires version %d, got %d",
+			agentSyncMultipartWireVersion, snap.Version)
+	}
+	if snap.PartID == 0 {
+		return fmt.Errorf("multipart LB agent sync snapshot requires non-zero part_id")
+	}
+	if snap.PartTotal < 2 || snap.PartTotal > MaxAgentSyncParts {
+		return fmt.Errorf("multipart LB agent sync part_total %d out of range [2..%d]",
+			snap.PartTotal, MaxAgentSyncParts)
+	}
+	if snap.PartIndex < 0 || snap.PartIndex >= snap.PartTotal {
+		return fmt.Errorf("multipart LB agent sync part_index %d out of range [0..%d)",
+			snap.PartIndex, snap.PartTotal)
+	}
+	_, err := parsePeerAgentEntries(agentSyncWireVersion, snap.Agents)
+	return err
+}
+
 func parsePeerAgentState(snap AgentSyncSnapshot) ([]validatedReplicatedAgent, error) {
-	if snap.Version != agentSyncWireVersion {
-		return nil, fmt.Errorf("unsupported LB agent sync version %d", snap.Version)
+	if snap.PartID != 0 || snap.PartIndex != 0 || snap.PartTotal != 0 {
+		return nil, fmt.Errorf("unreassembled multipart LB agent sync snapshot (part %d/%d id=%d)",
+			snap.PartIndex, snap.PartTotal, snap.PartID)
 	}
-	if len(snap.Agents) > MaxAgents {
-		return nil, fmt.Errorf("too many replicated LB agents (%d > max %d)", len(snap.Agents), MaxAgents)
+	return parsePeerAgentEntries(snap.Version, snap.Agents)
+}
+
+func parsePeerAgentEntries(version uint8, agents []ReplicatedAgentEntry) ([]validatedReplicatedAgent, error) {
+	if version != agentSyncWireVersion {
+		return nil, fmt.Errorf("unsupported LB agent sync version %d", version)
 	}
-	parsed := make([]validatedReplicatedAgent, 0, len(snap.Agents))
-	seenAgents := make(map[string]struct{}, len(snap.Agents))
-	for _, ae := range snap.Agents {
+	if len(agents) > MaxAgents {
+		return nil, fmt.Errorf("too many replicated LB agents (%d > max %d)", len(agents), MaxAgents)
+	}
+	parsed := make([]validatedReplicatedAgent, 0, len(agents))
+	seenAgents := make(map[string]struct{}, len(agents))
+	for _, ae := range agents {
 		if err := ValidateAgentName(ae.Name); err != nil {
 			return nil, fmt.Errorf("replicated agent %q: %w", ae.Name, err)
 		}
@@ -328,4 +393,360 @@ func (m *Manager) ImportPeerAgentStateAt(snap AgentSyncSnapshot, receivedAt time
 	m.mu.Unlock()
 
 	return m.syncProgram(false)
+}
+
+// MarshalAgentSyncFrames encodes snap into one single-frame JSON payload when
+// it fits within maxFrameBytes, or deterministically splits large valid overlay
+// sets into ordered multipart frames (each <= maxFrameBytes) tagged with a
+// unique PartID and (PartIndex, PartTotal) (#20747).
+func MarshalAgentSyncFrames(snap AgentSyncSnapshot, maxFrameBytes int) ([][]byte, error) {
+	if maxFrameBytes <= 0 {
+		return nil, fmt.Errorf("invalid maxFrameBytes %d", maxFrameBytes)
+	}
+	single := AgentSyncSnapshot{
+		Version: snap.Version,
+		Seq:     snap.Seq,
+		Agents:  snap.Agents,
+	}
+	raw, err := json.Marshal(single)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) <= maxFrameBytes {
+		return [][]byte{raw}, nil
+	}
+
+	type agentPartItem struct {
+		agent    ReplicatedAgentEntry
+		vipName  string
+		backends []ReplicatedBackendSpec
+		estBytes int
+	}
+
+	// Reserve conservative headroom for envelope JSON fields (version, seq,
+	// part_id, part_index, part_total, agents array brackets).
+	const envelopeReserve = 192
+	if maxFrameBytes <= envelopeReserve+128 {
+		return nil, fmt.Errorf("maxFrameBytes %d too small for multipart LB agent sync envelope", maxFrameBytes)
+	}
+	softLimit := maxFrameBytes - envelopeReserve
+
+	var items []agentPartItem
+	for _, ae := range snap.Agents {
+		nameJSON, merr := json.Marshal(ae.Name)
+		if merr != nil {
+			return nil, merr
+		}
+		agentOverhead := len(nameJSON) + 96
+		if len(ae.Backends) == 0 {
+			items = append(items, agentPartItem{
+				agent:    ReplicatedAgentEntry{Name: ae.Name, TTLSeconds: ae.TTLSeconds, RemainingMS: ae.RemainingMS},
+				estBytes: agentOverhead,
+			})
+			continue
+		}
+		vipNames := make([]string, 0, len(ae.Backends))
+		for vn := range ae.Backends {
+			vipNames = append(vipNames, vn)
+		}
+		sort.Strings(vipNames)
+		emittedAny := false
+		for _, vn := range vipNames {
+			bes := ae.Backends[vn]
+			if len(bes) == 0 {
+				continue
+			}
+			vipJSON, merr := json.Marshal(vn)
+			if merr != nil {
+				return nil, merr
+			}
+			vipOverhead := len(vipJSON) + 16
+			// Sub-slice backends if a single VIP slice alone would exceed softLimit.
+			for start := 0; start < len(bes); {
+				end := len(bes)
+				for {
+					chunk := bes[start:end]
+					chunkJSON, merr := json.Marshal(chunk)
+					if merr != nil {
+						return nil, merr
+					}
+					itemSize := agentOverhead + vipOverhead + len(chunkJSON)
+					if itemSize <= softLimit {
+						items = append(items, agentPartItem{
+							agent:    ReplicatedAgentEntry{Name: ae.Name, TTLSeconds: ae.TTLSeconds, RemainingMS: ae.RemainingMS},
+							vipName:  vn,
+							backends: chunk,
+							estBytes: itemSize,
+						})
+						emittedAny = true
+						start = end
+						break
+					}
+					if end-start <= 1 {
+						return nil, fmt.Errorf("single backend for agent %q vip %q exceeds frame cap %d",
+							ae.Name, vn, maxFrameBytes)
+					}
+					end = start + (end-start)/2
+				}
+			}
+		}
+		if !emittedAny {
+			items = append(items, agentPartItem{
+				agent:    ReplicatedAgentEntry{Name: ae.Name, TTLSeconds: ae.TTLSeconds, RemainingMS: ae.RemainingMS},
+				estBytes: agentOverhead,
+			})
+		}
+	}
+
+	buildPartSnapshot := func(batch []agentPartItem) AgentSyncSnapshot {
+		byName := make(map[string]*ReplicatedAgentEntry)
+		var order []string
+		for _, it := range batch {
+			entry, ok := byName[it.agent.Name]
+			if !ok {
+				cp := ReplicatedAgentEntry{
+					Name:        it.agent.Name,
+					TTLSeconds:  it.agent.TTLSeconds,
+					RemainingMS: it.agent.RemainingMS,
+				}
+				if it.vipName != "" {
+					cp.Backends = make(map[string][]ReplicatedBackendSpec)
+				}
+				byName[it.agent.Name] = &cp
+				order = append(order, it.agent.Name)
+				entry = &cp
+			}
+			if it.vipName != "" {
+				if entry.Backends == nil {
+					entry.Backends = make(map[string][]ReplicatedBackendSpec)
+				}
+				entry.Backends[it.vipName] = append(entry.Backends[it.vipName], it.backends...)
+			}
+		}
+		agents := make([]ReplicatedAgentEntry, 0, len(order))
+		for _, name := range order {
+			agents = append(agents, *byName[name])
+		}
+		return AgentSyncSnapshot{
+			Version: snap.Version,
+			Seq:     snap.Seq,
+			Agents:  agents,
+		}
+	}
+
+	var parts []AgentSyncSnapshot
+	var cur []agentPartItem
+	curEst := 0
+	for _, it := range items {
+		if len(cur) > 0 && curEst+it.estBytes > softLimit {
+			parts = append(parts, buildPartSnapshot(cur))
+			cur = nil
+			curEst = 0
+		}
+		cur = append(cur, it)
+		curEst += it.estBytes
+	}
+	if len(cur) > 0 {
+		parts = append(parts, buildPartSnapshot(cur))
+	}
+
+	if len(parts) < 2 {
+		return nil, fmt.Errorf("oversized LB agent snapshot (%d bytes > cap %d) could not be split", len(raw), maxFrameBytes)
+	}
+	if len(parts) > MaxAgentSyncParts {
+		return nil, fmt.Errorf("LB agent snapshot requires %d parts, exceeding max %d", len(parts), MaxAgentSyncParts)
+	}
+
+	partID := agentSyncPartIDGen.Add(1)
+	frames := make([][]byte, 0, len(parts))
+	for i := range parts {
+		parts[i].Version = agentSyncMultipartWireVersion
+		parts[i].PartID = partID
+		parts[i].PartIndex = i
+		parts[i].PartTotal = len(parts)
+		frame, merr := json.Marshal(parts[i])
+		if merr != nil {
+			return nil, merr
+		}
+		if len(frame) > maxFrameBytes {
+			return nil, fmt.Errorf("multipart LB agent frame %d/%d length %d exceeds cap %d",
+				i, len(parts), len(frame), maxFrameBytes)
+		}
+		frames = append(frames, frame)
+	}
+	return frames, nil
+}
+
+type agentSyncAssembly struct {
+	partID          uint64
+	seq             uint64
+	partTotal       int
+	nextIndex       int
+	firstReceivedAt time.Time
+	agents          map[string]*ReplicatedAgentEntry
+	order           []string
+}
+
+// AgentSyncAssembler reassembles bounded multipart LB health-agent snapshots
+// atomically so partial or interrupted deliveries never mutate lb.Manager state
+// (#20747). At most one in-flight assembly is retained at a time.
+type AgentSyncAssembler struct {
+	mu     sync.Mutex
+	active *agentSyncAssembly
+}
+
+// NewAgentSyncAssembler creates a fresh multipart LB health-agent assembler.
+func NewAgentSyncAssembler() *AgentSyncAssembler {
+	return &AgentSyncAssembler{}
+}
+
+// Reset discards any incomplete multipart assembly without committing it.
+func (a *AgentSyncAssembler) Reset() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.active = nil
+	a.mu.Unlock()
+}
+
+// HasPending reports whether an incomplete multipart assembly is currently
+// buffered (primarily for lifecycle and disconnect tests, #20747).
+func (a *AgentSyncAssembler) HasPending() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	pending := a.active != nil
+	a.mu.Unlock()
+	return pending
+}
+
+// Add validates and incorporates one decoded AgentSyncSnapshot frame. For
+// single-frame snapshots or the final part of a valid ordered multipart
+// snapshot, it returns complete=true with the complete reassembled snapshot and
+// the arrival timestamp of part 0 so reassembly latency never extends peer lease
+// deadlines (#20747).
+func (a *AgentSyncAssembler) Add(snap AgentSyncSnapshot, receivedAt time.Time) (AgentSyncSnapshot, time.Time, bool, error) {
+	if err := ValidatePeerAgentStatePart(snap); err != nil {
+		if snap.PartID != 0 {
+			a.mu.Lock()
+			if a.active != nil && a.active.partID == snap.PartID {
+				a.active = nil
+			}
+			a.mu.Unlock()
+		}
+		return AgentSyncSnapshot{}, time.Time{}, false, err
+	}
+
+	a.mu.Lock()
+	if snap.PartTotal == 0 {
+		a.active = nil
+		a.mu.Unlock()
+		return snap, receivedAt, true, nil
+	}
+
+	if snap.PartIndex == 0 {
+		a.active = &agentSyncAssembly{
+			partID:          snap.PartID,
+			seq:             snap.Seq,
+			partTotal:       snap.PartTotal,
+			nextIndex:       0,
+			firstReceivedAt: receivedAt,
+			agents:          make(map[string]*ReplicatedAgentEntry),
+		}
+	} else {
+		cur := a.active
+		if cur == nil ||
+			cur.partID != snap.PartID ||
+			cur.seq != snap.Seq ||
+			cur.partTotal != snap.PartTotal ||
+			cur.nextIndex != snap.PartIndex {
+			a.active = nil
+			a.mu.Unlock()
+			return AgentSyncSnapshot{}, time.Time{}, false, fmt.Errorf(
+				"unexpected LB agent sync part %d/%d (id=%d seq=%d)",
+				snap.PartIndex, snap.PartTotal, snap.PartID, snap.Seq)
+		}
+		if !cur.firstReceivedAt.IsZero() && !receivedAt.IsZero() && receivedAt.Sub(cur.firstReceivedAt) > maxAgentSyncAssemblyAge {
+			a.active = nil
+			a.mu.Unlock()
+			return AgentSyncSnapshot{}, time.Time{}, false, fmt.Errorf(
+				"expired multipart LB agent sync assembly (id=%d age=%s > max %s)",
+				snap.PartID, receivedAt.Sub(cur.firstReceivedAt), maxAgentSyncAssemblyAge)
+		}
+	}
+
+	cur := a.active
+	for _, ae := range snap.Agents {
+		existing, ok := cur.agents[ae.Name]
+		if ok {
+			if existing.TTLSeconds != ae.TTLSeconds {
+				a.active = nil
+				a.mu.Unlock()
+				return AgentSyncSnapshot{}, time.Time{}, false, fmt.Errorf(
+					"conflicting ttl_seconds for multipart replicated agent %q", ae.Name)
+			}
+			if ae.RemainingMS < existing.RemainingMS {
+				existing.RemainingMS = ae.RemainingMS
+			}
+			for vipName, bes := range ae.Backends {
+				if existing.Backends == nil {
+					existing.Backends = make(map[string][]ReplicatedBackendSpec)
+				}
+				if len(existing.Backends[vipName])+len(bes) > MaxBackendsPerVIP {
+					a.active = nil
+					a.mu.Unlock()
+					return AgentSyncSnapshot{}, time.Time{}, false, fmt.Errorf(
+						"multipart replicated agent %q vip %q exceeds max backends (%d > %d)",
+						ae.Name, vipName, len(existing.Backends[vipName])+len(bes), MaxBackendsPerVIP)
+				}
+				existing.Backends[vipName] = append(existing.Backends[vipName], bes...)
+			}
+			continue
+		}
+		if len(cur.agents) >= MaxAgents {
+			a.active = nil
+			a.mu.Unlock()
+			return AgentSyncSnapshot{}, time.Time{}, false, fmt.Errorf(
+				"multipart replicated LB agents exceed max %d", MaxAgents)
+		}
+		cp := ReplicatedAgentEntry{
+			Name:        ae.Name,
+			TTLSeconds:  ae.TTLSeconds,
+			RemainingMS: ae.RemainingMS,
+		}
+		if len(ae.Backends) > 0 {
+			cp.Backends = make(map[string][]ReplicatedBackendSpec, len(ae.Backends))
+			for vipName, bes := range ae.Backends {
+				cp.Backends[vipName] = append([]ReplicatedBackendSpec(nil), bes...)
+			}
+		}
+		cur.agents[ae.Name] = &cp
+		cur.order = append(cur.order, ae.Name)
+	}
+
+	cur.nextIndex++
+	if cur.nextIndex < cur.partTotal {
+		a.mu.Unlock()
+		return AgentSyncSnapshot{}, time.Time{}, false, nil
+	}
+
+	agents := make([]ReplicatedAgentEntry, 0, len(cur.order))
+	for _, name := range cur.order {
+		agents = append(agents, *cur.agents[name])
+	}
+	assembled := AgentSyncSnapshot{
+		Version: agentSyncWireVersion,
+		Seq:     cur.seq,
+		Agents:  agents,
+	}
+	firstRecv := cur.firstReceivedAt
+	a.active = nil
+	a.mu.Unlock()
+
+	if err := ValidatePeerAgentState(assembled); err != nil {
+		return AgentSyncSnapshot{}, time.Time{}, false, err
+	}
+	return assembled, firstRecv, true, nil
 }
