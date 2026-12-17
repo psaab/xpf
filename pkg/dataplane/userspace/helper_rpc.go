@@ -86,13 +86,24 @@ func (f rpcFailure) isTimeout() bool {
 	return f.readKind == rpcReadTimeout || isStatusReadTimeout(f.err)
 }
 
-// fixedDeadlineArm returns a roundTrip deadline-arming hook that sets a flat
-// bounded deadline d on conn. Used by the session-socket callers (flat 3s
-// sessionSyncRoundtripDeadline) and ProbeStatus (caller timeout); the control
-// socket passes Manager.armControlIO instead so #8526 shutdown bounds apply.
+// beforeRoundTripDialHook is nil in production; unit tests may install a hook
+// to inject deterministic dial latency before dialTrustedHelperSocket runs so
+// single-absolute-deadline enforcement across dial + I/O is testable without
+// OS socket backlog flakiness (#20755).
+var beforeRoundTripDialHook func(kind, path string, dialTimeout time.Duration)
+
+// fixedDeadlineArm returns a roundTrip deadline-arming hook that anchors one
+// absolute deadline when constructed (before roundTrip dials) and pins conn to
+// it (#20755). Because callers pass fixedDeadlineArm(d) directly into
+// roundTrip, dial + write + read share the single budget d instead of starting
+// a fresh full-duration window after dial returns. Used by the session-socket
+// callers (flat 3s sessionSyncRoundtripDeadline) and ProbeStatus (caller
+// timeout); the control socket passes Manager.armControlIO instead so #8526
+// shutdown bounds apply.
 func fixedDeadlineArm(d time.Duration) func(net.Conn, int) func() {
+	deadline := time.Now().Add(d)
 	return func(conn net.Conn, _ int) func() {
-		_ = conn.SetDeadline(time.Now().Add(d))
+		_ = conn.SetDeadline(deadline)
 		return nil
 	}
 }
@@ -175,6 +186,9 @@ func roundTrip(
 		}
 	}
 
+	if hook := beforeRoundTripDialHook; hook != nil {
+		hook(kind, path, dialTimeout)
+	}
 	// #9003: SO_PEERCRED before a single byte is written.
 	conn, err := dialTrustedHelperSocket(kind, path, dialTimeout)
 	if err != nil {

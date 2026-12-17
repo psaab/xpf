@@ -1,6 +1,7 @@
 package userspace
 
 import (
+	"context"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -83,13 +84,15 @@ func ProbeStatus(controlSocket string, timeout time.Duration) (*ProcessStatus, e
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
-	// #9003: this is the EARLIEST dial of the control socket — it runs before
-	// any helper spawn (pkg/daemon/bootstrap.go), so removeStaleUnixSocket's
-	// fail-closed guard has not run and no path check has happened yet. Whoever
-	// answers here decides the #1993 fail-closed boot decision and the #5286
-	// upgrade-readiness gate, so a squatter could LIE about Enabled /
-	// ForwardingArmed. SO_PEERCRED inside roundTrip is what makes that answer
-	// attributable.
+	deadline := time.Now().Add(timeout)
+	// #9003 / #20755: this is the EARLIEST dial of the control socket — it runs
+	// before any helper spawn (pkg/daemon/bootstrap.go), so
+	// removeStaleUnixSocket's fail-closed guard has not run and no path check
+	// has happened yet. Whoever answers here decides the #1993 fail-closed boot
+	// decision and the #5286 upgrade-readiness gate, so a squatter could LIE
+	// about Enabled / ForwardingArmed. SO_PEERCRED inside roundTrip is what
+	// makes that answer attributable, and fixedDeadlineArm anchors one absolute
+	// deadline before dial so dial + socket I/O share a single timeout budget.
 	resp, fail := roundTrip(
 		controlSocket,
 		"control socket",
@@ -99,6 +102,9 @@ func ProbeStatus(controlSocket string, timeout time.Duration) (*ProcessStatus, e
 	)
 	switch fail.kind {
 	case rpcFailNone:
+		if time.Now().After(deadline) {
+			return nil, context.DeadlineExceeded
+		}
 		return resp.Status, nil
 	case rpcFailRejected:
 		return nil, nil

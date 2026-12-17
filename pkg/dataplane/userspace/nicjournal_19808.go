@@ -351,7 +351,7 @@ func (c *NICJournalController) RestoreAllOnShutdownContext(ctx context.Context) 
 			if ctx != nil && ctx.Err() != nil {
 				break
 			}
-			c.groGuard.Release(name)
+			_ = c.groGuard.ReleaseContext(ctx, name)
 		}
 	}
 	if c.journal == nil {
