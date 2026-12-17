@@ -368,6 +368,7 @@ type ifSession struct {
 	iface        *net.Interface
 	kernelName   string               // resolved kernel ifname used for interfaceByNameFn (#19958)
 	boundIfIndex int                  // numeric ifindex bound at session creation (#19958)
+	boundMAC     string               // port source MAC captured at session creation (#20828)
 	rx           *linuxsock.PpollRecv // RX AF_PACKET bound to ifindex, ETH_P_LLDP
 	txFD         int                  // AF_PACKET for periodic Sendto, opened once and reused (<0 for fd-less stub)
 	closeOnce    sync.Once
@@ -383,6 +384,7 @@ type ifSession struct {
 	// host's own transmitted frame looped back on the socket). Production leaves
 	// it nil.
 	recvFn func(buf []byte) (int, int, error)
+	sendFn func(frame []byte) error
 }
 
 // rxFD returns the RX socket fd (tests / diagnostics). Valid until close.
@@ -458,6 +460,7 @@ func newIfSession(iface *net.Interface) (*ifSession, error) {
 		iface:        iface,
 		kernelName:   iface.Name,
 		boundIfIndex: iface.Index,
+		boundMAC:     iface.HardwareAddr.String(),
 		rx:           rx,
 		txFD:         txFD,
 	}, nil
@@ -500,6 +503,9 @@ func (s *ifSession) recv(buf []byte) (int, int, error) {
 // send transmits an LLDP frame to the multicast destination on the bound
 // interface over the reused TX socket.
 func (s *ifSession) send(frame []byte) error {
+	if s.sendFn != nil {
+		return s.sendFn(frame)
+	}
 	if s.txFD < 0 {
 		return nil
 	}
@@ -684,6 +690,9 @@ func (m *Manager) Apply(ctx context.Context, cfg *LLDPConfig) (unresolved []stri
 		if sess.boundIfIndex == 0 {
 			sess.boundIfIndex = iface.Index
 		}
+		if sess.boundMAC == "" && len(iface.HardwareAddr) > 0 {
+			sess.boundMAC = iface.HardwareAddr.String()
+		}
 		m.mu.Lock()
 		m.sessions = append(m.sessions, sess)
 		m.mu.Unlock()
@@ -841,61 +850,6 @@ func (m *Manager) WildcardInventory() []string {
 		return nil
 	}
 	return append([]string(nil), m.wildcardInventory...)
-}
-
-// SessionBinding records one active session's resolved kernel interface name
-// and bound numeric ifindex (#19958).
-type SessionBinding struct {
-	KernelName string
-	IfIndex    int
-}
-
-// SessionBindings returns a snapshot of active sessions' kernel names and
-// bound numeric ifindices (#19958).
-func (m *Manager) SessionBindings() []SessionBinding {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if len(m.sessions) == 0 {
-		return nil
-	}
-	out := make([]SessionBinding, 0, len(m.sessions))
-	for _, s := range m.sessions {
-		if s == nil {
-			continue
-		}
-		name := s.kernelName
-		idx := s.boundIfIndex
-		if s.iface != nil {
-			if name == "" {
-				name = s.iface.Name
-			}
-			if idx == 0 {
-				idx = s.iface.Index
-			}
-		}
-		out = append(out, SessionBinding{KernelName: name, IfIndex: idx})
-	}
-	return out
-}
-
-// HasReplacedSessionInterface reports whether any active LLDP session's kernel
-// interface name now resolves to a confirmed different positive kernel ifindex
-// than the one its sockets are bound to (#19958). A transient lookup error or
-// non-positive index is treated as inconclusive and does not trigger a rebuild.
-func (m *Manager) HasReplacedSessionInterface() bool {
-	for _, b := range m.SessionBindings() {
-		if b.KernelName == "" || b.IfIndex <= 0 {
-			continue
-		}
-		cur, err := interfaceByNameFn(b.KernelName)
-		if err != nil || cur == nil || cur.Index <= 0 {
-			continue
-		}
-		if cur.Index != b.IfIndex {
-			return true
-		}
-	}
-	return false
 }
 
 // ExpandsAllInterfaces reports whether the enabled set contains the

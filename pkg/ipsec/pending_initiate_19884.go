@@ -79,10 +79,11 @@ func (m *Manager) settlePendingInitiateChildren(succeeded, failed []string, elig
 }
 
 type reinitiateResult19884 struct {
-	succeeded []string
-	failed    []string
-	eligible  map[string]bool
-	err       error
+	succeeded     []string
+	failed        []string
+	eligible      map[string]bool
+	deferredTasks []failoverInitTask
+	err           error
 }
 
 func sortedUniqueNames19884(names []string) []string {

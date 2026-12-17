@@ -3,6 +3,7 @@ package l2announce
 import (
 	"log/slog"
 	"net"
+	"reflect"
 	"sort"
 )
 
@@ -142,6 +143,40 @@ func (s AnnounceSender) proxyNA() func(string, net.IP, int, BurstStillValid) err
 	return announceProxyNABurstFn
 }
 
+func sameFuncPtr(a, b any) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+}
+
+func (s AnnounceSender) sendGARP(iface string, ip net.IP, count int, stillValid BurstStillValid) (bool, error) {
+	fn := s.garp()
+	if sameFuncPtr(fn, SendGratuitousARPBurstGated) {
+		return sendGratuitousARPBurstGatedDetailed(iface, ip, count, stillValid)
+	}
+	err := fn(iface, ip, count, stillValid)
+	return err == nil, err
+}
+
+func (s AnnounceSender) sendNA(iface string, ip net.IP, count int, stillValid BurstStillValid) (bool, error) {
+	fn := s.na()
+	if sameFuncPtr(fn, SendGratuitousIPv6BurstGated) {
+		return sendGratuitousIPv6BurstGatedDetailed(iface, ip, count, stillValid)
+	}
+	err := fn(iface, ip, count, stillValid)
+	return err == nil, err
+}
+
+func (s AnnounceSender) sendProxyNA(iface string, ip net.IP, count int, stillValid BurstStillValid) (bool, error) {
+	fn := s.proxyNA()
+	if sameFuncPtr(fn, SendProxyGratuitousIPv6BurstGated) {
+		return sendProxyGratuitousIPv6BurstGatedDetailed(iface, ip, count, stillValid)
+	}
+	err := fn(iface, ip, count, stillValid)
+	return err == nil, err
+}
+
 func (s AnnounceSender) probe() func(string, net.IP, net.IP) error {
 	if s.Probe != nil {
 		return s.Probe
@@ -222,9 +257,12 @@ func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, s
 				// historic engines did this): the probe is an
 				// independent rebind path for routers that ignore
 				// broadcast GARP. It does not count as announced.
-				if err := sender.garp()(t.Iface, t.IP, t.Burst, stillValid); err != nil {
+				sent, err := sender.sendGARP(t.Iface, t.IP, t.Burst, stillValid)
+				if err != nil {
 					slog.Warn("announce: GARP failed", "iface", t.Iface, "ip", t.IP, "kind", t.Kind.String(), "err", err)
 					res.noteErr(err)
+				} else if !sent {
+					return res
 				} else {
 					res.Sent++
 				}
@@ -239,10 +277,14 @@ func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, s
 					}
 				}
 			} else {
-				if err := sender.na()(t.Iface, t.IP, t.Burst, stillValid); err != nil {
+				sent, err := sender.sendNA(t.Iface, t.IP, t.Burst, stillValid)
+				if err != nil {
 					slog.Warn("announce: IPv6 NA failed", "iface", t.Iface, "ip", t.IP, "kind", t.Kind.String(), "err", err)
 					res.noteErr(err)
 					continue
+				}
+				if !sent {
+					return res
 				}
 				res.Sent++
 			}
@@ -250,10 +292,14 @@ func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, s
 			if stillValid != nil && !stillValid() {
 				return res
 			}
-			if err := sender.na()(t.Iface, t.IP, t.Burst, stillValid); err != nil {
+			sent, err := sender.sendNA(t.Iface, t.IP, t.Burst, stillValid)
+			if err != nil {
 				slog.Warn("announce: router link-local NA failed", "iface", t.Iface, "ip", t.IP, "err", err)
 				res.noteErr(err)
 				continue
+			}
+			if !sent {
+				return res
 			}
 			res.Sent++
 		case AnnouncePoolV4:
@@ -272,10 +318,14 @@ func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, s
 			}
 			res.PoolV4Attempted++
 			res.PoolAttempted++
-			if err := sender.garp()(t.Iface, t.IP, 1, stillValid); err != nil {
+			sent, err := sender.sendGARP(t.Iface, t.IP, 1, stillValid)
+			if err != nil {
 				slog.Warn("announce: pool announce failed", "iface", t.Iface, "ip", t.IP, "kind", t.Kind.String(), "err", err)
 				res.noteErr(err)
 				continue
+			}
+			if !sent {
+				return res
 			}
 			res.Sent++
 		case AnnouncePoolV6:
@@ -294,10 +344,14 @@ func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, s
 			}
 			res.PoolV6Attempted++
 			res.PoolAttempted++
-			if err := sender.proxyNA()(t.Iface, t.IP, 1, stillValid); err != nil {
+			sent, err := sender.sendProxyNA(t.Iface, t.IP, 1, stillValid)
+			if err != nil {
 				slog.Warn("announce: pool announce failed", "iface", t.Iface, "ip", t.IP, "kind", t.Kind.String(), "err", err)
 				res.noteErr(err)
 				continue
+			}
+			if !sent {
+				return res
 			}
 			res.Sent++
 		}

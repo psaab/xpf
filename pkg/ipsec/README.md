@@ -264,6 +264,12 @@ all files stay in `package ipsec`, so the public API is unchanged.
   bookkeeping (`pendingInitiateChildNames`, `clearPendingInitiateChildren`,
   `settlePendingInitiateChildren`, #19884), tracked and persisted
   independently of teardown debt.
+- `reinitiate_settle.go` — post-reload eager child re-initiation
+  (`reinitiateChangedConnections`) with rotation-scoped deferral into
+  the shared failover initiate wave (#19273, #20597).
+- `failover_deferred_20749.go` — connection-indexed deferred failover
+  queue, child-specific active SA evidence, and wave launch-vs-timeout
+  classification helpers (#20749, #20753, #20792).
 - `crypto.go` — Junos `$9$` pre-shared-key decryption entry point
   (`normalizePSK`, delegating to `config.DecodeJunos9Secret`) and the
   swanctl secret-token rendering helpers. The

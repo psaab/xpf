@@ -164,3 +164,54 @@ func TestGatedBurstSendersAbortBeforeFirstFrameWhenAlreadyAbdicated20438(t *test
 		t.Fatalf("SendProxyGratuitousIPv6BurstGated abdicated returned error: %v", err)
 	}
 }
+
+// #20847: when ownership flips false between SendAnnounceTargets' outer check
+// and the gated sender's first check, Sent must remain 0 with FirstErr == nil
+// (proven via a missing interface name so no socket attempt occurs), while a
+// successful send control still reports Sent == 1.
+func TestSendAnnounceTargetsCancelledInsideSenderNotCountedAsSent_20847(t *testing.T) {
+	const missingIface = "xpf-nonexistent-20847"
+
+	t.Run("v4 pool target cancelled at sender gate", func(t *testing.T) {
+		calls := 0
+		stillValid := func() bool {
+			calls++
+			return calls == 1 // true at engine check, false at sender check
+		}
+		res := SendAnnounceTargets(
+			[]AnnounceTarget{{Kind: AnnouncePoolV4, Iface: missingIface, IP: net.IPv4(198, 51, 100, 10), Burst: 1}},
+			stillValid,
+			AnnounceSender{GARP: SendGratuitousARPBurstGated},
+		)
+		if res.Sent != 0 || res.FirstErr != nil {
+			t.Fatalf("cancelled v4 pool target got Sent=%d FirstErr=%v, want Sent=0 FirstErr=nil", res.Sent, res.FirstErr)
+		}
+	})
+
+	t.Run("v6 pool target cancelled at sender gate", func(t *testing.T) {
+		calls := 0
+		stillValid := func() bool {
+			calls++
+			return calls == 1
+		}
+		res := SendAnnounceTargets(
+			[]AnnounceTarget{{Kind: AnnouncePoolV6, Iface: missingIface, IP: net.ParseIP("2001:db8::10"), Burst: 1}},
+			stillValid,
+			AnnounceSender{ProxyNA: SendProxyGratuitousIPv6BurstGated},
+		)
+		if res.Sent != 0 || res.FirstErr != nil {
+			t.Fatalf("cancelled v6 pool target got Sent=%d FirstErr=%v, want Sent=0 FirstErr=nil", res.Sent, res.FirstErr)
+		}
+	})
+
+	t.Run("successful fake send control reports Sent=1", func(t *testing.T) {
+		res := SendAnnounceTargets(
+			[]AnnounceTarget{{Kind: AnnouncePoolV4, Iface: "ge-0-0-1", IP: net.IPv4(198, 51, 100, 10), Burst: 1}},
+			func() bool { return true },
+			AnnounceSender{GARP: func(string, net.IP, int, BurstStillValid) error { return nil }},
+		)
+		if res.Sent != 1 || res.FirstErr != nil {
+			t.Fatalf("successful control got Sent=%d FirstErr=%v, want Sent=1 FirstErr=nil", res.Sent, res.FirstErr)
+		}
+	})
+}

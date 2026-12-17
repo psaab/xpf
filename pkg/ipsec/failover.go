@@ -97,6 +97,8 @@ type peerFailoverTracker struct {
 	now                 func() time.Time
 	entries             map[string]*peerFailoverEntry
 	deferredInits       map[string]failoverInitTask
+	deferredByConn      map[string]map[string]struct{}
+	deferredVisits      int // test-observable visit counter for O(G+D) scaling (#20792)
 }
 
 // ConfigurePeerFailover sets timing and clock overrides for multi-address
@@ -241,6 +243,23 @@ func (m *Manager) ApplyPeerFailoverDecisionsContext(ctx context.Context, ipsecCf
 		}
 	}
 	if len(applied) == 0 {
+		// Defensive backstop (#20597): never silently drop deferred eager tasks
+		// if a candidate-proven outcome yielded them even when no rotation
+		// decision matched promotedPeers.
+		if (applyErr == nil || res.candidateProven) && len(res.deferredEagerTasks) > 0 {
+			var fallbackTasks []failoverInitTask
+			seen := make(map[string]bool, len(res.deferredEagerTasks))
+			for _, task := range res.deferredEagerTasks {
+				if res.failedTeardown[task.connName] || seen[task.child] {
+					continue
+				}
+				seen[task.child] = true
+				fallbackTasks = append(fallbackTasks, task)
+			}
+			if len(fallbackTasks) > 0 {
+				m.runFailoverInitiateWave(ctx, m.failoverTracker(), fallbackTasks)
+			}
+		}
 		return nil, applyErr
 	}
 
@@ -259,11 +278,20 @@ func (m *Manager) ApplyPeerFailoverDecisionsContext(ctx context.Context, ipsecCf
 		return applied, applyErr
 	}
 
-	// #20324: collect all post-rotation children first (checking post-apply SAs
-	// once for missing immediate gateways) and initiate them via a bounded
-	// concurrent worker pool capped by ctx and a per-tick budget so correlated
-	// WAN outages cannot serialize G*C*5s waits under ipsecApplyMu.
+	// #20324, #20597: collect all post-rotation children — starting with any
+	// eager children deferred out of settleAfterReloadWithResult so rotated
+	// live immediate-mode gateways never initiate serially before the budget
+	// wave starts — deduplicate by child name, and run them through one shared
+	// bounded concurrent worker pool.
 	var tasks []failoverInitTask
+	seenChild := make(map[string]bool, len(res.deferredEagerTasks))
+	for _, task := range res.deferredEagerTasks {
+		if res.failedTeardown[task.connName] || seenChild[task.child] {
+			continue
+		}
+		seenChild[task.child] = true
+		tasks = append(tasks, task)
+	}
 	var missingImmediate []PeerFailoverDecision
 	for _, d := range applied {
 		if res.failedTeardown[d.ConnName] {
@@ -271,6 +299,10 @@ func (m *Manager) ApplyPeerFailoverDecisionsContext(ctx context.Context, ipsecCf
 		}
 		if !d.HasImmediate {
 			for _, child := range d.InitiateChildren {
+				if seenChild[child] {
+					continue
+				}
+				seenChild[child] = true
 				tasks = append(tasks, failoverInitTask{
 					connName:    d.ConnName,
 					child:       child,
@@ -290,6 +322,10 @@ func (m *Manager) ApplyPeerFailoverDecisionsContext(ctx context.Context, ipsecCf
 					continue
 				}
 				for _, child := range d.InitiateChildren {
+					if seenChild[child] {
+						continue
+					}
+					seenChild[child] = true
 					tasks = append(tasks, failoverInitTask{
 						connName:    d.ConnName,
 						child:       child,
@@ -326,7 +362,7 @@ func (m *Manager) DrainDeferredFailoverInitiatesContext(ctx context.Context, tar
 	for child, task := range t.deferredInits {
 		target, ok := targetMap[task.connName]
 		if !ok || !slices.Contains(target.ChildNames, child) {
-			delete(t.deferredInits, child)
+			t.deleteDeferredChildLocked(child)
 			continue
 		}
 		tasks = append(tasks, task)
@@ -345,20 +381,29 @@ func (m *Manager) DrainDeferredFailoverInitiatesContext(ctx context.Context, tar
 		return tasks[i].child < tasks[j].child
 	})
 
-	// Drop deferred tasks whose connection has already established or started
-	// connecting before launching new initiations.
+	// Drop deferred tasks that already have positive active evidence before
+	// launching new initiations. Immediate children require child-specific
+	// active SA evidence so a connecting or established sibling cannot erase
+	// an unstarted child's persisted retry (#20753).
 	if sas, err := m.listSAsForTerminate(); err == nil {
 		saStates := summarizeConnSAStates(sas)
+		activeChildren := summarizeActiveChildSAs(sas)
 		var liveTasks []failoverInitTask
 		var clearedImmediate []string
 		t.mu.Lock()
 		for _, task := range tasks {
-			st := saStates[task.connName]
-			if st.hasEstablished || st.hasConnecting {
-				delete(t.deferredInits, task.child)
-				if task.isImmediate {
+			if task.isImmediate {
+				if activeChildren[task.child] {
+					t.deleteDeferredChildLocked(task.child)
 					clearedImmediate = append(clearedImmediate, task.child)
+					continue
 				}
+				liveTasks = append(liveTasks, task)
+				continue
+			}
+			st := saStates[task.connName]
+			if activeChildren[task.child] || st.hasEstablished || st.hasConnecting {
+				t.deleteDeferredChildLocked(task.child)
 				continue
 			}
 			liveTasks = append(liveTasks, task)
@@ -386,11 +431,8 @@ func (m *Manager) runFailoverInitiateWave(ctx context.Context, t *peerFailoverTr
 	if err := ctx.Err(); err != nil {
 		var deferredImmediate []string
 		t.mu.Lock()
-		if t.deferredInits == nil {
-			t.deferredInits = make(map[string]failoverInitTask, len(tasks))
-		}
 		for _, task := range tasks {
-			t.deferredInits[task.child] = task
+			t.putDeferredLocked(task)
 			if task.isImmediate {
 				deferredImmediate = append(deferredImmediate, task.child)
 			}
@@ -413,7 +455,8 @@ func (m *Manager) runFailoverInitiateWave(ctx context.Context, t *peerFailoverTr
 	var nextMu sync.Mutex
 	nextIdx := 0
 	errs := make([]error, len(tasks))
-	skipped := make([]bool, len(tasks))
+	outcomes := make([]failoverWaveOutcome, len(tasks))
+	launchedAt := make([]time.Time, len(tasks))
 
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -436,7 +479,11 @@ func (m *Manager) runFailoverInitiateWave(ctx context.Context, t *peerFailoverTr
 					(idx >= workers && (rem <= 0 || (budget >= time.Second && rem < time.Second)))
 				if stopForBudget {
 					for j := idx; j < len(tasks); j++ {
-						skipped[j] = true
+						if ctx.Err() != nil {
+							outcomes[j] = waveOutcomeParentCanceled
+						} else {
+							outcomes[j] = waveOutcomeUnstarted
+						}
 					}
 					nextIdx = len(tasks)
 					nextMu.Unlock()
@@ -455,17 +502,26 @@ func (m *Manager) runFailoverInitiateWave(ctx context.Context, t *peerFailoverTr
 						timeoutSec = secs
 					}
 				}
-				if err := m.initiateConnectionContext(wctx, tasks[idx].child, timeoutSec); err != nil {
-					if wctx.Err() != nil {
-						// Aborted by shutdown cancellation or tick deadline, not
-						// a confirmed peer rejection: defer cleanly to next tick.
-						skipped[idx] = true
-						if ctx.Err() != nil {
-							errs[idx] = err
-						}
-					} else {
+				launchedAt[idx] = t.nowTime()
+				launched, err := m.initiateConnectionContextLaunched(wctx, tasks[idx].child, timeoutSec)
+				if err != nil {
+					switch {
+					case ctx.Err() != nil:
+						outcomes[idx] = waveOutcomeParentCanceled
+						errs[idx] = err
+					case wctx.Err() != nil && launched:
+						// Launched against the peer and expired on the local wave
+						// budget with a live parent ctx (#20749): advance failover
+						// state rather than deferring indefinitely as untested.
+						outcomes[idx] = waveOutcomeLaunchedTimedOut
+					case wctx.Err() != nil:
+						outcomes[idx] = waveOutcomeUnstarted
+					default:
+						outcomes[idx] = waveOutcomeCompleted
 						errs[idx] = err
 					}
+				} else {
+					outcomes[idx] = waveOutcomeCompleted
 				}
 			}
 		}()
@@ -474,6 +530,7 @@ func (m *Manager) runFailoverInitiateWave(ctx context.Context, t *peerFailoverTr
 
 	onTrafficAttempted := make(map[string]bool)
 	onTrafficFailed := make(map[string]bool)
+	launchedTimedOut := make(map[string]time.Time)
 	hasDeferredConn := make(map[string]bool)
 	var deferredTasks []failoverInitTask
 	var deferredChildNames []string
@@ -482,7 +539,8 @@ func (m *Manager) runFailoverInitiateWave(ctx context.Context, t *peerFailoverTr
 	var failedImmediate []string
 	var initErrs []error
 	for i, task := range tasks {
-		if skipped[i] {
+		switch outcomes[i] {
+		case waveOutcomeUnstarted, waveOutcomeParentCanceled:
 			hasDeferredConn[task.connName] = true
 			deferredTasks = append(deferredTasks, task)
 			deferredChildNames = append(deferredChildNames, task.child)
@@ -492,37 +550,40 @@ func (m *Manager) runFailoverInitiateWave(ctx context.Context, t *peerFailoverTr
 			if errs[i] != nil {
 				initErrs = append(initErrs, errs[i])
 			}
-			continue
-		}
-		completedChildren = append(completedChildren, task.child)
-		if task.isImmediate {
-			if errs[i] != nil {
+		case waveOutcomeLaunchedTimedOut:
+			completedChildren = append(completedChildren, task.child)
+			if prev, ok := launchedTimedOut[task.connName]; !ok || launchedAt[i].Before(prev) {
+				launchedTimedOut[task.connName] = launchedAt[i]
+			}
+			if task.isImmediate {
 				failedImmediate = append(failedImmediate, task.child)
+			}
+		default:
+			completedChildren = append(completedChildren, task.child)
+			if task.isImmediate {
+				if errs[i] != nil {
+					failedImmediate = append(failedImmediate, task.child)
+				} else {
+					succeededImmediate = append(succeededImmediate, task.child)
+				}
 			} else {
-				succeededImmediate = append(succeededImmediate, task.child)
+				onTrafficAttempted[task.connName] = true
+				if errs[i] != nil {
+					onTrafficFailed[task.connName] = true
+				}
 			}
-		} else {
-			onTrafficAttempted[task.connName] = true
 			if errs[i] != nil {
-				onTrafficFailed[task.connName] = true
+				initErrs = append(initErrs, errs[i])
 			}
-		}
-		if errs[i] != nil {
-			initErrs = append(initErrs, errs[i])
 		}
 	}
 
 	t.mu.Lock()
 	for _, child := range completedChildren {
-		delete(t.deferredInits, child)
+		t.deleteDeferredChildLocked(child)
 	}
-	if len(deferredTasks) > 0 {
-		if t.deferredInits == nil {
-			t.deferredInits = make(map[string]failoverInitTask, len(deferredTasks))
-		}
-		for _, task := range deferredTasks {
-			t.deferredInits[task.child] = task
-		}
+	for _, task := range deferredTasks {
+		t.putDeferredLocked(task)
 	}
 	t.mu.Unlock()
 
@@ -532,6 +593,11 @@ func (m *Manager) runFailoverInitiateWave(ctx context.Context, t *peerFailoverTr
 	for connName := range onTrafficAttempted {
 		if !hasDeferredConn[connName] || onTrafficFailed[connName] {
 			t.recordPostRotationDial(connName, onTrafficFailed[connName])
+		}
+	}
+	for connName, ts := range launchedTimedOut {
+		if !hasDeferredConn[connName] {
+			t.recordPostRotationLaunchedTimeout(connName, ts)
 		}
 	}
 	if len(succeededImmediate) > 0 || len(failedImmediate) > 0 {
@@ -626,23 +692,6 @@ func (m *Manager) reconcileFailoverTrackerAfterPromotion(out reloadOutcome, chan
 	t.prune(keep)
 }
 
-func (t *peerFailoverTracker) clearDeferredForConnLocked(connName string) {
-	for child, task := range t.deferredInits {
-		if task.connName == connName {
-			delete(t.deferredInits, child)
-		}
-	}
-}
-
-func (t *peerFailoverTracker) hasDeferredForConnLocked(connName string) bool {
-	for _, task := range t.deferredInits {
-		if task.connName == connName {
-			return true
-		}
-	}
-	return false
-}
-
 func (t *peerFailoverTracker) pruneTargets(targets []MultiAddrTarget) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -651,7 +700,7 @@ func (t *peerFailoverTracker) pruneTargets(targets []MultiAddrTarget) {
 	}
 	if len(targets) == 0 {
 		clear(t.entries)
-		clear(t.deferredInits)
+		t.clearAllDeferredLocked()
 		return
 	}
 	keepIDs := make(map[string]string, len(targets))
@@ -665,11 +714,7 @@ func (t *peerFailoverTracker) pruneTargets(targets []MultiAddrTarget) {
 			t.clearDeferredForConnLocked(name)
 		}
 	}
-	for child, task := range t.deferredInits {
-		if _, ok := keepIDs[task.connName]; !ok {
-			delete(t.deferredInits, child)
-		}
-	}
+	t.pruneDeferredExceptIDsLocked(keepIDs)
 }
 
 func peerFailoverTargetIdentity(target MultiAddrTarget) string {
@@ -717,11 +762,7 @@ func (t *peerFailoverTracker) prune(keep map[string]bool) {
 			t.clearDeferredForConnLocked(name)
 		}
 	}
-	for child, task := range t.deferredInits {
-		if !keep[task.connName] {
-			delete(t.deferredInits, child)
-		}
-	}
+	t.pruneDeferredExceptLocked(keep)
 }
 
 func (t *peerFailoverTracker) recordRotations(now time.Time, decisions []PeerFailoverDecision) {
@@ -868,6 +909,7 @@ func (m *Manager) evaluatePeerFailoverWithSAs(now time.Time, targets []MultiAddr
 // tunnels never rotate (#20117).
 func (m *Manager) evaluatePeerFailoverWithSAsAndCounters(now time.Time, targets []MultiAddrTarget, sas []SAStatus, initOutReq map[string]uint64) []PeerFailoverDecision {
 	saStates := summarizeConnSAStates(sas)
+	activeChildren := summarizeActiveChildSAs(sas)
 	activePeers := m.snapshotActiveRemotePeers()
 	t := m.failoverTracker()
 	t.mu.Lock()
@@ -883,11 +925,7 @@ func (m *Manager) evaluatePeerFailoverWithSAsAndCounters(now time.Time, targets 
 			t.clearDeferredForConnLocked(name)
 		}
 	}
-	for child, task := range t.deferredInits {
-		if !keep[task.connName] {
-			delete(t.deferredInits, child)
-		}
-	}
+	t.pruneDeferredExceptLocked(keep)
 	if t.entries == nil && len(targets) > 0 {
 		t.entries = make(map[string]*peerFailoverEntry, len(targets))
 	}
@@ -931,7 +969,7 @@ func (m *Manager) evaluatePeerFailoverWithSAsAndCounters(now time.Time, targets 
 		saState := saStates[target.ConnName]
 		hasEstablished, hasConnecting := saState.hasEstablished, saState.hasConnecting
 		if hasEstablished {
-			t.clearDeferredForConnLocked(target.ConnName)
+			t.clearEstablishedDeferredForConnLocked(target.ConnName, activeChildren)
 			entry.unhealthySince = time.Time{}
 			entry.sawConnecting = false
 			entry.sawDialFailure = false

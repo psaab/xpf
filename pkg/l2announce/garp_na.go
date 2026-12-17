@@ -153,11 +153,18 @@ type BurstStillValid func() bool
 // the short name SendGratuitousARPBurst; #2867 kept it and #2898 shipped
 // through it. That twin is deleted; this gated form is the only burst.
 func SendGratuitousARPBurstGated(iface string, ip net.IP, count int, stillValid BurstStillValid) error {
+	_, err := sendGratuitousARPBurstGatedDetailed(iface, ip, count, stillValid)
+	return err
+}
+
+// sendGratuitousARPBurstGatedDetailed reports whether the first GARP frame was
+// actually emitted separately from benign pre-send cancellation (#20847).
+func sendGratuitousARPBurstGatedDetailed(iface string, ip net.IP, count int, stillValid BurstStillValid) (bool, error) {
 	if stillValid == nil {
-		return fmt.Errorf("l2announce: GARP burst on %s requires a non-nil BurstStillValid predicate (#17158)", iface)
+		return false, fmt.Errorf("l2announce: GARP burst on %s requires a non-nil BurstStillValid predicate (#17158)", iface)
 	}
 	if !stillValid() {
-		return nil
+		return false, nil
 	}
 	if count <= 0 {
 		count = 1
@@ -165,12 +172,12 @@ func SendGratuitousARPBurstGated(iface string, ip net.IP, count int, stillValid 
 
 	ip4 := ip.To4()
 	if ip4 == nil {
-		return fmt.Errorf("not an IPv4 address: %s", ip)
+		return false, fmt.Errorf("not an IPv4 address: %s", ip)
 	}
 
 	ifi, err := net.InterfaceByName(iface)
 	if err != nil {
-		return fmt.Errorf("interface %s: %w", iface, err)
+		return false, fmt.Errorf("interface %s: %w", iface, err)
 	}
 
 	reqPkt := buildGratuitousARP(ifi.HardwareAddr, ip4, 1) // ARP Request
@@ -178,7 +185,7 @@ func SendGratuitousARPBurstGated(iface string, ip net.IP, count int, stillValid 
 
 	fd, err := linuxsock.Socket(unix.AF_PACKET, unix.SOCK_RAW, int(htons(unix.ETH_P_ARP)))
 	if err != nil {
-		return fmt.Errorf("raw socket: %w", err)
+		return false, fmt.Errorf("raw socket: %w", err)
 	}
 
 	addr := unix.SockaddrLinklayer{
@@ -192,19 +199,19 @@ func SendGratuitousARPBurstGated(iface string, ip net.IP, count int, stillValid 
 	// raw send so a mid-call abdication stops before emitting frames (#20438).
 	if !stillValid() {
 		unix.Close(fd)
-		return nil
+		return false, nil
 	}
 	if err := unix.Sendto(fd, reqPkt, 0, &addr); err != nil {
 		unix.Close(fd)
-		return fmt.Errorf("sendto request: %w", err)
+		return false, fmt.Errorf("sendto request: %w", err)
 	}
 	if !stillValid() {
 		unix.Close(fd)
-		return nil
+		return true, nil
 	}
 	if err := unix.Sendto(fd, repPkt, 0, &addr); err != nil {
 		unix.Close(fd)
-		return fmt.Errorf("sendto reply: %w", err)
+		return false, fmt.Errorf("sendto reply: %w", err)
 	}
 
 	slog.Info("l2announce: sent gratuitous ARP burst (1st pair)",
@@ -224,7 +231,7 @@ func SendGratuitousARPBurstGated(iface string, ip net.IP, count int, stillValid 
 		unix.Close(fd)
 	}
 
-	return nil
+	return true, nil
 }
 
 // runARPBurstFollowups sends the (count-1) follow-up GARP pairs at 50ms
@@ -493,11 +500,16 @@ func SendGratuitousIPv6(iface string, ip net.IP, count int) error {
 // predicate is refused with an error. Before #17158 an ungated twin took
 // the short name SendGratuitousIPv6Burst; that twin is deleted.
 func SendGratuitousIPv6BurstGated(iface string, ip net.IP, count int, stillValid BurstStillValid) error {
+	_, err := sendGratuitousIPv6BurstGatedDetailed(iface, ip, count, stillValid)
+	return err
+}
+
+func sendGratuitousIPv6BurstGatedDetailed(iface string, ip net.IP, count int, stillValid BurstStillValid) (bool, error) {
 	if stillValid == nil {
-		return fmt.Errorf("l2announce: IPv6 NA burst on %s requires a non-nil BurstStillValid predicate (#17158)", iface)
+		return false, fmt.Errorf("l2announce: IPv6 NA burst on %s requires a non-nil BurstStillValid predicate (#17158)", iface)
 	}
 	if !stillValid() {
-		return nil
+		return false, nil
 	}
 	if count <= 0 {
 		count = 1
@@ -505,15 +517,15 @@ func SendGratuitousIPv6BurstGated(iface string, ip net.IP, count int, stillValid
 
 	ip6 := ip.To16()
 	if ip6 == nil || ip6.To4() != nil {
-		return fmt.Errorf("not an IPv6 address: %s", ip)
+		return false, fmt.Errorf("not an IPv6 address: %s", ip)
 	}
 
 	ifi, err := net.InterfaceByName(iface)
 	if err != nil {
-		return fmt.Errorf("interface %s: %w", iface, err)
+		return false, fmt.Errorf("interface %s: %w", iface, err)
 	}
 	pkt := buildVIPUnsolicitedNA(ifi.HardwareAddr, ip6)
-	return sendUnsolicitedIPv6NABurstGated(iface, ifi, ip6, pkt, count, stillValid)
+	return sendUnsolicitedIPv6NABurstGatedDetailed(iface, ifi, ip6, pkt, count, stillValid)
 }
 
 // SendProxyGratuitousIPv6BurstGated sends an unsolicited NA for a proxy-NDP
@@ -524,45 +536,55 @@ func SendGratuitousIPv6BurstGated(iface string, ip net.IP, count int, stillValid
 // choose link-local, so this raw packet path does not mirror kernel selection.
 // stillValid is REQUIRED as in SendGratuitousIPv6BurstGated (#17158).
 func SendProxyGratuitousIPv6BurstGated(iface string, targetIP net.IP, count int, stillValid BurstStillValid) error {
+	_, err := sendProxyGratuitousIPv6BurstGatedDetailed(iface, targetIP, count, stillValid)
+	return err
+}
+
+func sendProxyGratuitousIPv6BurstGatedDetailed(iface string, targetIP net.IP, count int, stillValid BurstStillValid) (bool, error) {
 	if stillValid == nil {
-		return fmt.Errorf("l2announce: proxy IPv6 NA burst on %s requires a non-nil BurstStillValid predicate (#17158)", iface)
+		return false, fmt.Errorf("l2announce: proxy IPv6 NA burst on %s requires a non-nil BurstStillValid predicate (#17158)", iface)
 	}
 	if !stillValid() {
-		return nil
+		return false, nil
 	}
 	if count <= 0 {
 		count = 1
 	}
 	target := targetIP.To16()
 	if target == nil || target.To4() != nil {
-		return fmt.Errorf("not an IPv6 proxy target: %s", targetIP)
+		return false, fmt.Errorf("not an IPv6 proxy target: %s", targetIP)
 	}
 
 	ifi, err := net.InterfaceByName(iface)
 	if err != nil {
-		return fmt.Errorf("interface %s: %w", iface, err)
+		return false, fmt.Errorf("interface %s: %w", iface, err)
 	}
 	addrs, err := ifi.Addrs()
 	if err != nil {
-		return fmt.Errorf("interface addresses %s: %w", iface, err)
+		return false, fmt.Errorf("interface addresses %s: %w", iface, err)
 	}
 	pkt, err := buildProxyUnsolicitedNA(ifi.HardwareAddr, addrs, target)
 	if err != nil {
-		return fmt.Errorf("build proxy NA for %s: %w", iface, err)
+		return false, fmt.Errorf("build proxy NA for %s: %w", iface, err)
 	}
-	return sendUnsolicitedIPv6NABurstGated(iface, ifi, target, pkt, count, stillValid)
+	return sendUnsolicitedIPv6NABurstGatedDetailed(iface, ifi, target, pkt, count, stillValid)
 }
 
 func sendUnsolicitedIPv6NABurstGated(iface string, ifi *net.Interface, target net.IP, pkt []byte, count int, stillValid BurstStillValid) error {
+	_, err := sendUnsolicitedIPv6NABurstGatedDetailed(iface, ifi, target, pkt, count, stillValid)
+	return err
+}
+
+func sendUnsolicitedIPv6NABurstGatedDetailed(iface string, ifi *net.Interface, target net.IP, pkt []byte, count int, stillValid BurstStillValid) (bool, error) {
 	if stillValid == nil {
-		return fmt.Errorf("l2announce: IPv6 NA burst on %s requires a non-nil BurstStillValid predicate (#17158)", iface)
+		return false, fmt.Errorf("l2announce: IPv6 NA burst on %s requires a non-nil BurstStillValid predicate (#17158)", iface)
 	}
 	if !stillValid() {
-		return nil
+		return false, nil
 	}
 	fd, err := linuxsock.Socket(unix.AF_PACKET, unix.SOCK_RAW, int(htons(unix.ETH_P_IPV6)))
 	if err != nil {
-		return fmt.Errorf("raw socket: %w", err)
+		return false, fmt.Errorf("raw socket: %w", err)
 	}
 
 	addr := unix.SockaddrLinklayer{
@@ -576,11 +598,11 @@ func sendUnsolicitedIPv6NABurstGated(iface string, ifi *net.Interface, target ne
 	// so a mid-call abdication stops before emitting frames (#20438).
 	if !stillValid() {
 		unix.Close(fd)
-		return nil
+		return false, nil
 	}
 	if err := unix.Sendto(fd, pkt, 0, &addr); err != nil {
 		unix.Close(fd)
-		return fmt.Errorf("sendto: %w", err)
+		return false, fmt.Errorf("sendto: %w", err)
 	}
 
 	slog.Info("l2announce: sent unsolicited IPv6 NA burst (1st)",
@@ -597,7 +619,7 @@ func sendUnsolicitedIPv6NABurstGated(iface string, ifi *net.Interface, target ne
 		unix.Close(fd)
 	}
 
-	return nil
+	return true, nil
 }
 
 // runNABurstFollowups sends the (count-1) follow-up unsolicited NAs at 50ms
