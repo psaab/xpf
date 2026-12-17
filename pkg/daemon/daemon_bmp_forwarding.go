@@ -11,6 +11,8 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/psaab/xpf/pkg/appid"
@@ -89,12 +91,224 @@ func (d *Daemon) forwardingManager() *forwarding.Manager {
 	return d.fwdMgr.Load()
 }
 
+// bmpPendingStale holds daemon-owned stale eligibility state and its expiry
+// timer across BMP listener teardown/rebind failures so stale tables expire
+// on schedule even when no bmp.Server is bound, and early rebinds inherit only
+// the remaining window (#20652).
+type bmpPendingStale struct {
+	table    string
+	snapshot bmp.Snapshot
+	expiry   time.Duration
+	timer    *time.Timer
+	seq      uint64
+	expired  bool
+}
+
+var (
+	bmpPendingStaleMu  sync.Mutex
+	bmpPendingStaleMap = map[*Daemon]*bmpPendingStale{}
+	bmpPendingStaleSeq atomic.Uint64
+)
+
+func effectiveBMPExpiry(cfg *config.BMPConfig) time.Duration {
+	if cfg != nil && cfg.ExpirySeconds > 0 {
+		return config.SecondsToDuration(cfg.ExpirySeconds, 0)
+	}
+	return bmp.DefaultExpiry
+}
+
+func bmpStaleBase(snap bmp.Snapshot) time.Time {
+	if !snap.StaleSince.IsZero() {
+		return snap.StaleSince
+	}
+	return snap.CompletedAt
+}
+
+func cloneBMPSnapshotForAdopt(snap bmp.Snapshot) *bmp.Snapshot {
+	cp := snap
+	if len(snap.Targets) > 0 {
+		cp.Targets = make(map[netip.Addr]uint32, len(snap.Targets))
+		for k, v := range snap.Targets {
+			cp.Targets[k] = v
+		}
+	}
+	return &cp
+}
+
+func (d *Daemon) getPendingBMPStaleLocked() *bmpPendingStale {
+	bmpPendingStaleMu.Lock()
+	st := bmpPendingStaleMap[d]
+	bmpPendingStaleMu.Unlock()
+	return st
+}
+
+func (d *Daemon) setPendingBMPStaleLocked(st *bmpPendingStale) {
+	bmpPendingStaleMu.Lock()
+	prev := bmpPendingStaleMap[d]
+	bmpPendingStaleMap[d] = st
+	bmpPendingStaleMu.Unlock()
+	if prev != nil && prev != st && prev.timer != nil {
+		prev.timer.Stop()
+		prev.timer = nil
+	}
+}
+
+func (d *Daemon) clearPendingBMPStaleLocked() string {
+	bmpPendingStaleMu.Lock()
+	prev := bmpPendingStaleMap[d]
+	delete(bmpPendingStaleMap, d)
+	bmpPendingStaleMu.Unlock()
+	if prev == nil {
+		return ""
+	}
+	if prev.timer != nil {
+		prev.timer.Stop()
+		prev.timer = nil
+	}
+	return prev.table
+}
+
+func (d *Daemon) stopPendingBMPStaleTimerLocked() {
+	if st := d.getPendingBMPStaleLocked(); st != nil && st.timer != nil {
+		st.timer.Stop()
+		st.timer = nil
+	}
+}
+
+func (d *Daemon) armPendingBMPStaleLocked(tbl string, snap bmp.Snapshot, expiry, remaining time.Duration) bool {
+	if d.bmpShuttingDown.Load() {
+		d.clearPendingBMPStaleLocked()
+		return false
+	}
+	seq := bmpPendingStaleSeq.Add(1)
+	st := &bmpPendingStale{
+		table:    tbl,
+		snapshot: snap,
+		expiry:   expiry,
+		seq:      seq,
+	}
+	st.timer = time.AfterFunc(remaining, func() {
+		d.expirePendingBMPStale(seq, tbl)
+	})
+	d.setPendingBMPStaleLocked(st)
+	return true
+}
+
+func (d *Daemon) markPendingBMPStaleExpiredLocked(tbl string, expiry time.Duration) bool {
+	if d.bmpShuttingDown.Load() {
+		d.clearPendingBMPStaleLocked()
+		return false
+	}
+	d.setPendingBMPStaleLocked(&bmpPendingStale{
+		table:   tbl,
+		expiry:  expiry,
+		expired: true,
+	})
+	return true
+}
+
+func (d *Daemon) cleanupBMPShutdownReconcile(mgr *forwarding.Manager, tables ...string) {
+	d.bmpMu.Lock()
+	clearedTbl := d.clearPendingBMPStaleLocked()
+	retryCancel, _ := d.stopBMPRetryLoopLocked()
+	d.bmpSrv = nil
+	d.bmpCfg = nil
+	d.bmpErr = ""
+	d.bmpMu.Unlock()
+	if retryCancel != nil {
+		retryCancel()
+	}
+	if mgr == nil {
+		return
+	}
+	seen := make(map[string]struct{}, len(tables)+1)
+	for _, t := range append(tables, clearedTbl) {
+		if t == "" {
+			continue
+		}
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		mgr.SetEligibility(t, nil, forwarding.EligOff)
+	}
+}
+
+func (d *Daemon) expirePendingBMPStale(seq uint64, tbl string) {
+	if d == nil || d.bmpShuttingDown.Load() {
+		return
+	}
+	d.bmpReconcileMu.Lock()
+	defer d.bmpReconcileMu.Unlock()
+
+	if d.bmpShuttingDown.Load() {
+		return
+	}
+	d.bmpMu.Lock()
+	if d.bmpShuttingDown.Load() || d.bmpSrv != nil {
+		d.bmpMu.Unlock()
+		return
+	}
+	st := d.getPendingBMPStaleLocked()
+	if st == nil || st.expired || st.seq != seq || st.table != tbl {
+		d.bmpMu.Unlock()
+		return
+	}
+	st.expired = true
+	st.snapshot = bmp.Snapshot{}
+	if st.timer != nil {
+		st.timer.Stop()
+		st.timer = nil
+	}
+	d.bmpMu.Unlock()
+
+	if mgr := d.fwdMgr.Load(); mgr != nil {
+		mgr.SetEligibility(tbl, forwarding.NewEligBuilder(0).Build(), forwarding.EligExpired)
+	}
+	slog.Warn("bmp eligibility expired while listener unbound", "table", tbl)
+}
+
 func (d *Daemon) bmpStatus(includeProvenance bool, limit int) bmp.StatusSnapshot {
 	d.bmpMu.Lock()
 	srv := d.bmpSrv
 	bmCfg := d.bmpCfg
 	lastErr := d.bmpErr
+	var (
+		unboundState  forwarding.EligState
+		unboundNets   int
+		kickExpireSeq uint64
+		kickExpireTbl string
+	)
+	if srv == nil && lastErr != "" && bmCfg != nil {
+		tbl := bmCfg.Table
+		if tbl == "" {
+			tbl = forwarding.DefaultTable
+		}
+		unboundState = forwarding.EligPending
+		if st := d.getPendingBMPStaleLocked(); st != nil && st.table == tbl {
+			switch {
+			case st.expired:
+				unboundState = forwarding.EligExpired
+			case st.snapshot.Table != nil:
+				base := bmpStaleBase(st.snapshot)
+				if !base.IsZero() && time.Since(base) >= st.expiry {
+					// Strictly non-mutating: report expired immediately and
+					// let expirePendingBMPStale commit under bmpReconcileMu.
+					unboundState = forwarding.EligExpired
+					kickExpireSeq = st.seq
+					kickExpireTbl = tbl
+				} else {
+					unboundState = forwarding.EligStale
+					unboundNets = st.snapshot.Table.Nets4 + st.snapshot.Table.Nets6
+				}
+			}
+		}
+	}
 	d.bmpMu.Unlock()
+
+	if kickExpireSeq != 0 && !d.bmpShuttingDown.Load() {
+		go d.expirePendingBMPStale(kickExpireSeq, kickExpireTbl)
+	}
 
 	if srv == nil {
 		if lastErr != "" && bmCfg != nil {
@@ -103,12 +317,13 @@ func (d *Daemon) bmpStatus(includeProvenance bool, limit int) bmp.StatusSnapshot
 				tbl = forwarding.DefaultTable
 			}
 			return bmp.StatusSnapshot{
-				Configured: true,
-				Listen:     bmCfg.Listen,
-				Table:      tbl,
-				State:      forwarding.EligPending.String(),
-				Allow:      append([]string(nil), bmCfg.Allow...),
-				Error:      lastErr,
+				Configured:  true,
+				Listen:      bmCfg.Listen,
+				Table:       tbl,
+				State:       unboundState.String(),
+				PrefixCount: unboundNets,
+				Allow:       append([]string(nil), bmCfg.Allow...),
+				Error:       lastErr,
 			}
 		}
 		return bmp.StatusSnapshot{State: forwarding.EligOff.String()}
@@ -124,6 +339,7 @@ func (d *Daemon) cancelBMPNonBlocking() {
 	d.bmpMu.Lock()
 	srv := d.bmpSrv
 	retryCancel := d.bmpRetryCancel
+	d.stopPendingBMPStaleTimerLocked()
 	d.bmpMu.Unlock()
 	if retryCancel != nil {
 		retryCancel()
@@ -139,6 +355,7 @@ func (d *Daemon) stopBMP() {
 	srv := d.bmpSrv
 	retryCancel := d.bmpRetryCancel
 	retryDone := d.bmpRetryDone
+	staleTbl := d.clearPendingBMPStaleLocked()
 	d.bmpSrv = nil
 	d.bmpCfg = nil
 	d.bmpErr = ""
@@ -158,6 +375,10 @@ func (d *Daemon) stopBMP() {
 		_ = srv.Close()
 		if mgr := d.fwdMgr.Load(); mgr != nil {
 			mgr.SetEligibility(tbl, nil, forwarding.EligOff)
+		}
+	} else if staleTbl != "" {
+		if mgr := d.fwdMgr.Load(); mgr != nil {
+			mgr.SetEligibility(staleTbl, nil, forwarding.EligOff)
 		}
 	}
 }
@@ -358,6 +579,20 @@ func (d *Daemon) reconcileBMPListenerInner(
 	// Detach old server under lock, then Close outside d.bmpMu so readers
 	// (bmpStatus) and Tier-0 shutdown never block on socket teardown.
 	d.bmpSrv = nil
+	var (
+		prevPendingTbl     string
+		prevPendingSnap    bmp.Snapshot
+		prevPendingExpired bool
+		hasPrevPending     bool
+	)
+	if curSrv == nil {
+		if st := d.getPendingBMPStaleLocked(); st != nil {
+			hasPrevPending = true
+			prevPendingTbl = st.table
+			prevPendingSnap = st.snapshot
+			prevPendingExpired = st.expired
+		}
+	}
 	d.bmpMu.Unlock()
 	if staleRetryCancel != nil {
 		staleRetryCancel()
@@ -367,19 +602,43 @@ func (d *Daemon) reconcileBMPListenerInner(
 	var oldTbl string
 	if curSrv != nil {
 		snap := curSrv.Snapshot()
-		adopt = &snap
 		oldTbl = curSrv.Table()
 		_ = curSrv.Close()
+		if snap.Table != nil && snap.State != forwarding.EligPending {
+			if snap.State == forwarding.EligFresh {
+				snap.StaleSince = time.Now()
+				snap.State = forwarding.EligStale
+			} else if snap.State == forwarding.EligStale && snap.StaleSince.IsZero() {
+				if !snap.CompletedAt.IsZero() {
+					snap.StaleSince = snap.CompletedAt
+				} else {
+					snap.StaleSince = time.Now()
+				}
+			}
+			adopt = &snap
+		}
+	} else if hasPrevPending {
+		oldTbl = prevPendingTbl
+		if prevPendingExpired {
+			adopt = &bmp.Snapshot{TableName: prevPendingTbl, State: forwarding.EligExpired}
+		} else if prevPendingSnap.Table != nil {
+			cpSnap := prevPendingSnap
+			adopt = &cpSnap
+		}
 	}
 
 	if desired == nil || desired.Listen == "" {
 		d.bmpMu.Lock()
 		d.bmpCfg = nil
 		d.bmpErr = ""
+		clearedTbl := d.clearPendingBMPStaleLocked()
 		retryCancel, _ := d.stopBMPRetryLoopLocked()
 		d.bmpMu.Unlock()
 		if retryCancel != nil {
 			retryCancel()
+		}
+		if oldTbl == "" {
+			oldTbl = clearedTbl
 		}
 		if oldTbl != "" {
 			// Clear eligibility back to EligOff when BMP is removed so
@@ -396,12 +655,60 @@ func (d *Daemon) reconcileBMPListenerInner(
 	if tbl == "" {
 		tbl = forwarding.DefaultTable
 	}
+	expiry := effectiveBMPExpiry(desired)
 	if oldTbl != "" && oldTbl != tbl {
 		// Table changed: clear old table eligibility and do not adopt across tables.
+		d.bmpMu.Lock()
+		d.clearPendingBMPStaleLocked()
+		d.bmpMu.Unlock()
 		mgr.SetEligibility(oldTbl, nil, forwarding.EligOff)
 		adopt = nil
-	} else if oldTbl != "" {
-		mgr.SetEligibilityState(oldTbl, forwarding.EligStale)
+	} else if adopt != nil {
+		switch {
+		case adopt.State == forwarding.EligExpired:
+			d.bmpMu.Lock()
+			ok := d.markPendingBMPStaleExpiredLocked(tbl, expiry)
+			d.bmpMu.Unlock()
+			if !ok {
+				d.cleanupBMPShutdownReconcile(mgr, oldTbl, tbl)
+				return
+			}
+			if curSrv != nil {
+				mgr.SetEligibility(tbl, forwarding.NewEligBuilder(0).Build(), forwarding.EligExpired)
+			}
+			adopt = nil
+		case adopt.Table != nil && adopt.State == forwarding.EligStale:
+			staleBase := bmpStaleBase(*adopt)
+			if staleBase.IsZero() {
+				staleBase = time.Now()
+				adopt.StaleSince = staleBase
+			}
+			remaining := expiry - time.Since(staleBase)
+			if remaining <= 0 {
+				d.bmpMu.Lock()
+				ok := d.markPendingBMPStaleExpiredLocked(tbl, expiry)
+				d.bmpMu.Unlock()
+				if !ok {
+					d.cleanupBMPShutdownReconcile(mgr, oldTbl, tbl)
+					return
+				}
+				mgr.SetEligibility(tbl, forwarding.NewEligBuilder(0).Build(), forwarding.EligExpired)
+				adopt = nil
+			} else {
+				d.bmpMu.Lock()
+				ok := d.armPendingBMPStaleLocked(tbl, *adopt, expiry, remaining)
+				d.bmpMu.Unlock()
+				if !ok {
+					d.cleanupBMPShutdownReconcile(mgr, oldTbl, tbl)
+					return
+				}
+				if curSrv != nil {
+					mgr.SetEligibilityState(tbl, forwarding.EligStale)
+				}
+			}
+		default:
+			adopt = nil
+		}
 	}
 
 	// Fail closed if ANY allow-list prefix is malformed: record error, stop any
@@ -412,6 +719,11 @@ func (d *Daemon) reconcileBMPListenerInner(
 		if err != nil {
 			errMsg := fmt.Sprintf("invalid bmp allow prefix %q: %v", s, err)
 			d.bmpMu.Lock()
+			if d.bmpShuttingDown.Load() {
+				d.bmpMu.Unlock()
+				d.cleanupBMPShutdownReconcile(mgr, oldTbl, tbl)
+				return
+			}
 			d.bmpCfg = &cp
 			d.bmpErr = errMsg
 			retryCancel, _ := d.stopBMPRetryLoopLocked()
@@ -429,28 +741,43 @@ func (d *Daemon) reconcileBMPListenerInner(
 	if listenFn == nil {
 		listenFn = bmp.Listen
 	}
-	srv, err := listenFn(bmp.Config{
-		Listen:           desired.Listen,
-		Table:            tbl,
-		Settle:           config.MillisToDuration(desired.SettleMS, 0),
-		Expiry:           config.SecondsToDuration(desired.ExpirySeconds, 0),
-		Idle:             config.SecondsToDuration(desired.IdleSeconds, 0),
-		MaxRoutesPerPeer: desired.MaxRoutesPerPeer,
-		Targets:          mgr.EligibilityTargets(tbl),
-		Allow:            allow,
-		Adopt:            adopt,
-		Publish: func(tab *forwarding.EligTable, state forwarding.EligState) {
-			if d.bmpShuttingDown.Load() {
-				return
-			}
-			mgr.SetEligibility(tbl, tab, state)
-		},
-		Log: slog.Default(),
-	})
+	buildListenCfg := func(adoptSnap *bmp.Snapshot) bmp.Config {
+		return bmp.Config{
+			Listen:           desired.Listen,
+			Table:            tbl,
+			Settle:           config.MillisToDuration(desired.SettleMS, 0),
+			Expiry:           config.SecondsToDuration(desired.ExpirySeconds, 0),
+			Idle:             config.SecondsToDuration(desired.IdleSeconds, 0),
+			MaxRoutesPerPeer: desired.MaxRoutesPerPeer,
+			Targets:          mgr.EligibilityTargets(tbl),
+			Allow:            allow,
+			Adopt:            adoptSnap,
+			Publish: func(tab *forwarding.EligTable, state forwarding.EligState) {
+				if d.bmpShuttingDown.Load() {
+					return
+				}
+				mgr.SetEligibility(tbl, tab, state)
+			},
+			Log: slog.Default(),
+		}
+	}
+
+	var adoptForListen *bmp.Snapshot
+	if adopt != nil {
+		adoptForListen = cloneBMPSnapshotForAdopt(*adopt)
+	}
+	srv, err := listenFn(buildListenCfg(adoptForListen))
 	if err != nil {
 		d.bmpMu.Lock()
+		if d.bmpShuttingDown.Load() {
+			d.bmpMu.Unlock()
+			d.cleanupBMPShutdownReconcile(mgr, oldTbl, tbl)
+			return
+		}
 		// Keep bmpCfg for bmpStatus reporting and arm bounded retry loop so
 		// transient boot/VIP-unavailable binds recover automatically (#20179).
+		// Any daemon-owned pending stale snapshot + expiry timer stays armed
+		// across bind retries (#20652).
 		d.bmpCfg = &cp
 		d.bmpErr = err.Error()
 		d.ensureBMPRetryLoopLocked()
@@ -461,10 +788,55 @@ func (d *Daemon) reconcileBMPListenerInner(
 
 	if d.bmpShuttingDown.Load() {
 		_ = srv.Close()
+		d.cleanupBMPShutdownReconcile(mgr, oldTbl, tbl)
 		return
 	}
 
+	// If the stale window elapsed while listenFn was running, do NOT install a
+	// server holding an already-expired EligStale snapshot: close it, publish
+	// EligExpired, and re-bind cleanly with Adopt: nil (#20652).
+	if adopt != nil && time.Since(bmpStaleBase(*adopt)) >= expiry {
+		_ = srv.Close()
+		d.bmpMu.Lock()
+		ok := d.markPendingBMPStaleExpiredLocked(tbl, expiry)
+		d.bmpMu.Unlock()
+		if !ok {
+			d.cleanupBMPShutdownReconcile(mgr, oldTbl, tbl)
+			return
+		}
+		mgr.SetEligibility(tbl, forwarding.NewEligBuilder(0).Build(), forwarding.EligExpired)
+		adopt = nil
+
+		srv, err = listenFn(buildListenCfg(nil))
+		if err != nil {
+			d.bmpMu.Lock()
+			if d.bmpShuttingDown.Load() {
+				d.bmpMu.Unlock()
+				d.cleanupBMPShutdownReconcile(mgr, oldTbl, tbl)
+				return
+			}
+			d.bmpCfg = &cp
+			d.bmpErr = err.Error()
+			d.ensureBMPRetryLoopLocked()
+			d.bmpMu.Unlock()
+			slog.Warn("bmp receiver listen failed after stale expiry; retry armed", "listen", desired.Listen, "table", tbl, "err", err)
+			return
+		}
+		if d.bmpShuttingDown.Load() {
+			_ = srv.Close()
+			d.cleanupBMPShutdownReconcile(mgr, oldTbl, tbl)
+			return
+		}
+	}
+
 	d.bmpMu.Lock()
+	if d.bmpShuttingDown.Load() {
+		d.bmpMu.Unlock()
+		_ = srv.Close()
+		d.cleanupBMPShutdownReconcile(mgr, oldTbl, tbl)
+		return
+	}
+	d.clearPendingBMPStaleLocked()
 	d.bmpCfg = &cp
 	d.bmpErr = ""
 	d.bmpSrv = srv
@@ -556,11 +928,39 @@ func (d *Daemon) updateForwardingLinkHealth(update netlink.LinkUpdate) {
 	}
 }
 
-func memberIfaceMatchesLinux(cfg *config.Config, memberIface, linuxName string) bool {
-	if cfg != nil {
-		if resolved := cfg.ResolveKernelIfName(memberIface); resolved != "" && resolved == linuxName {
-			return true
+// resolveForwardingMemberKernelName returns the canonical kernel netdev name
+// for memberIface when cfg resolves it (VLAN-remapped unit, RETH, tunnel, IRB,
+// or declared unit). Lexical fallbacks apply only when cfg is nil or does not
+// model the reference, preventing a sibling VLAN netdev (e.g. ge-0-0-1.10) from
+// colliding with a remapped member (e.g. unit 10 -> VLAN 100, ge-0-0-1.100) (#20664).
+func resolveForwardingMemberKernelName(cfg *config.Config, memberIface string) (string, bool) {
+	if cfg == nil || memberIface == "" {
+		return "", false
+	}
+	resolved := cfg.ResolveKernelIfName(memberIface)
+	if resolved == "" {
+		return "", false
+	}
+	// If cfg does not declare a unit-0 stanza for a ".0" reference,
+	// ResolveKernelIfName fell through to raw LinuxIfName(ref) preserving ".0".
+	// Treat that unmodeled ".0" reference as unresolved so the unit-0 -> base
+	// fallback still applies.
+	if base, unit, ok := strings.Cut(memberIface, "."); ok && unit == "0" &&
+		resolved == config.LinuxIfName(memberIface) {
+		if _, declaredExact := cfg.Interfaces.Interfaces[memberIface]; !declaredExact {
+			if _, ifc, hasBase := config.LookupInterfaceByLinuxName(cfg, base); !hasBase {
+				return "", false
+			} else if _, hasUnit0 := config.LookupUnit(ifc, 0); !hasUnit0 {
+				return "", false
+			}
 		}
+	}
+	return resolved, true
+}
+
+func memberIfaceMatchesLinux(cfg *config.Config, memberIface, linuxName string) bool {
+	if resolved, ok := resolveForwardingMemberKernelName(cfg, memberIface); ok {
+		return resolved == linuxName
 	}
 	if memberIface == linuxName {
 		return true
@@ -579,12 +979,9 @@ func memberIfaceMatchesLinux(cfg *config.Config, memberIface, linuxName string) 
 }
 
 func matchKernelLinkHealth(cfg *config.Config, memberIface string, byName map[string]bool) (bool, bool) {
-	if cfg != nil {
-		if resolved := cfg.ResolveKernelIfName(memberIface); resolved != "" {
-			if up, ok := byName[resolved]; ok {
-				return up, true
-			}
-		}
+	if resolved, ok := resolveForwardingMemberKernelName(cfg, memberIface); ok {
+		up, found := byName[resolved]
+		return up, found
 	}
 	if up, ok := byName[memberIface]; ok {
 		return up, true
