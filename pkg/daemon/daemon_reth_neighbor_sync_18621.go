@@ -50,15 +50,16 @@ type rethNeighborSyncState struct {
 	hasSent    bool
 	lastSentAt time.Time
 
-	// Latest-wins coalescing slot for received peer RETH neighbor snapshots so
-	// SessionSync.receiveLoop returns immediately without running netlink or
-	// helper control-socket I/O on the read loop (#18621). recvEpoch bumps on
-	// clearStandbyNeighborsCache so an in-flight apply cannot resurrect stale
-	// entries across a peer disconnect or capability downgrade.
-	recvMu         sync.Mutex
-	pendingRecv    cluster.RethNeighborSnapshot
-	hasPendingRecv bool
-	recvEpoch      uint64
+	// Per-RG latest-wins coalescing map for received peer RETH neighbor
+	// snapshots so SessionSync.receiveLoop returns immediately without running
+	// netlink or helper control-socket I/O on the read loop (#18621) and
+	// disjoint complete updates (including explicit empty withdrawals) for one
+	// RG cannot be overwritten by a later snapshot covering another RG (#20756).
+	// recvEpoch bumps on clearStandbyNeighborsCache so an in-flight apply cannot
+	// resurrect stale entries across a peer disconnect or capability downgrade.
+	recvMu      sync.Mutex
+	pendingByRG map[int][]cluster.SyncedRethNeighbor
+	recvEpoch   uint64
 
 	// Test seams (nil in production).
 	syncStandbyNeighborsFn  func(rgIDs []int, neighbors []dpuserspace.NeighborSnapshot) error
@@ -427,12 +428,39 @@ func (d *Daemon) wireRethNeighborSyncCallbacks(ss *cluster.SessionSync) {
 }
 
 func (d *Daemon) enqueueReceivedRethNeighbors(snap cluster.RethNeighborSnapshot) {
-	if d == nil {
+	if d == nil || len(snap.OwnerRGIDs) == 0 {
 		return
 	}
+	byRG := make(map[int][]cluster.SyncedRethNeighbor, len(snap.OwnerRGIDs))
+	for _, rg := range snap.OwnerRGIDs {
+		if rg <= 0 {
+			continue
+		}
+		if _, exists := byRG[rg]; !exists {
+			byRG[rg] = nil
+		}
+	}
+	if len(byRG) == 0 {
+		return
+	}
+	for _, e := range snap.Entries {
+		rg := int(e.RGID)
+		if _, authorized := byRG[rg]; !authorized {
+			continue
+		}
+		byRG[rg] = append(byRG[rg], e)
+	}
+
 	d.rethNeighSync.recvMu.Lock()
-	d.rethNeighSync.pendingRecv = snap
-	d.rethNeighSync.hasPendingRecv = true
+	if d.rethNeighSync.pendingByRG == nil {
+		d.rethNeighSync.pendingByRG = make(map[int][]cluster.SyncedRethNeighbor, len(byRG))
+	}
+	for rg, entries := range byRG {
+		if _, exists := d.rethNeighSync.pendingByRG[rg]; !exists && len(d.rethNeighSync.pendingByRG) >= maxSyncedOwnerRGIDs {
+			continue
+		}
+		d.rethNeighSync.pendingByRG[rg] = entries
+	}
 	ch := d.rethNeighSync.recvCh
 	d.rethNeighSync.recvMu.Unlock()
 	if ch != nil {
@@ -463,8 +491,7 @@ func (d *Daemon) clearStandbyNeighborsCache() {
 		return
 	}
 	d.rethNeighSync.recvMu.Lock()
-	d.rethNeighSync.pendingRecv = cluster.RethNeighborSnapshot{}
-	d.rethNeighSync.hasPendingRecv = false
+	d.rethNeighSync.pendingByRG = nil
 	d.rethNeighSync.recvEpoch++
 	d.rethNeighSync.recvMu.Unlock()
 
@@ -476,8 +503,8 @@ func (d *Daemon) clearStandbyNeighborsCache() {
 	d.clearStandbyNeighborsManager()
 }
 
-// runRethNeighborApplyLoop drains latest-wins received peer RETH neighbor
-// snapshots asynchronously for the lifetime of a cluster-comms epoch (#18621).
+// runRethNeighborApplyLoop drains per-RG coalesced received peer RETH neighbor
+// snapshots asynchronously for the lifetime of a cluster-comms epoch (#18621, #20756).
 func (d *Daemon) runRethNeighborApplyLoop(ctx context.Context) {
 	if d == nil || d.rethNeighSync.recvCh == nil {
 		return
@@ -496,16 +523,30 @@ func (d *Daemon) runRethNeighborApplyLoop(ctx context.Context) {
 func (d *Daemon) drainPendingReceivedRethNeighbors() {
 	for {
 		d.rethNeighSync.recvMu.Lock()
-		if !d.rethNeighSync.hasPendingRecv {
+		if len(d.rethNeighSync.pendingByRG) == 0 {
 			d.rethNeighSync.recvMu.Unlock()
 			return
 		}
-		snap := d.rethNeighSync.pendingRecv
-		d.rethNeighSync.pendingRecv = cluster.RethNeighborSnapshot{}
-		d.rethNeighSync.hasPendingRecv = false
+		pending := d.rethNeighSync.pendingByRG
+		d.rethNeighSync.pendingByRG = nil
 		epoch := d.rethNeighSync.recvEpoch
 		d.rethNeighSync.recvMu.Unlock()
 
+		rgs := make([]int, 0, len(pending))
+		totalEntries := 0
+		for rg, entries := range pending {
+			rgs = append(rgs, rg)
+			totalEntries += len(entries)
+		}
+		sort.Ints(rgs)
+		allEntries := make([]cluster.SyncedRethNeighbor, 0, totalEntries)
+		for _, rg := range rgs {
+			allEntries = append(allEntries, pending[rg]...)
+		}
+		snap := cluster.RethNeighborSnapshot{
+			OwnerRGIDs: rgs,
+			Entries:    allEntries,
+		}
 		d.applyReceivedRethNeighborsAtEpoch(snap, epoch)
 	}
 }
@@ -564,10 +605,11 @@ func (d *Daemon) applyReceivedRethNeighborsAtEpoch(snap cluster.RethNeighborSnap
 		rgID     uint16
 	}
 	type resolvedUnit struct {
-		ok      bool
-		ifname  string
-		ifindex int
-		bcasts  map[netip.Addr]struct{}
+		ok        bool
+		lookupErr bool
+		ifname    string
+		ifindex   int
+		bcasts    map[netip.Addr]struct{}
 	}
 	unitCache := make(map[unitCacheKey]resolvedUnit)
 	resolveUnit := func(k unitCacheKey) resolvedUnit {
@@ -590,6 +632,12 @@ func (d *Daemon) applyReceivedRethNeighborsAtEpoch(snap cluster.RethNeighborSnap
 							ifindex: link.Attrs().Index,
 							bcasts:  unitDirectedBroadcastsV4(unit),
 						}
+					} else {
+						// #20752: transient local link lookup failure for a
+						// matching configured standby unit must NOT convert a
+						// complete RG snapshot into a partial replacement that
+						// prunes existing PEER_SYNCED hints on that unit.
+						res = resolvedUnit{lookupErr: true}
 					}
 				}
 			}
@@ -598,7 +646,12 @@ func (d *Daemon) applyReceivedRethNeighborsAtEpoch(snap cluster.RethNeighborSnap
 		return res
 	}
 
-	resolved := make([]dpuserspace.NeighborSnapshot, 0, len(snap.Entries))
+	type resolvedWithRG struct {
+		rgID int
+		snap dpuserspace.NeighborSnapshot
+	}
+	failedLookupRGs := make(map[int]struct{})
+	resolvedWithRGList := make([]resolvedWithRG, 0, len(snap.Entries))
 	for _, e := range snap.Entries {
 		if e.RGID == 0 || d.rethNeighborRGPrimary(int(e.RGID)) {
 			continue
@@ -641,21 +694,43 @@ func (d *Daemon) applyReceivedRethNeighborsAtEpoch(snap cluster.RethNeighborSnap
 			vlanID:   e.VlanID,
 			rgID:     e.RGID,
 		})
+		if ru.lookupErr {
+			failedLookupRGs[int(e.RGID)] = struct{}{}
+			continue
+		}
 		if !ru.ok {
 			continue
 		}
 		if _, isBcast := ru.bcasts[addr]; isBcast {
 			continue
 		}
-		resolved = append(resolved, dpuserspace.NeighborSnapshot{
-			Interface: ru.ifname,
-			Ifindex:   ru.ifindex,
-			Family:    familyStr,
-			IP:        addr.String(),
-			MAC:       e.MAC.String(),
-			State:     "reachable",
-			LinkLocal: addr.IsLinkLocalUnicast(),
+		resolvedWithRGList = append(resolvedWithRGList, resolvedWithRG{
+			rgID: int(e.RGID),
+			snap: dpuserspace.NeighborSnapshot{
+				Interface: ru.ifname,
+				Ifindex:   ru.ifindex,
+				Family:    familyStr,
+				IP:        addr.String(),
+				MAC:       e.MAC.String(),
+				State:     "reachable",
+				LinkLocal: addr.IsLinkLocalUnicast(),
+			},
 		})
+	}
+
+	if len(failedLookupRGs) > 0 {
+		for rg := range failedLookupRGs {
+			delete(standbyRGSet, rg)
+		}
+		slog.Debug("cluster: excluded standby RGs with transient local link lookup failure from neighbor replacement (#20752)",
+			"excluded_rgs", len(failedLookupRGs))
+	}
+	resolved := make([]dpuserspace.NeighborSnapshot, 0, len(resolvedWithRGList))
+	for _, item := range resolvedWithRGList {
+		if _, failed := failedLookupRGs[item.rgID]; failed {
+			continue
+		}
+		resolved = append(resolved, item.snap)
 	}
 
 	if len(standbyRGSet) == 0 {

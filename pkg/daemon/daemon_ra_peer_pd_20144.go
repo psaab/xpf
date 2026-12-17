@@ -14,7 +14,14 @@ import (
 	"github.com/psaab/xpf/pkg/dhcp"
 )
 
-const maxPeerPDPIODeprecateLifetime = 7200 * time.Second
+const (
+	maxPeerPDPIODeprecateLifetime = 7200 * time.Second
+	// peerPDPIORefreshInterval bounds deduplication so an unchanged active
+	// delegation whose ValidRemaining stays at or above the 7200s cap (or is
+	// renewed above it) is republished well before the standby's 7200s retention
+	// window expires (#20612).
+	peerPDPIORefreshInterval = maxPeerPDPIODeprecateLifetime / 2
+)
 
 // wirePeerPDPIOSyncCallbacks registers the SessionSync receiver callback for
 // peer RG-scoped DHCPv6-PD PIO handoffs (#20144). When the peer sends its
@@ -118,6 +125,7 @@ func (d *Daemon) invalidatePDPIOSyncCache() {
 	d.pdPIOSyncMu.Lock()
 	d.lastSentPDPIOSync = nil
 	d.lastSentPDPIOHash = ""
+	d.lastSentPDPIOAt = time.Time{}
 	d.pdPIOSyncMu.Unlock()
 	if d.reconcileNowCh != nil {
 		select {
@@ -139,13 +147,17 @@ func (d *Daemon) publishActiveRGPDPIOs(cfg *config.Config) {
 	if ss == nil {
 		return
 	}
-	entries := d.buildActiveRGPDPIOEntries(cfg, timeNowForRA())
+	now := timeNowForRA()
+	entries := d.buildActiveRGPDPIOEntries(cfg, now)
 	if len(entries) == 0 {
 		return
 	}
 	digest := peerPDPIOEntriesDigest(entries)
 	d.pdPIOSyncMu.Lock()
-	if d.lastSentPDPIOSync == ss && d.lastSentPDPIOHash == digest {
+	if d.lastSentPDPIOSync == ss &&
+		d.lastSentPDPIOHash == digest &&
+		!d.lastSentPDPIOAt.IsZero() &&
+		now.Sub(d.lastSentPDPIOAt) < peerPDPIORefreshInterval {
 		d.pdPIOSyncMu.Unlock()
 		return
 	}
@@ -154,6 +166,7 @@ func (d *Daemon) publishActiveRGPDPIOs(cfg *config.Config) {
 		d.pdPIOSyncMu.Lock()
 		d.lastSentPDPIOSync = ss
 		d.lastSentPDPIOHash = digest
+		d.lastSentPDPIOAt = now
 		d.pdPIOSyncMu.Unlock()
 	}
 }

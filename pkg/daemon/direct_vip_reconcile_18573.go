@@ -271,10 +271,13 @@ func (d *Daemon) reconcileDirectVIPAddrs(rgID int, want bool) (added, removed in
 		r := resolvedAddrRow{Row: row, Netdev: byIndex[row.LinkIndex]}
 		if r.Netdev == "" && row.Stamped() {
 			// A stamped address off this RG's VIP netdevs: resolve its name
-			// so the leftover predicate can judge it. On any failure it stays
-			// unresolved and is never deleted this pass.
-			if link, err := directVIPLinkByIndexFn(row.LinkIndex); err == nil && link != nil && link.Attrs() != nil {
+			// so the leftover predicate can judge it. Memoize successful
+			// resolutions for this dump so multiple stamped rows on the same
+			// foreign device incur at most one LinkByIndex lookup (#20784).
+			// On any failure it stays unresolved and is never deleted this pass.
+			if link, err := directVIPLinkByIndexFn(row.LinkIndex); err == nil && link != nil && link.Attrs() != nil && link.Attrs().Name != "" {
 				r.Netdev = link.Attrs().Name
+				byIndex[row.LinkIndex] = r.Netdev
 			}
 		}
 		resolved = append(resolved, r)
