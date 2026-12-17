@@ -35,6 +35,7 @@ func compileSections(tree *ConfigTree, cfg *Config, opts compileOpts) error {
 	// once, deduped across roots, only after the whole dispatch succeeds
 	// — a failed compile publishes no marker.
 	var heldAAA []string
+	mplsIdx := newMPLSCompileIndex(nil)
 	for _, node := range tree.Children {
 		switch node.Name() {
 		case "security":
@@ -56,11 +57,11 @@ func compileSections(tree *ConfigTree, cfg *Config, opts compileOpts) error {
 				return fmt.Errorf("routing-options: %w", err)
 			}
 		case "protocols":
-			if err := compileProtocols(node, &cfg.Protocols, opts, &cfg.Warnings); err != nil {
+			if err := compileProtocolsWithMPLSIndex(node, &cfg.Protocols, opts, &cfg.Warnings, mplsIdx); err != nil {
 				return fmt.Errorf("protocols: %w", err)
 			}
 		case "mpls":
-			if err := compileMPLS(node, &cfg.Protocols.MPLS); err != nil {
+			if err := compileMPLSWithIndex(node, &cfg.Protocols.MPLS, mplsIdx); err != nil {
 				return fmt.Errorf("mpls: %w", err)
 			}
 		case "routing-instances":

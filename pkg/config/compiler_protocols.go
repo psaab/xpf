@@ -83,7 +83,11 @@ func validateLLDPInterfacePackedTokens(node *Node, _ *schemaNode) error {
 }
 
 func compileProtocols(node *Node, proto *ProtocolsConfig, opts compileOpts, warnings *[]string) error {
-	if err := compileProtocolsMPLS(node, proto); err != nil {
+	return compileProtocolsWithMPLSIndex(node, proto, opts, warnings, nil)
+}
+
+func compileProtocolsWithMPLSIndex(node *Node, proto *ProtocolsConfig, opts compileOpts, warnings *[]string, mplsIdx *mplsCompileIndex) error {
+	if err := compileProtocolsMPLSWithIndex(node, proto, mplsIdx); err != nil {
 		return fmt.Errorf("mpls: %w", err)
 	}
 	if err := compileProtocolsEVPN19576(node, proto, opts.lenientBGPSAFI11815, warnings); err != nil {

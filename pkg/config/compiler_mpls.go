@@ -5,19 +5,78 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
-// compileProtocolsMPLS compiles `protocols mpls { ... }` into proto.MPLS.
+// mplsIdentityLookups counts identity lookup steps during MPLS LSP and
+// label-route compilation so tests can verify O(1) per-insertion scaling
+// (#20906).
+var mplsIdentityLookups atomic.Int64
+
+// mplsCompileIndex holds compile-local O(1) lookup maps beside the ordered
+// MPLSConfig slices so compiling N distinct LSPs or label-routes across
+// multiple blocks/roots scales linearly without retaining index state on
+// MPLSConfig (#20906).
+type mplsCompileIndex struct {
+	lspByName    map[string]*MPLSLSPConfig
+	routeByLabel map[uint32]*MPLSLabelRoute
+	ifaceSet     map[string]struct{}
+}
+
+func newMPLSCompileIndex(cfg *MPLSConfig) *mplsCompileIndex {
+	idx := &mplsCompileIndex{
+		lspByName:    make(map[string]*MPLSLSPConfig),
+		routeByLabel: make(map[uint32]*MPLSLabelRoute),
+		ifaceSet:     make(map[string]struct{}),
+	}
+	if cfg != nil {
+		for _, s := range cfg.Interfaces {
+			idx.ifaceSet[s] = struct{}{}
+		}
+		for _, lsp := range cfg.LSPs {
+			if lsp != nil {
+				idx.lspByName[lsp.Name] = lsp
+			}
+		}
+		for _, lr := range cfg.LabelRoutes {
+			if lr != nil {
+				idx.routeByLabel[lr.InLabel] = lr
+			}
+		}
+	}
+	return idx
+}
+
+// compileProtocolsMPLS compiles all `protocols mpls { ... }` containers in
+// author order into proto.MPLS (#20607).
 func compileProtocolsMPLS(node *Node, proto *ProtocolsConfig) error {
-	mplsNode := node.FindChild("mpls")
-	if mplsNode == nil {
+	return compileProtocolsMPLSWithIndex(node, proto, nil)
+}
+
+func compileProtocolsMPLSWithIndex(node *Node, proto *ProtocolsConfig, idx *mplsCompileIndex) error {
+	mplsNodes := node.FindChildren("mpls")
+	if len(mplsNodes) == 0 {
 		return nil
 	}
-	return compileMPLS(mplsNode, &proto.MPLS)
+	if idx == nil {
+		idx = newMPLSCompileIndex(proto.MPLS)
+	}
+	for _, mplsNode := range mplsNodes {
+		if err := compileMPLSWithIndex(mplsNode, &proto.MPLS, idx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // compileMPLS compiles either `protocols mpls` or top-level `mpls` into *dst.
+// Action completeness for split label-routes is checked in validateMPLSConfig
+// after all roots have merged (#20721).
 func compileMPLS(node *Node, dst **MPLSConfig) error {
+	return compileMPLSWithIndex(node, dst, nil)
+}
+
+func compileMPLSWithIndex(node *Node, dst **MPLSConfig, idx *mplsCompileIndex) error {
 	if node == nil {
 		return nil
 	}
@@ -25,12 +84,21 @@ func compileMPLS(node *Node, dst **MPLSConfig) error {
 		*dst = &MPLSConfig{}
 	}
 	cfg := *dst
+	if idx == nil {
+		idx = newMPLSCompileIndex(cfg)
+	}
 
 	for _, child := range bodyViewOf(node, schemaMPLS).Children() {
 		switch child.Name() {
 		case "interface":
 			for _, tok := range extractMPLSValues(child) {
-				appendUniqueMPLSString(&cfg.Interfaces, tok)
+				if tok == "" {
+					continue
+				}
+				if _, dup := idx.ifaceSet[tok]; !dup {
+					idx.ifaceSet[tok] = struct{}{}
+					cfg.Interfaces = append(cfg.Interfaces, tok)
+				}
 			}
 		case "label-switched-path":
 			for _, inst := range namedInstances([]*Node{child}) {
@@ -38,7 +106,7 @@ func compileMPLS(node *Node, dst **MPLSConfig) error {
 				if err != nil {
 					return err
 				}
-				if err := mergeOrAppendLSP(cfg, lsp); err != nil {
+				if err := mergeOrAppendLSPIndexed(cfg, idx, lsp); err != nil {
 					return err
 				}
 			}
@@ -48,15 +116,10 @@ func compileMPLS(node *Node, dst **MPLSConfig) error {
 				if err != nil {
 					return err
 				}
-				if err := mergeOrAppendLabelRoute(cfg, lr); err != nil {
+				if err := mergeOrAppendLabelRouteIndexed(cfg, idx, lr); err != nil {
 					return err
 				}
 			}
-		}
-	}
-	for _, lr := range cfg.LabelRoutes {
-		if lr.Action == "" {
-			return fmt.Errorf("label-route %d: must specify one of swap, php, pop, or vrf", lr.InLabel)
 		}
 	}
 	return nil
@@ -291,74 +354,74 @@ func appendUniqueMPLSString(slice *[]string, val string) {
 	*slice = append(*slice, val)
 }
 
-func mergeOrAppendLSP(cfg *MPLSConfig, lsp *MPLSLSPConfig) error {
-	for _, existing := range cfg.LSPs {
-		if existing.Name == lsp.Name {
-			if lsp.To != "" {
-				existing.To = lsp.To
-			}
-			if lsp.NextHop != "" {
-				existing.NextHop = lsp.NextHop
-			}
-			if lsp.Interface != "" {
-				existing.Interface = lsp.Interface
-			}
-			if len(lsp.OutLabels) > 0 {
-				existing.OutLabels = append(existing.OutLabels, lsp.OutLabels...)
-				if len(existing.OutLabels) > MaxMPLSStackDepth {
-					return fmt.Errorf("label-switched-path %s: label stack depth %d exceeds maximum %d", lsp.Name, len(existing.OutLabels), MaxMPLSStackDepth)
-				}
-			}
-			if lsp.TTLMode != "" {
-				existing.TTLMode = lsp.TTLMode
-			}
-			return nil
+func mergeOrAppendLSPIndexed(cfg *MPLSConfig, idx *mplsCompileIndex, lsp *MPLSLSPConfig) error {
+	mplsIdentityLookups.Add(1)
+	if existing, ok := idx.lspByName[lsp.Name]; ok {
+		if lsp.To != "" {
+			existing.To = lsp.To
 		}
+		if lsp.NextHop != "" {
+			existing.NextHop = lsp.NextHop
+		}
+		if lsp.Interface != "" {
+			existing.Interface = lsp.Interface
+		}
+		if len(lsp.OutLabels) > 0 {
+			existing.OutLabels = append(existing.OutLabels, lsp.OutLabels...)
+			if len(existing.OutLabels) > MaxMPLSStackDepth {
+				return fmt.Errorf("label-switched-path %s: label stack depth %d exceeds maximum %d", lsp.Name, len(existing.OutLabels), MaxMPLSStackDepth)
+			}
+		}
+		if lsp.TTLMode != "" {
+			existing.TTLMode = lsp.TTLMode
+		}
+		return nil
 	}
+	idx.lspByName[lsp.Name] = lsp
 	cfg.LSPs = append(cfg.LSPs, lsp)
 	return nil
 }
 
-func mergeOrAppendLabelRoute(cfg *MPLSConfig, lr *MPLSLabelRoute) error {
-	for _, existing := range cfg.LabelRoutes {
-		if existing.InLabel == lr.InLabel {
-			if existing.Action != "" && lr.Action != "" && existing.Action != lr.Action {
-				return fmt.Errorf("label-route %d: conflicting duplicate actions %q and %q", lr.InLabel, existing.Action, lr.Action)
-			}
-			if lr.Action != "" {
-				existing.Action = lr.Action
-			}
-			if len(lr.OutLabels) > 0 {
-				existing.OutLabels = append([]uint32(nil), lr.OutLabels...)
-			}
-			if len(lr.NextHops) > 0 {
-				existing.NextHops = append(existing.NextHops, lr.NextHops...)
-			}
-			if len(lr.EgressInterfaces) > 0 {
-				existing.EgressInterfaces = append(existing.EgressInterfaces, lr.EgressInterfaces...)
-			}
-			if len(lr.Weights) > 0 {
-				existing.Weights = append(existing.Weights, lr.Weights...)
-			}
-			if lr.Table != "" {
-				existing.Table = lr.Table
-			}
-			if lr.Payload != "" {
-				existing.Payload = lr.Payload
-			}
-			if lr.TTLMode != "" {
-				existing.TTLMode = lr.TTLMode
-			}
-			if lr.ExpOverride != nil {
-				exp := *lr.ExpOverride
-				existing.ExpOverride = &exp
-			}
-			if lr.Source != "" {
-				existing.Source = lr.Source
-			}
-			return normalizeSwapLabelStack(existing)
+func mergeOrAppendLabelRouteIndexed(cfg *MPLSConfig, idx *mplsCompileIndex, lr *MPLSLabelRoute) error {
+	mplsIdentityLookups.Add(1)
+	if existing, ok := idx.routeByLabel[lr.InLabel]; ok {
+		if existing.Action != "" && lr.Action != "" && existing.Action != lr.Action {
+			return fmt.Errorf("label-route %d: conflicting duplicate actions %q and %q", lr.InLabel, existing.Action, lr.Action)
 		}
+		if lr.Action != "" {
+			existing.Action = lr.Action
+		}
+		if len(lr.OutLabels) > 0 {
+			existing.OutLabels = append([]uint32(nil), lr.OutLabels...)
+		}
+		if len(lr.NextHops) > 0 {
+			existing.NextHops = append(existing.NextHops, lr.NextHops...)
+		}
+		if len(lr.EgressInterfaces) > 0 {
+			existing.EgressInterfaces = append(existing.EgressInterfaces, lr.EgressInterfaces...)
+		}
+		if len(lr.Weights) > 0 {
+			existing.Weights = append(existing.Weights, lr.Weights...)
+		}
+		if lr.Table != "" {
+			existing.Table = lr.Table
+		}
+		if lr.Payload != "" {
+			existing.Payload = lr.Payload
+		}
+		if lr.TTLMode != "" {
+			existing.TTLMode = lr.TTLMode
+		}
+		if lr.ExpOverride != nil {
+			exp := *lr.ExpOverride
+			existing.ExpOverride = &exp
+		}
+		if lr.Source != "" {
+			existing.Source = lr.Source
+		}
+		return normalizeSwapLabelStack(existing)
 	}
+	idx.routeByLabel[lr.InLabel] = lr
 	cfg.LabelRoutes = append(cfg.LabelRoutes, lr)
 	return nil
 }
@@ -570,6 +633,8 @@ func validateStaticRouteLabels(scope string, routes []*StaticRoute, tolerant boo
 
 func validateMPLSLabelRoute(lr *MPLSLabelRoute, knownVRFs map[string]struct{}) error {
 	switch lr.Action {
+	case "":
+		return fmt.Errorf("label-route %d: must specify one of swap, php, pop, or vrf", lr.InLabel)
 	case "swap", "php":
 		// Ethernet MPLS switching paths require an IP next-hop so L2 destination
 		// MAC resolution (static or dynamic ARP/NDP) has a neighbor lookup key (#19665).

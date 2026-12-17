@@ -1353,7 +1353,7 @@ func renderScopedJSON(sel scopedSelection) string {
 		return ""
 	}
 	parentPath := strings.Join(sel.displayPrefix, " ")
-	obj := nodesToJSONAt(sel.matches, parentPath)
+	obj := unwrapOrderedPoliciesJSON(nodesToJSONAt(sel.matches, parentPath))
 	data, err := json.MarshalIndent(obj, "", "  ")
 	if err != nil {
 		return "{}"
@@ -1577,7 +1577,9 @@ func nodesToJSONAt(nodes []*Node, parentPath string) map[string]interface{} {
 			// record the bare leaf as an empty instance in that map rather than
 			// dropping it. Unqualified containers still own their key.
 			if existing, ok := result[key]; ok {
-				if m, isMap := existing.(map[string]interface{}); isMap {
+				if list, isOrdered := existing.(*orderedPolicyListJSON); isOrdered {
+					list.appendValue(val)
+				} else if m, isMap := existing.(map[string]interface{}); isMap {
 					if namedMapKeys[key] && leafQual != "" {
 						if _, exists := m[leafQual]; !exists {
 							m[leafQual] = map[string]interface{}{}
@@ -1606,17 +1608,32 @@ func nodesToJSONAt(nodes []*Node, parentPath string) map[string]interface{} {
 			if parentPath != "" {
 				nodePath = parentPath + " " + nodePath
 			}
-			children := nodesToJSONAt(n.Children, nodePath)
-
-			if qualifier != "" && name == "policy" && orderedSecurityPolicySiblings(parentPath) {
-				entry := map[string]interface{}{qualifier: children}
-				if existing, ok := result[name].([]interface{}); ok {
-					result[name] = appendOrderedPolicyJSON(existing, entry)
+			if name == "policy" && orderedSecurityPolicySiblings(parentPath) {
+				list := getOrCreateOrderedPolicyListJSON(result, name)
+				if qualifier != "" {
+					children := nodesToJSONAt(n.Children, nodePath)
+					list.appendEntry(qualifier, children)
 				} else {
-					result[name] = []interface{}{entry}
+					// #20605: expand separately braced unqualified `policy { p1 { ... } p2 { ... } }`
+					// containers into the same ordered policy array so sibling order survives
+					// and mixed qualified/unqualified spellings merge without clobbering.
+					for _, child := range n.Children {
+						if child == nil || len(child.Keys) == 0 {
+							continue
+						}
+						childName := child.KeyPath()
+						if child.Inactive {
+							result["policy "+childName+" @inactive"] = "inactive"
+						}
+						childPath := nodePath + " " + childName
+						childJSON := nodesToJSONAt(child.Children, childPath)
+						list.appendEntry(childName, childJSON)
+					}
 				}
 				continue
 			}
+
+			children := nodesToJSONAt(n.Children, nodePath)
 
 			if qualifier != "" {
 				// Named instance: e.g. "interface trust0" → {"interface": {"trust0": {...}}}
@@ -1683,50 +1700,21 @@ func mergeJSONObjects(dst, src map[string]interface{}) {
 			continue
 		}
 		if key == "policy" {
-			existingPolicies, existingIsList := existing.([]interface{})
-			incomingPolicies, incomingIsList := incoming.([]interface{})
-			if existingIsList && incomingIsList {
-				dst[key] = mergeOrderedPolicyJSON(existingPolicies, incomingPolicies)
+			existingList, existingIsOrdered := existing.(*orderedPolicyListJSON)
+			_, incomingIsOrdered := incoming.(*orderedPolicyListJSON)
+			if existingIsOrdered || incomingIsOrdered {
+				merged := existingList
+				if merged == nil {
+					merged = newOrderedPolicyListJSON()
+					merged.appendValue(existing)
+				}
+				merged.appendValue(incoming)
+				dst[key] = merged
 				continue
 			}
 		}
 		dst[key] = mergeJSONValues(existing, incoming)
 	}
-}
-
-func appendOrderedPolicyJSON(policies []interface{}, incoming interface{}) []interface{} {
-	incomingEntry, ok := incoming.(map[string]interface{})
-	if !ok || len(incomingEntry) != 1 {
-		return append(policies, incoming)
-	}
-	for name, incomingChildren := range incomingEntry {
-		for _, existing := range policies {
-			existingEntry, ok := existing.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			existingChildren, ok := existingEntry[name]
-			if !ok {
-				continue
-			}
-			existingObject, existingIsObject := existingChildren.(map[string]interface{})
-			incomingObject, incomingIsObject := incomingChildren.(map[string]interface{})
-			if existingIsObject && incomingIsObject {
-				mergeJSONObjects(existingObject, incomingObject)
-			} else {
-				existingEntry[name] = incomingChildren
-			}
-			return policies
-		}
-	}
-	return append(policies, incoming)
-}
-
-func mergeOrderedPolicyJSON(existing, incoming []interface{}) []interface{} {
-	for _, policy := range incoming {
-		existing = appendOrderedPolicyJSON(existing, policy)
-	}
-	return existing
 }
 
 func mergeJSONValues(existing, incoming interface{}) interface{} {
