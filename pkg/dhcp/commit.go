@@ -352,6 +352,26 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 	// claims an address that was already deleted from the kernel. An
 	// address-less successor (#14998) removes prev below and proceeds to store
 	// the address-less lease.
+	// Serialize kernel address mutations, pending cleanup cancellation/recording,
+	// and m.leases publication against retryPendingAddrCleanups (#20689).
+	// Lock order: m.addrOpMu -> m.mu; released before callbacks or persistence.
+	m.addrOpMu.Lock()
+	addrOpLocked := true
+	unlockAddrOp := func() {
+		if addrOpLocked {
+			addrOpLocked = false
+			m.addrOpMu.Unlock()
+		}
+	}
+	defer unlockAddrOp()
+
+	// Cancel any pending stale cleanup for this IP (regardless of prefix length)
+	// BEFORE touching the kernel so an in-flight retry cannot remove a reissued
+	// address (#20689).
+	if lease.Address.IsValid() {
+		m.cancelPendingAddrCleanup(key.iface, lease.Address)
+	}
+
 	if removeBeforeApply {
 		outcome, err := m.removeAddress(key.iface, prev)
 		if outcome == addrRemoveUncertain {
@@ -363,6 +383,7 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 			return err
 		}
 	}
+	var pendingCleanupPrev *Lease
 	if lease.Address.IsValid() {
 		if err := m.applyAddress(key.iface, lease); err != nil {
 			if removeBeforeApply {
@@ -370,16 +391,25 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 					slog.Warn("DHCP: failed to restore previous address after failed replacement; withdrawing removed address",
 						"interface", key.iface, "prev", prev.Address, "new", lease.Address,
 						"apply_err", err, "restore_err", restoreErr)
+					unlockAddrOp()
 					m.withdrawRemovedPrevAddress(key, prev)
 				}
 			}
 			return err
 		}
 		if addrChanged && !removeBeforeApply {
-			m.removeAddress(key.iface, prev)
+			if outcome, remErr := m.removeAddress(key.iface, prev); outcome == addrRemoveUncertain {
+				slog.Warn("DHCP: post-install removal of previous address failed; retaining bounded cleanup debt",
+					"interface", key.iface, "prev", prev.Address, "new", lease.Address, "err", remErr)
+				pendingCleanupPrev = prev
+			}
 		}
 	} else if addrChanged {
-		m.removeAddress(key.iface, prev)
+		if outcome, remErr := m.removeAddress(key.iface, prev); outcome == addrRemoveUncertain {
+			slog.Warn("DHCP: removal of previous address failed; retaining bounded cleanup debt",
+				"interface", key.iface, "prev", prev.Address, "err", remErr)
+			pendingCleanupPrev = prev
+		}
 	}
 
 	var depChanged bool
@@ -389,6 +419,9 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 		return errDHCPResetFenced
 	}
 	m.leases[key] = lease
+	if pendingCleanupPrev != nil {
+		m.recordPendingAddrCleanupLocked(key, pendingCleanupPrev)
+	}
 	if applyPDs {
 		oldPDs := m.delegatedPDs[key.iface]
 		if len(oldPDs) == 0 && len(prevPDs) > 0 {
@@ -407,6 +440,7 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 		depChanged = m.reconcileDeprecatedPDsLocked(key.iface, oldPDs, prefixes, dhcpTimeNow())
 	}
 	m.mu.Unlock()
+	unlockAddrOp()
 
 	if !m.persistLease(key, lease) {
 		m.mu.Lock()

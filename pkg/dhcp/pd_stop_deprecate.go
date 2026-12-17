@@ -1,6 +1,59 @@
 package dhcp
 
-import "time"
+import (
+	"net/netip"
+	"time"
+)
+
+// clearDeprecatedForLiveLocked removes any deprecated entry for iface whose
+// effective downstream RA interface AND derived prefix match a newly live
+// announcement (#19266, #20680). Reacquiring the same parent prefix on a
+// different RA target (e.g. moving lan0 -> lan1) preserves the previous LAN's
+// PreferredLifetime=0 deprecation row until expiry. Caller holds m.mu.
+func (m *Manager) clearDeprecatedForLiveLocked(iface string, live []DelegatedPrefix) bool {
+	deps := m.deprecatedPDs[iface]
+	if len(deps) == 0 || len(live) == 0 {
+		return false
+	}
+	opts := m.v6RAOptsLocked(iface)
+	if opts == nil || opts.RAIface == "" {
+		return false
+	}
+	liveDerived := make(map[netip.Prefix]struct{}, len(live))
+	for _, p := range live {
+		if !p.Prefix.IsValid() {
+			continue
+		}
+		if sub := DeriveSubPrefix(p.Prefix, opts.PDSubLen); sub.IsValid() {
+			liveDerived[sub.Masked()] = struct{}{}
+		}
+	}
+	if len(liveDerived) == 0 {
+		return false
+	}
+	kept := make([]deprecatedPD, 0, len(deps))
+	changed := false
+	for _, entry := range deps {
+		entryDerived := DeriveSubPrefix(entry.dp.Prefix, entry.subPrefLen)
+		if entry.raIface == opts.RAIface && entryDerived.IsValid() {
+			if _, back := liveDerived[entryDerived.Masked()]; back {
+				changed = true
+				continue
+			}
+		}
+		kept = append(kept, entry)
+	}
+	if !changed {
+		return false
+	}
+	if len(kept) == 0 {
+		delete(m.deprecatedPDs, iface)
+		m.stopDeprecatedPDPruneTimerLocked(iface)
+	} else {
+		m.deprecatedPDs[iface] = kept
+	}
+	return true
+}
 
 // recordDeprecatedPDsWithOptsLocked is recordDeprecatedPDsLocked with an
 // explicit DHCPv6Options snapshot so Reconcile can deprecate a stopped or

@@ -245,15 +245,23 @@ func (p *clientRequestProcessor) process(data []byte, srcAddr net.Addr) {
 	insertPendingWithOption82(ir.pending, pkt, preserveOption82)
 
 	// Unicast the modified packet to each server in the active group.
+	// Count one relayed request iff at least one upstream send succeeds, and
+	// expose per-destination send failures separately (#20694).
 	relayData := pkt.ToBytes()
+	sentAny := false
 	for _, srv := range p.servers {
 		if _, err := p.serverConn.WriteTo(relayData, srv); err != nil {
+			ir.requestsSendFailed.Add(1)
 			slog.Warn("dhcp-relay: send to server failed",
 				"interface", ifaceName,
 				"server", srv, "err", err)
+		} else {
+			sentAny = true
 		}
 	}
-	ir.requestsRelayed.Add(1)
+	if sentAny {
+		ir.requestsRelayed.Add(1)
+	}
 }
 
 // hasOption82 reports whether pkt carries a non-empty Option 82 (Relay Agent

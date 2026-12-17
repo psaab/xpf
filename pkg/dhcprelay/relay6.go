@@ -254,6 +254,7 @@ type dhcpV6Relay struct {
 	// run in separate goroutines and Manager.Stats reads without the
 	// manager lock, mirroring interfaceRelay's discipline.
 	requestsRelayed          atomic.Uint64
+	requestsSendFailed       atomic.Uint64
 	repliesForwarded         atomic.Uint64
 	requestsDroppedBackup    atomic.Uint64
 	requestsDroppedRateLimit atomic.Uint64
@@ -279,6 +280,7 @@ func (r *dhcpV6Relay) adoptCountersFrom(old *dhcpV6Relay) {
 		return
 	}
 	r.requestsRelayed.Store(old.requestsRelayed.Load())
+	r.requestsSendFailed.Store(old.requestsSendFailed.Load())
 	r.repliesForwarded.Store(old.repliesForwarded.Load())
 	r.requestsDroppedBackup.Store(old.requestsDroppedBackup.Load())
 	r.requestsDroppedRateLimit.Store(old.requestsDroppedRateLimit.Load())
@@ -644,94 +646,6 @@ func (d *dhcpV6ReplyDispatcher) unregister(target *dhcpV6ReplyTarget) {
 	}
 	if shared != nil {
 		_ = shared.Close()
-	}
-}
-
-func (d *dhcpV6ReplyDispatcher) restart(failed net.PacketConn) net.PacketConn {
-	for {
-		d.mu.Lock()
-		if d.server != failed {
-			d.mu.Unlock()
-			return nil
-		}
-		if len(d.targets) == 0 {
-			d.server = nil
-			d.boundVRFIfindex = 0
-			d.running = false
-			shared := d.shared
-			d.shared = nil
-			serverCancel := d.serverCancel
-			d.serverCtx = nil
-			d.serverCancel = nil
-			d.mu.Unlock()
-			if serverCancel != nil {
-				serverCancel()
-			}
-			if shared != nil {
-				_ = shared.Close()
-			}
-			return nil
-		}
-		factory := d.newServer
-		if factory == nil {
-			factory = defaultDHCPV6ServerFactory
-		}
-		generationCtx := d.serverCtx
-		if generationCtx == nil {
-			generationCtx = context.Background()
-		}
-		if d.shared != nil {
-			d.shared.swap(nil)
-		}
-		d.mu.Unlock()
-
-		nextVRFIdx := d.probeVRFIfindex()
-		server, err := factory(generationCtx)
-		if err != nil {
-			timer := time.NewTimer(10 * time.Millisecond)
-			select {
-			case <-generationCtx.Done():
-				timer.Stop()
-				return nil
-			case <-timer.C:
-			}
-			continue
-		}
-
-		d.mu.Lock()
-		if d.server != failed {
-			d.mu.Unlock()
-			_ = server.Close()
-			return nil
-		}
-		if len(d.targets) == 0 {
-			d.server = nil
-			d.boundVRFIfindex = 0
-			d.running = false
-			shared := d.shared
-			d.shared = nil
-			serverCancel := d.serverCancel
-			d.serverCtx = nil
-			d.serverCancel = nil
-			d.mu.Unlock()
-			_ = server.Close()
-			if serverCancel != nil {
-				serverCancel()
-			}
-			if shared != nil {
-				_ = shared.Close()
-			}
-			return nil
-		}
-		d.server = server
-		d.boundVRFIfindex = nextVRFIdx
-		if d.shared == nil {
-			d.shared = &dhcpV6SharedPacketConn{}
-		}
-		d.shared.swap(server)
-		d.running = true
-		d.mu.Unlock()
-		return server
 	}
 }
 
@@ -1407,10 +1321,16 @@ func (m *dhcpV6Manager) runDHCPV6ClientLoop(ctx context.Context, relay *dhcpV6Re
 			continue
 		}
 		data := forward.ToBytes()
+		sentAny := false
 		for _, destination := range servers {
-			if _, err := server.WriteTo(data, destination); err == nil {
-				relay.requestsRelayed.Add(1)
+			if _, err := server.WriteTo(data, destination); err != nil {
+				relay.requestsSendFailed.Add(1)
+			} else {
+				sentAny = true
 			}
+		}
+		if sentAny {
+			relay.requestsRelayed.Add(1)
 		}
 		select {
 		case <-ctx.Done():

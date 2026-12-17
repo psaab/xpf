@@ -149,6 +149,19 @@ func TestDeclined17892_ConflictThenUpdateCarriesEmptyHWAddress(t *testing.T) {
 	var seen []keaCommand
 	var seenArgs []map[string]json.RawMessage
 	stub := &stubKea{handler: func(cmd keaCommand) keaResponse {
+		if cmd.Command == "lease4-get" {
+			// Return an older declined incumbent (remaining 600s < incoming 1800s)
+			// so conservative post-start conflict resolution (#20703) authorizes
+			// lease4-update and exercises #17892's explicit empty hw-address.
+			inc, _ := json.Marshal(keaLeaseJSON{
+				IPAddress: "10.0.61.66",
+				SubnetID:  1,
+				ValidLft:  1800,
+				CLTT:      now.Unix() - 1200,
+				State:     keaStateDeclined,
+			})
+			return keaResponse{Result: keaResultSuccess, Arguments: inc}
+		}
 		args, resp, isLeaseCmd := keaLease4AddMandatory17892(cmd)
 		if !isLeaseCmd {
 			return resp

@@ -700,9 +700,10 @@ type RelayStats struct {
 	// VRFDevice is the Linux VRF master device ("vrf-<instance>", "vrf-mgmt")
 	// that server-facing sockets are SO_BINDTODEVICE-scoped to, or "" for the
 	// default routing context (#19388).
-	VRFDevice        string
-	RequestsRelayed  uint64
-	RepliesForwarded uint64
+	VRFDevice          string
+	RequestsRelayed    uint64
+	RequestsSendFailed uint64 // per-destination upstream send errors (#20694)
+	RepliesForwarded   uint64
 
 	// RequestsDroppedBackup counts client requests dropped because this node is
 	// BACKUP for the interface's redundancy group (#2456 HA relay gate).
@@ -916,6 +917,7 @@ type interfaceRelay struct {
 	done               chan struct{}
 	stopping           bool // protected by Manager.mu; set when a bounded join times out
 	requestsRelayed    atomic.Uint64
+	requestsSendFailed atomic.Uint64
 	repliesForwarded   atomic.Uint64
 
 	// requestsDroppedBackup counts client requests dropped because this node is
@@ -1032,6 +1034,7 @@ func (ir *interfaceRelay) adoptCountersFrom(old *interfaceRelay) {
 		return
 	}
 	ir.requestsRelayed.Store(old.requestsRelayed.Load())
+	ir.requestsSendFailed.Store(old.requestsSendFailed.Load())
 	ir.repliesForwarded.Store(old.repliesForwarded.Load())
 	ir.requestsDroppedBackup.Store(old.requestsDroppedBackup.Load())
 	ir.repliesDroppedUnknownServer.Store(old.repliesDroppedUnknownServer.Load())
@@ -1753,84 +1756,6 @@ func (m *Manager) Apply(ctx context.Context, cfg *config.DHCPRelayConfig) error 
 		}
 	}
 	return errors.Join(applyErrs...)
-}
-
-// Stats returns per-interface relay statistics.
-func (m *Manager) Stats() []RelayStats {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	stats := make([]RelayStats, 0, len(m.relays))
-	for _, ir := range m.relays {
-		stats = append(stats, RelayStats{
-			Interface:                    ir.ifaceName,
-			KernelInterface:              ir.kernelName,
-			VRFDevice:                    ir.vrfDevice,
-			RequestsRelayed:              ir.requestsRelayed.Load(),
-			RepliesForwarded:             ir.repliesForwarded.Load(),
-			RequestsDroppedBackup:        ir.requestsDroppedBackup.Load(),
-			RequestsDroppedMaxHops:       ir.requestsDroppedMaxHops.Load(),
-			RequestsUntrustedGiaddrReset: ir.requestsUntrustedGiaddrReset.Load(),
-			RequestsDroppedRateLimit:     ir.requestsDroppedRateLimit.Load(),
-			RepliesDroppedUnknownServer:  ir.repliesDroppedUnknownServer.Load(),
-			RepliesDroppedNoRequest:      ir.repliesDroppedNoRequest.Load(),
-			RepliesDroppedForceRenew:     ir.repliesDroppedForceRenew.Load(),
-			PendingEvicted:               ir.pending.evictions(),
-			PendingSize:                  uint64(ir.pending.occupancy()),
-			PendingCapacity:              uint64(ir.pending.capacity()),
-			RepliesL2Unicast:             ir.repliesL2Unicast.Load(),
-			RepliesUnicastCiaddr:         ir.repliesUnicastCiaddr.Load(),
-			RepliesBroadcastFlag1:        ir.repliesBroadcastFlag1.Load(),
-			RepliesBroadcastForced:       ir.repliesBroadcastForced.Load(),
-			RepliesBroadcastNoTarget:     ir.repliesBroadcastNoTarget.Load(),
-			RepliesBroadcastL2Fallback:   ir.repliesBroadcastL2Fallback.Load(),
-			RepliesBroadcastNak:          ir.repliesBroadcastNak.Load(),
-			RepliesDroppedBadCiaddr:      ir.repliesDroppedBadCiaddr.Load(),
-		})
-	}
-	if m.v6 != nil {
-		m.v6.mu.Lock()
-		dispatcherStats := m.v6.allReplyDispatcherStatsLocked()
-		for _, relay := range m.v6.relays {
-			stats = append(stats, RelayStats{
-				Family:                      "inet6",
-				Interface:                   relay.ifaceName,
-				KernelInterface:             relay.kernelName,
-				VRFDevice:                   relay.vrfDevice,
-				RequestsRelayed:             relay.requestsRelayed.Load(),
-				RepliesForwarded:            relay.repliesForwarded.Load(),
-				RequestsDroppedBackup:       relay.requestsDroppedBackup.Load(),
-				RequestsDroppedRateLimit:    relay.requestsDroppedRateLimit.Load(),
-				RequestsDroppedNested:       relay.requestsDroppedNested.Load(),
-				RequestsDroppedParse:        relay.requestsDroppedParse.Load(),
-				RequestsDroppedPort:         relay.requestsDroppedPort.Load(),
-				RequestsDroppedPeer:         relay.requestsDroppedPeer.Load(),
-				RequestsDroppedBuild:        relay.requestsDroppedBuild.Load(),
-				RepliesDroppedUnknownServer: relay.repliesDroppedUnknownSrv.Load(),
-				RepliesDroppedNoRequest:     relay.repliesDroppedNoRequest.Load(),
-				PendingEvicted:              relay.pending.evictions(),
-				PendingSize:                 uint64(relay.pending.occupancy()),
-				PendingCapacity:             uint64(relay.pending.capacity()),
-				RepliesDroppedIID:           relay.repliesDroppedIID.Load(),
-				RepliesDroppedParse:         relay.repliesDroppedParse.Load(),
-				RepliesDroppedInvalid:       relay.repliesDroppedInvalid.Load(),
-				RepliesDroppedNested:        relay.repliesDroppedNested.Load(),
-			})
-		}
-		if dispatcherStats.parse != 0 || dispatcherStats.emptyIID != 0 ||
-			dispatcherStats.unknown != 0 || dispatcherStats.ambiguous != 0 || dispatcherStats.local != 0 {
-			stats = append(stats, RelayStats{
-				Family:                             "inet6",
-				Interface:                          "<dhcpv6-reply-dispatcher>",
-				RepliesDroppedDispatcherParse:      dispatcherStats.parse,
-				RepliesDroppedDispatcherEmptyIID:   dispatcherStats.emptyIID,
-				RepliesDroppedDispatcherUnknownIID: dispatcherStats.unknown,
-				RepliesDroppedDispatcherAmbiguous:  dispatcherStats.ambiguous,
-				RepliesDroppedDispatcherLocal:      dispatcherStats.local,
-			})
-		}
-		m.v6.mu.Unlock()
-	}
-	return stats
 }
 
 // Stop stops all running relay goroutines and waits for them to finish.

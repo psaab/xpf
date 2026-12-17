@@ -490,7 +490,9 @@ func TestSeedSyncLeases6_IdentityAndPD(t *testing.T) {
 	}
 }
 
-// Test (b) collision → update fallback (idempotent seed).
+// Test (b) collision → conservative conflict handling (#20703): when the
+// incumbent cannot be proven older (or is already up to date), post-start
+// seeding leaves it untouched idempotently instead of blindly overwriting.
 func TestSeedSyncLeases4_ConflictUpdates(t *testing.T) {
 	sock := tmpSocket(t, "kconf.sock")
 	var sawUpdate bool
@@ -515,8 +517,8 @@ func TestSeedSyncLeases4_ConflictUpdates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	if n != 1 || !sawUpdate {
-		t.Fatalf("expected conflict→update path: n=%d sawUpdate=%v", n, sawUpdate)
+	if n != 1 || sawUpdate {
+		t.Fatalf("expected conservative no-overwrite on unverified conflict: n=%d sawUpdate=%v", n, sawUpdate)
 	}
 }
 

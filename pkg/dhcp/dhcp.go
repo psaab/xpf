@@ -329,41 +329,6 @@ func (m *Manager) pruneExpiredDeprecatedLocked(now time.Time) bool {
 	return changed
 }
 
-// clearDeprecatedForLiveLocked removes any deprecated entry for iface whose
-// prefix is now live again (re-delegation un-deprecates immediately, #19266).
-// Caller holds m.mu. Returns true if any entry was removed.
-func (m *Manager) clearDeprecatedForLiveLocked(iface string, live []DelegatedPrefix) bool {
-	deps := m.deprecatedPDs[iface]
-	if len(deps) == 0 || len(live) == 0 {
-		return false
-	}
-	liveSet := make(map[netip.Prefix]struct{}, len(live))
-	for _, p := range live {
-		if p.Prefix.IsValid() {
-			liveSet[p.Prefix.Masked()] = struct{}{}
-		}
-	}
-	kept := make([]deprecatedPD, 0, len(deps))
-	changed := false
-	for _, entry := range deps {
-		if _, back := liveSet[entry.dp.Prefix.Masked()]; back {
-			changed = true
-			continue
-		}
-		kept = append(kept, entry)
-	}
-	if !changed {
-		return false
-	}
-	if len(kept) == 0 {
-		delete(m.deprecatedPDs, iface)
-		m.stopDeprecatedPDPruneTimerLocked(iface)
-	} else {
-		m.deprecatedPDs[iface] = kept
-	}
-	return true
-}
-
 // recordDeprecatedPDsLocked retains prematurely departed delegated prefixes
 // with PreferredLifetime=0 and ValidLifetime clamped to min(remaining, 2h)
 // per RFC 7084 L-13 / RFC 9096 §3.5 (#19266). Already-expired prefixes and
@@ -478,10 +443,13 @@ type Manager struct {
 	deprecatedPDs         map[string][]deprecatedPD       // interface name -> withdrawn/replaced PDs retained for PreferredLifetime=0 RA (#19266)
 	deprecatedPruneTimers map[string]deprecatedPruneTimer // interface name -> expiry prune timer after client stop (#20382)
 	deprecatedPruneSeq    uint64                          // monotonic generation token for deprecatedPruneTimers (#20382)
-	duids                 map[string]dhcpv6.DUID          // interface name -> cached DUID
-	duidTypes             map[string]string               // interface name -> "duid-ll" or "duid-llt"
-	v4opts                map[string]*DHCPv4Options       // interface name -> DHCPv4 options
-	v6opts                map[string]*DHCPv6Options       // interface name -> DHCPv6 options
+	pendingAddrCleanups   map[pendingAddrCleanupKey]*pendingAddrCleanupEntry
+	addrCleanupTimer      *time.Timer
+	addrCleanupSeq        uint64
+	duids                 map[string]dhcpv6.DUID    // interface name -> cached DUID
+	duidTypes             map[string]string         // interface name -> "duid-ll" or "duid-llt"
+	v4opts                map[string]*DHCPv4Options // interface name -> DHCPv4 options
+	v6opts                map[string]*DHCPv6Options // interface name -> DHCPv6 options
 	// adoptedV6RAOpts holds DHCPv6 RA/PD metadata (RAIface, PDSubLen,
 	// PinnedPrefixes) staged by AdoptPersistedLeases before Reconcile runs
 	// (#18989), so buildRAConfigs -> DelegatedPrefixesForRA/PinnedPrefixesForRA
@@ -590,6 +558,15 @@ type Manager struct {
 	// discovery tests. nil in production.
 	routerAdvertisementsForTest func(ctx context.Context, ifaceName string) []observedRouter
 	raAfterForTest              func(time.Duration) <-chan time.Time
+	// addrOpMu serializes kernel address mutations (applyAddress/removeAddress)
+	// and live-lease publication between commitLease and retryPendingAddrCleanups
+	// so a stale cleanup retry can never delete a concurrently reissued address
+	// (#20689). Lock order: addrOpMu -> m.mu (never acquire addrOpMu under m.mu).
+	addrOpMu sync.Mutex
+	// beforeRetryRemoveAddrForTest runs in retryPendingAddrCleanups just before
+	// acquiring addrOpMu for each due item so -race tests can interleave a
+	// concurrent commitLease reissue (#20689). nil in production.
+	beforeRetryRemoveAddrForTest func(iface string, addr netip.Prefix)
 	// kernelHasAddressForTest replaces the netlink AddrList check in
 	// lease re-adoption (#16566). nil in production.
 	kernelHasAddressForTest func(ifaceName string, lease *Lease) bool
@@ -1397,6 +1374,7 @@ func (m *Manager) StopAll() {
 
 	m.mu.Lock()
 	m.stopAllDeprecatedPDPruneTimersLocked()
+	m.stopPendingAddrCleanupsLocked()
 	clear(m.deprecatedPDs)
 	if m.recompileTimer != nil {
 		m.recompileTimer.Stop()
@@ -1442,6 +1420,7 @@ func (m *Manager) FenceForReset() {
 
 	m.mu.Lock()
 	m.stopAllDeprecatedPDPruneTimersLocked()
+	m.stopPendingAddrCleanupsLocked()
 	clear(m.deprecatedPDs)
 	if m.recompileTimer != nil {
 		m.recompileTimer.Stop()
@@ -1659,6 +1638,7 @@ func (m *Manager) QuiesceBegin() {
 		m.recompileTimer = nil
 	}
 	m.stopAllDeprecatedPDPruneTimersLocked()
+	m.stopAddrCleanupTimerLocked()
 	m.mu.Unlock()
 }
 
