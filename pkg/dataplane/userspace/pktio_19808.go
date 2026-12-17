@@ -34,13 +34,73 @@ type PktIOPortWire struct {
 	MTU        uint32 `json:"mtu"`
 }
 
+// PktIOBondSubifWire describes one VLAN subinterface (`aeX.<vid>`) attached
+// to a PktIoRuntime LAG/bond group (#20932).
+type PktIOBondSubifWire struct {
+	SubIfID uint16 `json:"sub_if_id"`
+	VlanID  uint16 `json:"vlan_id"`
+}
+
 // PktIOBondWire describes one LAG/bond group in PktIoRuntime.
 // ActiveMembers == nil leaves all members active; non-nil empty slice marks all down.
 type PktIOBondWire struct {
-	BondIfID      uint16    `json:"bond_if_id"`
-	Name          string    `json:"name"`
-	Members       []uint16  `json:"members"`
-	ActiveMembers *[]uint16 `json:"active_members,omitempty"`
+	BondIfID           uint16               `json:"bond_if_id"`
+	Name               string               `json:"name"`
+	Members            []uint16             `json:"members"`
+	ActiveMembers      *[]uint16            `json:"active_members,omitempty"`
+	Subinterfaces      []PktIOBondSubifWire `json:"subinterfaces,omitempty"`
+	MAC                string               `json:"mac,omitempty"`
+	MemberMACs         []string             `json:"member_macs,omitempty"`
+	MemberNames        []string             `json:"member_names,omitempty"`
+	LACPMode           string               `json:"lacp_mode,omitempty"`
+	LACPRate           string               `json:"lacp_rate,omitempty"`
+	LACPSystemPriority uint16               `json:"lacp_system_priority,omitempty"`
+	MinLinks           uint16               `json:"min_links,omitempty"`
+}
+
+// PktIOLACPMemberStatusWire reports live IEEE 802.1AX LACP state for one member port.
+type PktIOLACPMemberStatusWire struct {
+	Name                  string `json:"name"`
+	PortID                uint16 `json:"port_id"`
+	LinkUp                bool   `json:"link_up"`
+	State                 string `json:"state"`
+	Detail                string `json:"detail,omitempty"`
+	RxState               string `json:"rx_state"`
+	Selected              string `json:"selected"`
+	HeldBack              bool   `json:"held_back"`
+	ActorFlags            string `json:"actor_flags"`
+	ActorKey              uint16 `json:"actor_key"`
+	ActorPort             uint16 `json:"actor_port"`
+	ActorPortPriority     uint16 `json:"actor_port_priority"`
+	HasPartner            bool   `json:"has_partner"`
+	PartnerSystemPriority uint16 `json:"partner_system_priority"`
+	PartnerSystem         string `json:"partner_system,omitempty"`
+	PartnerKey            uint16 `json:"partner_key"`
+	PartnerPort           uint16 `json:"partner_port"`
+	PartnerPortPriority   uint16 `json:"partner_port_priority"`
+	PartnerFlags          string `json:"partner_flags,omitempty"`
+	RxPDUs                uint64 `json:"rx_pdus"`
+	TxPDUs                uint64 `json:"tx_pdus"`
+	RxBad                 uint64 `json:"rx_bad"`
+	RxLoop                uint64 `json:"rx_loop"`
+	RxMarker              uint64 `json:"rx_marker"`
+	Expiries              uint64 `json:"expiries"`
+}
+
+// PktIOLACPBondStatusWire reports live IEEE 802.1AX LACP state for one bundle.
+type PktIOLACPBondStatusWire struct {
+	BondIfID       uint16                      `json:"bond_if_id"`
+	Name           string                      `json:"name"`
+	Mode           string                      `json:"mode"`
+	Rate           string                      `json:"rate"`
+	SystemPriority uint16                      `json:"system_priority"`
+	SystemMAC      string                      `json:"system_mac"`
+	Key            uint16                      `json:"key"`
+	MinLinks       uint16                      `json:"min_links"`
+	BelowMinLinks  bool                        `json:"below_min_links"`
+	State          string                      `json:"state"`
+	RxDropped      uint64                      `json:"rx_dropped"`
+	Members        []PktIOLACPMemberStatusWire `json:"members,omitempty"`
 }
 
 // PktIOInjectL2Request carries a verbatim Ethernet L2 frame for `pktio_inject_l2`
@@ -65,18 +125,21 @@ type PktIOPortStatusWire struct {
 
 // PktIOStatusWire is returned by `pktio_status` and `sync_pktio` control-socket verbs.
 type PktIOStatusWire struct {
-	CompiledDrivers     []string              `json:"compiled_drivers,omitempty"`
-	ActivePorts         []PktIOPortStatusWire `json:"active_ports,omitempty"`
-	Bonds               []PktIOBondWire       `json:"bonds,omitempty"`
-	GSOEnabled          bool                  `json:"gso_enabled"`
-	GSOPacketsIn        uint64                `json:"gso_packets_in"`
-	GSOSegmentsOut      uint64                `json:"gso_segments_out"`
-	GSOErrors           uint64                `json:"gso_errors"`
-	TunnelGROEnabled    bool                  `json:"tunnel_gro_enabled"`
-	TunnelGROPacketsIn  uint64                `json:"tunnel_gro_packets_in"`
-	TunnelGROPacketsOut uint64                `json:"tunnel_gro_packets_out"`
-	TunnelGROCoalesced  uint64                `json:"tunnel_gro_coalesced"`
-	TunnelGROFlushes    uint64                `json:"tunnel_gro_flushes"`
+	CompiledDrivers     []string                  `json:"compiled_drivers,omitempty"`
+	ActivePorts         []PktIOPortStatusWire     `json:"active_ports,omitempty"`
+	Bonds               []PktIOBondWire           `json:"bonds,omitempty"`
+	LACPBonds           []PktIOLACPBondStatusWire `json:"lacp_bonds,omitempty"`
+	LACPRxBlockedDrops  uint64                    `json:"lacp_rx_blocked_drops"`
+	LACPTxBlockedDrops  uint64                    `json:"lacp_tx_blocked_drops"`
+	GSOEnabled          bool                      `json:"gso_enabled"`
+	GSOPacketsIn        uint64                    `json:"gso_packets_in"`
+	GSOSegmentsOut      uint64                    `json:"gso_segments_out"`
+	GSOErrors           uint64                    `json:"gso_errors"`
+	TunnelGROEnabled    bool                      `json:"tunnel_gro_enabled"`
+	TunnelGROPacketsIn  uint64                    `json:"tunnel_gro_packets_in"`
+	TunnelGROPacketsOut uint64                    `json:"tunnel_gro_packets_out"`
+	TunnelGROCoalesced  uint64                    `json:"tunnel_gro_coalesced"`
+	TunnelGROFlushes    uint64                    `json:"tunnel_gro_flushes"`
 }
 
 // SyncPktIO pushes the desired pluggable PktIo ports, bond groups, GSO, and
@@ -98,6 +161,41 @@ func (m *Manager) SyncPktIO(req PktIOSyncRequest) (*PktIOStatusWire, error) {
 		Type:           "sync_pktio",
 		SuppressStatus: true,
 		PktIOSync:      &copied,
+	})
+	if err != nil {
+		return nil, err
+	}
+	m.pktioSyncPending = false
+	return resp.PktIOStatus, nil
+}
+
+// SyncPktIOBonds reconciles the desired LAG/bond groups in userspace-dp via
+// `sync_pktio` while preserving any already-configured CNI PktIo ports and GSO
+// settings (#20932). Fast no-op when both current and desired bond lists are empty.
+func (m *Manager) SyncPktIOBonds(bonds []PktIOBondWire) (*PktIOStatusWire, error) {
+	if m == nil {
+		return nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	hadBonds := m.lastPktIOSync != nil && len(m.lastPktIOSync.Bonds) > 0
+	if len(bonds) == 0 && !hadBonds {
+		return nil, nil
+	}
+	var req PktIOSyncRequest
+	if m.lastPktIOSync != nil {
+		req = clonePktIOSyncRequest(*m.lastPktIOSync)
+	}
+	req.Bonds = clonePktIOSyncRequest(PktIOSyncRequest{Bonds: bonds}).Bonds
+	m.lastPktIOSync = &req
+	m.pktioSyncPending = true
+	if m.proc == nil {
+		return nil, nil
+	}
+	resp, err := m.requestDetailedLocked(ControlRequest{
+		Type:           "sync_pktio",
+		SuppressStatus: true,
+		PktIOSync:      &req,
 	})
 	if err != nil {
 		return nil, err
@@ -406,11 +504,23 @@ func clonePktIOSyncRequest(in PktIOSyncRequest) PktIOSyncRequest {
 				s := append([]uint16(nil), (*b.ActiveMembers)...)
 				activeCopy = &s
 			}
+			var subifsCopy []PktIOBondSubifWire
+			if len(b.Subinterfaces) > 0 {
+				subifsCopy = append([]PktIOBondSubifWire(nil), b.Subinterfaces...)
+			}
 			out.Bonds[i] = PktIOBondWire{
-				BondIfID:      b.BondIfID,
-				Name:          b.Name,
-				Members:       append([]uint16(nil), b.Members...),
-				ActiveMembers: activeCopy,
+				BondIfID:           b.BondIfID,
+				Name:               b.Name,
+				Members:            append([]uint16(nil), b.Members...),
+				ActiveMembers:      activeCopy,
+				Subinterfaces:      subifsCopy,
+				MAC:                b.MAC,
+				MemberMACs:         append([]string(nil), b.MemberMACs...),
+				MemberNames:        append([]string(nil), b.MemberNames...),
+				LACPMode:           b.LACPMode,
+				LACPRate:           b.LACPRate,
+				LACPSystemPriority: b.LACPSystemPriority,
+				MinLinks:           b.MinLinks,
 			}
 		}
 	}

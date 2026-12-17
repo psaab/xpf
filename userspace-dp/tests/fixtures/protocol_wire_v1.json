@@ -1702,11 +1702,30 @@
             2
           ],
           "bond_if_id": 100,
+          "lacp_mode": "active",
+          "lacp_rate": "fast",
+          "lacp_system_priority": 32768,
+          "mac": "02:aa:bb:cc:dd:01",
+          "member_macs": [
+            "02:aa:bb:cc:dd:11",
+            "02:aa:bb:cc:dd:12"
+          ],
+          "member_names": [
+            "ge-0-0-1",
+            "ge-0-0-2"
+          ],
           "members": [
             1,
             2
           ],
-          "name": "ae0"
+          "min_links": 2,
+          "name": "ae0",
+          "subinterfaces": [
+            {
+              "sub_if_id": 110,
+              "vlan_id": 100
+            }
+          ]
         }
       ],
       "gso_enabled": true,
@@ -2270,11 +2289,30 @@
             2
           ],
           "bond_if_id": 100,
+          "lacp_mode": "active",
+          "lacp_rate": "fast",
+          "lacp_system_priority": 32768,
+          "mac": "02:aa:bb:cc:dd:01",
+          "member_macs": [
+            "02:aa:bb:cc:dd:11",
+            "02:aa:bb:cc:dd:12"
+          ],
+          "member_names": [
+            "ge-0-0-1",
+            "ge-0-0-2"
+          ],
           "members": [
             1,
             2
           ],
-          "name": "ae0"
+          "min_links": 2,
+          "name": "ae0",
+          "subinterfaces": [
+            {
+              "sub_if_id": 110,
+              "vlan_id": 100
+            }
+          ]
         }
       ],
       "compiled_drivers": [
@@ -2286,6 +2324,52 @@
       "gso_errors": 1,
       "gso_packets_in": 10,
       "gso_segments_out": 30,
+      "lacp_bonds": [
+        {
+          "below_min_links": true,
+          "bond_if_id": 100,
+          "key": 101,
+          "members": [
+            {
+              "actor_flags": "AFGSCD--",
+              "actor_key": 101,
+              "actor_port": 2,
+              "actor_port_priority": 32768,
+              "detail": "distributing",
+              "expiries": 1,
+              "has_partner": true,
+              "held_back": true,
+              "link_up": true,
+              "name": "ge-0-0-1",
+              "partner_flags": "AFGSCD--",
+              "partner_key": 7,
+              "partner_port": 3,
+              "partner_port_priority": 32768,
+              "partner_system": "02:bb:cc:dd:ee:01",
+              "partner_system_priority": 32768,
+              "port_id": 1,
+              "rx_bad": 1,
+              "rx_loop": 1,
+              "rx_marker": 2,
+              "rx_pdus": 42,
+              "rx_state": "current",
+              "selected": "selected",
+              "state": "distributing",
+              "tx_pdus": 43
+            }
+          ],
+          "min_links": 2,
+          "mode": "active",
+          "name": "ae0",
+          "rate": "fast",
+          "rx_dropped": 3,
+          "state": "up",
+          "system_mac": "02:aa:bb:cc:dd:01",
+          "system_priority": 32768
+        }
+      ],
+      "lacp_rx_blocked_drops": 5,
+      "lacp_tx_blocked_drops": 6,
       "tunnel_gro_coalesced": 28,
       "tunnel_gro_enabled": true,
       "tunnel_gro_flushes": 5,
@@ -3982,6 +4066,7 @@
     "ifindex": 0,
     "inner_vlan_id": 200,
     "is_unit": null,
+    "lag_parent": "ae0",
     "link_up": true,
     "linux_name": "",
     "local_fabric_member": "",
@@ -4887,21 +4972,113 @@
     "ip": "8.8.8.8",
     "port": 443
   },
+  "pkt_io_bond_subif_wire": {
+    "sub_if_id": 110,
+    "vlan_id": 100
+  },
   "pkt_io_bond_wire": {
     "active_members": [
       1,
       2
     ],
     "bond_if_id": 100,
+    "lacp_mode": "active",
+    "lacp_rate": "fast",
+    "lacp_system_priority": 32768,
+    "mac": "02:aa:bb:cc:dd:01",
+    "member_macs": [
+      "02:aa:bb:cc:dd:11",
+      "02:aa:bb:cc:dd:12"
+    ],
+    "member_names": [
+      "ge-0-0-1",
+      "ge-0-0-2"
+    ],
     "members": [
       1,
       2
     ],
-    "name": "ae0"
+    "min_links": 2,
+    "name": "ae0",
+    "subinterfaces": [
+      {
+        "sub_if_id": 110,
+        "vlan_id": 100
+      }
+    ]
   },
   "pkt_io_inject_l2_request": {
     "frame_hex": "ffffffffffff02000000000108060001",
     "port_id": 1
+  },
+  "pkt_io_lacp_bond_status_wire": {
+    "below_min_links": true,
+    "bond_if_id": 100,
+    "key": 101,
+    "members": [
+      {
+        "actor_flags": "AFGSCD--",
+        "actor_key": 101,
+        "actor_port": 2,
+        "actor_port_priority": 32768,
+        "detail": "distributing",
+        "expiries": 1,
+        "has_partner": true,
+        "held_back": true,
+        "link_up": true,
+        "name": "ge-0-0-1",
+        "partner_flags": "AFGSCD--",
+        "partner_key": 7,
+        "partner_port": 3,
+        "partner_port_priority": 32768,
+        "partner_system": "02:bb:cc:dd:ee:01",
+        "partner_system_priority": 32768,
+        "port_id": 1,
+        "rx_bad": 1,
+        "rx_loop": 1,
+        "rx_marker": 2,
+        "rx_pdus": 42,
+        "rx_state": "current",
+        "selected": "selected",
+        "state": "distributing",
+        "tx_pdus": 43
+      }
+    ],
+    "min_links": 2,
+    "mode": "active",
+    "name": "ae0",
+    "rate": "fast",
+    "rx_dropped": 3,
+    "state": "up",
+    "system_mac": "02:aa:bb:cc:dd:01",
+    "system_priority": 32768
+  },
+  "pkt_io_lacp_member_status_wire": {
+    "actor_flags": "AFGSCD--",
+    "actor_key": 101,
+    "actor_port": 2,
+    "actor_port_priority": 32768,
+    "detail": "distributing",
+    "expiries": 1,
+    "has_partner": true,
+    "held_back": true,
+    "link_up": true,
+    "name": "ge-0-0-1",
+    "partner_flags": "AFGSCD--",
+    "partner_key": 7,
+    "partner_port": 3,
+    "partner_port_priority": 32768,
+    "partner_system": "02:bb:cc:dd:ee:01",
+    "partner_system_priority": 32768,
+    "port_id": 1,
+    "rx_bad": 1,
+    "rx_loop": 1,
+    "rx_marker": 2,
+    "rx_pdus": 42,
+    "rx_state": "current",
+    "selected": "selected",
+    "state": "distributing",
+    "tx_pdus": 43
   },
   "pkt_io_port_status_wire": {
     "driver": "memif",
@@ -4945,11 +5122,30 @@
           2
         ],
         "bond_if_id": 100,
+        "lacp_mode": "active",
+        "lacp_rate": "fast",
+        "lacp_system_priority": 32768,
+        "mac": "02:aa:bb:cc:dd:01",
+        "member_macs": [
+          "02:aa:bb:cc:dd:11",
+          "02:aa:bb:cc:dd:12"
+        ],
+        "member_names": [
+          "ge-0-0-1",
+          "ge-0-0-2"
+        ],
         "members": [
           1,
           2
         ],
-        "name": "ae0"
+        "min_links": 2,
+        "name": "ae0",
+        "subinterfaces": [
+          {
+            "sub_if_id": 110,
+            "vlan_id": 100
+          }
+        ]
       }
     ],
     "compiled_drivers": [
@@ -4961,6 +5157,52 @@
     "gso_errors": 1,
     "gso_packets_in": 10,
     "gso_segments_out": 30,
+    "lacp_bonds": [
+      {
+        "below_min_links": true,
+        "bond_if_id": 100,
+        "key": 101,
+        "members": [
+          {
+            "actor_flags": "AFGSCD--",
+            "actor_key": 101,
+            "actor_port": 2,
+            "actor_port_priority": 32768,
+            "detail": "distributing",
+            "expiries": 1,
+            "has_partner": true,
+            "held_back": true,
+            "link_up": true,
+            "name": "ge-0-0-1",
+            "partner_flags": "AFGSCD--",
+            "partner_key": 7,
+            "partner_port": 3,
+            "partner_port_priority": 32768,
+            "partner_system": "02:bb:cc:dd:ee:01",
+            "partner_system_priority": 32768,
+            "port_id": 1,
+            "rx_bad": 1,
+            "rx_loop": 1,
+            "rx_marker": 2,
+            "rx_pdus": 42,
+            "rx_state": "current",
+            "selected": "selected",
+            "state": "distributing",
+            "tx_pdus": 43
+          }
+        ],
+        "min_links": 2,
+        "mode": "active",
+        "name": "ae0",
+        "rate": "fast",
+        "rx_dropped": 3,
+        "state": "up",
+        "system_mac": "02:aa:bb:cc:dd:01",
+        "system_priority": 32768
+      }
+    ],
+    "lacp_rx_blocked_drops": 5,
+    "lacp_tx_blocked_drops": 6,
     "tunnel_gro_coalesced": 28,
     "tunnel_gro_enabled": true,
     "tunnel_gro_flushes": 5,
@@ -4975,11 +5217,30 @@
           2
         ],
         "bond_if_id": 100,
+        "lacp_mode": "active",
+        "lacp_rate": "fast",
+        "lacp_system_priority": 32768,
+        "mac": "02:aa:bb:cc:dd:01",
+        "member_macs": [
+          "02:aa:bb:cc:dd:11",
+          "02:aa:bb:cc:dd:12"
+        ],
+        "member_names": [
+          "ge-0-0-1",
+          "ge-0-0-2"
+        ],
         "members": [
           1,
           2
         ],
-        "name": "ae0"
+        "min_links": 2,
+        "name": "ae0",
+        "subinterfaces": [
+          {
+            "sub_if_id": 110,
+            "vlan_id": 100
+          }
+        ]
       }
     ],
     "gso_enabled": true,

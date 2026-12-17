@@ -109,6 +109,8 @@ pub(crate) struct InterfaceSnapshot {
     pub peer_interface: String,
     #[serde(rename = "local_fabric_member", default)]
     pub local_fabric_member: String,
+    #[serde(rename = "lag_parent", default, skip_serializing_if = "String::is_empty")]
+    pub lag_parent: String,
     #[serde(rename = "redundancy_group", default)]
     pub redundancy_group: i32,
     /// #15742: Go marks an RG>0 row peer-owned at snapshot build. Only

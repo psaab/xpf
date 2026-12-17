@@ -24,6 +24,7 @@ pub(crate) const PACKET_VERSION: libc::c_int = 10;
 pub(crate) const PACKET_VNET_HDR: libc::c_int = 15;
 pub(crate) const PACKET_FANOUT: libc::c_int = 18;
 pub(crate) const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
+pub(crate) const PACKET_MR_MULTICAST: u16 = 0;
 pub(crate) const PACKET_MR_PROMISC: u16 = 1;
 pub(crate) const PACKET_FANOUT_HASH: u32 = 0;
 
@@ -117,7 +118,10 @@ fn host_page_size() -> u32 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AfPacketConfig {
     pub(crate) ifname: String,
+    pub(crate) ifindex: Option<i32>,
     pub(crate) port_id: u16,
+    pub(crate) eth_proto: u16,
+    pub(crate) use_rx_ring: bool,
     pub(crate) vnet_hdr: bool,
     pub(crate) promisc: bool,
     pub(crate) block_size: u32,
@@ -143,7 +147,10 @@ impl AfPacketConfig {
         };
         Self {
             ifname: ifname.into(),
+            ifindex: None,
             port_id,
+            eth_proto: libc::ETH_P_ALL as u16,
+            use_rx_ring: true,
             vnet_hdr,
             promisc: false,
             block_size,
@@ -154,17 +161,46 @@ impl AfPacketConfig {
         }
     }
 
+    /// Lightweight non-blocking `SOCK_RAW` socket bound to a single EtherType
+    /// (e.g. `0x8809` IEEE 802.3 slow protocols) on a physical `ifindex`, with
+    /// zero TPACKET_V3 mmap ring overhead (#20932).
+    pub(crate) fn new_slow_proto(ifindex: i32, port_id: u16, eth_proto: u16) -> Self {
+        Self {
+            ifname: String::new(),
+            ifindex: Some(ifindex),
+            port_id,
+            eth_proto,
+            use_rx_ring: false,
+            vnet_hdr: false,
+            promisc: false,
+            block_size: 0,
+            block_nr: 0,
+            frame_size: 0,
+            retire_tov_ms: 0,
+            fanout_group: None,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<TpacketReq3, PktIoError> {
         let page = host_page_size();
         self.validate_with_page_size(page)
     }
 
     pub(crate) fn validate_with_page_size(&self, page_size: u32) -> Result<TpacketReq3, PktIoError> {
-        if self.ifname.is_empty() || self.ifname.len() >= libc::IFNAMSIZ {
+        if let Some(idx) = self.ifindex {
+            if idx <= 0 {
+                return Err(PktIoError::InvalidConfig(format!(
+                    "invalid interface index {idx}"
+                )));
+            }
+        } else if self.ifname.is_empty() || self.ifname.len() >= libc::IFNAMSIZ {
             return Err(PktIoError::InvalidConfig(format!(
                 "invalid interface name {:?}",
                 self.ifname
             )));
+        }
+        if !self.use_rx_ring {
+            return Ok(TpacketReq3::default());
         }
         let page = page_size.max(4096);
         if self.block_size == 0
@@ -316,14 +352,19 @@ impl AfPacketPktIo {
     /// `TPACKET_V3` (+ optional `PACKET_VNET_HDR`), mmaps the RX ring, and binds.
     pub(crate) fn open(cfg: &AfPacketConfig) -> Result<Self, PktIoError> {
         let req = cfg.validate()?;
-        let c_ifname = CString::new(cfg.ifname.as_str())
-            .map_err(|_| PktIoError::InvalidConfig("ifname contains interior NUL".into()))?;
-        let ifindex = unsafe { libc::if_nametoindex(c_ifname.as_ptr()) } as libc::c_int;
-        if ifindex == 0 {
-            return Err(PktIoError::Io(io::Error::last_os_error()));
-        }
+        let ifindex = if let Some(idx) = cfg.ifindex {
+            idx as libc::c_int
+        } else {
+            let c_ifname = CString::new(cfg.ifname.as_str())
+                .map_err(|_| PktIoError::InvalidConfig("ifname contains interior NUL".into()))?;
+            let idx = unsafe { libc::if_nametoindex(c_ifname.as_ptr()) } as libc::c_int;
+            if idx == 0 {
+                return Err(PktIoError::Io(io::Error::last_os_error()));
+            }
+            idx
+        };
 
-        let proto = (libc::ETH_P_ALL as u16).to_be() as libc::c_int;
+        let proto = cfg.eth_proto.to_be() as libc::c_int;
         let fd = unsafe {
             libc::socket(
                 libc::AF_PACKET,
@@ -362,6 +403,43 @@ impl AfPacketPktIo {
         }
     }
 
+    /// Non-blocking single-frame `recvfrom` for slow-protocol (`0x8809`) sockets,
+    /// explicitly skipping `PACKET_OUTGOING` frames so local TX never loops back
+    /// into LACP RX (#20932).
+    pub(crate) fn recv_slow_frame(&mut self, buf: &mut [u8]) -> Result<Option<usize>, PktIoError> {
+        loop {
+            let (rc, pkttype) = unsafe {
+                let mut sll: libc::sockaddr_ll = zeroed();
+                let mut sll_len = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+                let n = libc::recvfrom(
+                    self.fd,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                    (&mut sll as *mut libc::sockaddr_ll).cast::<libc::sockaddr>(),
+                    &mut sll_len,
+                );
+                (n, sll.sll_pkttype)
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EAGAIN)
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                {
+                    return Ok(None);
+                }
+                return Err(PktIoError::Io(err));
+            }
+            if pkttype == libc::PACKET_OUTGOING {
+                continue;
+            }
+            let n = (rc as usize).min(buf.len());
+            self.stats.rx_packets += 1;
+            self.stats.rx_bytes += n as u64;
+            return Ok(Some(n));
+        }
+    }
+
     #[cfg(test)]
     fn block_status_atomic(&self, block_idx: usize) -> &AtomicU32 {
         let base = unsafe { self.ring_ptr.add(block_idx * self.block_size) };
@@ -376,14 +454,18 @@ fn setup_afpacket_socket(
     cfg: &AfPacketConfig,
     req: &TpacketReq3,
 ) -> Result<(*mut u8, usize), PktIoError> {
+    let one: libc::c_int = 1;
+    let _ = setsockopt_val(fd, SOL_PACKET, PACKET_IGNORE_OUTGOING, &one);
+    if !cfg.use_rx_ring {
+        bind_and_configure_options(fd, ifindex, cfg)?;
+        return Ok((ptr::null_mut(), 0));
+    }
     let ver: libc::c_int = TPACKET_V3;
     setsockopt_val(fd, SOL_PACKET, PACKET_VERSION, &ver)?;
     if cfg.vnet_hdr {
         let on: libc::c_int = 1;
         setsockopt_val(fd, SOL_PACKET, PACKET_VNET_HDR, &on)?;
     }
-    let one: libc::c_int = 1;
-    let _ = setsockopt_val(fd, SOL_PACKET, PACKET_IGNORE_OUTGOING, &one);
     setsockopt_val(fd, SOL_PACKET, PACKET_RX_RING, req)?;
 
     let ring_len = (req.tp_block_size as usize) * (req.tp_block_nr as usize);
@@ -418,16 +500,34 @@ fn bind_and_configure_options(
     ifindex: libc::c_int,
     cfg: &AfPacketConfig,
 ) -> Result<(), PktIoError> {
-    let mut sll: libc::sockaddr_ll = unsafe { zeroed() };
-    sll.sll_family = libc::AF_PACKET as u16;
-    sll.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
-    sll.sll_ifindex = ifindex;
     let rc = unsafe {
-        libc::bind(
+        let mut sll: libc::sockaddr_ll = zeroed();
+        sll.sll_family = libc::AF_PACKET as u16;
+        sll.sll_protocol = cfg.eth_proto.to_be();
+        sll.sll_ifindex = ifindex;
+        let bind_rc = libc::bind(
             fd,
             (&sll as *const libc::sockaddr_ll).cast::<libc::sockaddr>(),
             size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-        )
+        );
+        if bind_rc == 0 && cfg.eth_proto == crate::pktio::lacp::ETHERTYPE_SLOW_PROTOCOLS {
+            // Program the IEEE 802.3 Slow Protocols multicast MAC (01:80:c2:00:00:02)
+            // on the physical member NIC so hardware RX filters admit LACPDUs under
+            // balance-xor kernel bonding (#20932). Best-effort for virtual NICs.
+            let mut mreq: libc::packet_mreq = zeroed();
+            mreq.mr_ifindex = ifindex;
+            mreq.mr_type = PACKET_MR_MULTICAST;
+            mreq.mr_alen = 6;
+            mreq.mr_address[..6].copy_from_slice(&crate::pktio::lacp::SLOW_PROTOCOLS_MAC);
+            let _ = libc::setsockopt(
+                fd,
+                SOL_PACKET,
+                PACKET_ADD_MEMBERSHIP,
+                (&mreq as *const libc::packet_mreq).cast::<libc::c_void>(),
+                size_of::<libc::packet_mreq>() as libc::socklen_t,
+            );
+        }
+        bind_rc
     };
     if rc < 0 {
         return Err(PktIoError::Io(io::Error::last_os_error()));

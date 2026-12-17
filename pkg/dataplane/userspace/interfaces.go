@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -281,6 +279,7 @@ func UserspaceBoundLinuxInterfaces(cfg *config.Config) []string {
 		add(fab.ParentLinuxName)
 	}
 	appendBridgeDomainBoundNetdevs19575(snap, refused, add)
+	appendAEMemberBoundNetdevs20932(snap, refused, add)
 	sort.Strings(out)
 	return out
 }
@@ -583,6 +582,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 			RXQueues:        userspaceRXQueueCountFn(linuxName),
 			VLANID:          0,
 			LocalFabric:     iface.LocalFabricMember,
+			LAGParent:       aeSnapshotLAGParent20932(cfg, iface),
 			RedundancyGroup: rg,
 			UnitCount:       len(iface.Units),
 			Tunnel:          iface.Tunnel != nil,
@@ -1972,28 +1972,4 @@ func buildInterfaceAddressSnapshots(link netlink.Link) []InterfaceAddressSnapsho
 		return out[i].Address < out[j].Address
 	})
 	return out
-}
-
-// userspaceRXQueueCountFn is the sysfs queue-count seam; snapshot tests
-// fixture it so no host /sys state leaks into a hermetic build.
-var userspaceRXQueueCountFn = userspaceRXQueueCount
-
-func userspaceRXQueueCount(linuxName string) int {
-	if linuxName == "" {
-		return 0
-	}
-	entries, err := os.ReadDir(filepath.Join("/sys/class/net", linuxName, "queues"))
-	if err != nil {
-		return 0
-	}
-	count := 0
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		if name := entry.Name(); len(name) > 3 && name[:3] == "rx-" {
-			count++
-		}
-	}
-	return count
 }

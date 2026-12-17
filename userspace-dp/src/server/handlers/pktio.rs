@@ -28,6 +28,7 @@ pub(super) fn sync(
                 response.error = err;
                 return;
             }
+            crate::pktio::runtime::PktIoRuntime::ensure_lacp_ticker(&guard.afxdp.pktio);
             response.pktio_status =
                 Some(PktIoStatusWire::from(guard.afxdp.pktio.status_snapshot()));
         }
@@ -39,6 +40,12 @@ pub(super) fn sync(
 }
 
 pub(super) fn status(guard: &ServerState, response: &mut ControlResponse) {
+    if guard.afxdp.pktio.has_bonds() {
+        let _ = guard
+            .afxdp
+            .pktio
+            .tick_lacp(crate::afxdp::monotonic_nanos());
+    }
     response.pktio_status = Some(PktIoStatusWire::from(guard.afxdp.pktio.status_snapshot()));
 }
 

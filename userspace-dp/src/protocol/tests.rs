@@ -4323,6 +4323,17 @@ fn wire_invariant_default_specimens() {
                     name: "ae0".into(),
                     members: vec![1, 2],
                     active_members: Some(vec![1, 2]),
+                    subinterfaces: vec![PktIoBondSubifWire {
+                        sub_if_id: 110,
+                        vlan_id: 100,
+                    }],
+                    mac: "02:aa:bb:cc:dd:01".into(),
+                    member_macs: vec!["02:aa:bb:cc:dd:11".into(), "02:aa:bb:cc:dd:12".into()],
+                    member_names: vec!["ge-0-0-1".into(), "ge-0-0-2".into()],
+                    lacp_mode: "active".into(),
+                    lacp_rate: "fast".into(),
+                    lacp_system_priority: 32768,
+                    min_links: 2,
                 }],
                 gso_enabled: true,
                 tunnel_gro_enabled: true,
@@ -4581,11 +4592,64 @@ fn wire_invariant_default_specimens() {
         gso_enabled: true,
         mtu: 1500,
     };
+    let populated_pktio_bond_subif = PktIoBondSubifWire {
+        sub_if_id: 110,
+        vlan_id: 100,
+    };
     let populated_pktio_bond = PktIoBondWire {
         bond_if_id: 100,
         name: "ae0".into(),
         members: vec![1, 2],
         active_members: Some(vec![1, 2]),
+        subinterfaces: vec![populated_pktio_bond_subif.clone()],
+        mac: "02:aa:bb:cc:dd:01".into(),
+        member_macs: vec!["02:aa:bb:cc:dd:11".into(), "02:aa:bb:cc:dd:12".into()],
+        member_names: vec!["ge-0-0-1".into(), "ge-0-0-2".into()],
+        lacp_mode: "active".into(),
+        lacp_rate: "fast".into(),
+        lacp_system_priority: 32768,
+        min_links: 2,
+    };
+    let populated_pktio_lacp_member = PktIoLacpMemberStatusWire {
+        name: "ge-0-0-1".into(),
+        port_id: 1,
+        link_up: true,
+        state: "distributing".into(),
+        detail: "distributing".into(),
+        rx_state: "current".into(),
+        selected: "selected".into(),
+        held_back: true,
+        actor_flags: "AFGSCD--".into(),
+        actor_key: 101,
+        actor_port: 2,
+        actor_port_priority: 32768,
+        has_partner: true,
+        partner_system_priority: 32768,
+        partner_system: "02:bb:cc:dd:ee:01".into(),
+        partner_key: 7,
+        partner_port: 3,
+        partner_port_priority: 32768,
+        partner_flags: "AFGSCD--".into(),
+        rx_pdus: 42,
+        tx_pdus: 43,
+        rx_bad: 1,
+        rx_loop: 1,
+        rx_marker: 2,
+        expiries: 1,
+    };
+    let populated_pktio_lacp_bond = PktIoLacpBondStatusWire {
+        bond_if_id: 100,
+        name: "ae0".into(),
+        mode: "active".into(),
+        rate: "fast".into(),
+        system_priority: 32768,
+        system_mac: "02:aa:bb:cc:dd:01".into(),
+        key: 101,
+        min_links: 2,
+        below_min_links: true,
+        state: "up".into(),
+        rx_dropped: 3,
+        members: vec![populated_pktio_lacp_member.clone()],
     };
     let populated_pktio_port_status = PktIoPortStatusWire {
         name: "cni0".into(),
@@ -4602,6 +4666,9 @@ fn wire_invariant_default_specimens() {
         compiled_drivers: vec!["af_xdp".into(), "af_packet".into(), "memif".into()],
         active_ports: vec![populated_pktio_port_status.clone()],
         bonds: vec![populated_pktio_bond.clone()],
+        lacp_bonds: vec![populated_pktio_lacp_bond.clone()],
+        lacp_rx_blocked_drops: 5,
+        lacp_tx_blocked_drops: 6,
         gso_enabled: true,
         gso_packets_in: 10,
         gso_segments_out: 30,
@@ -4613,7 +4680,19 @@ fn wire_invariant_default_specimens() {
         tunnel_gro_flushes: 5,
     };
     s.insert("pkt_io_port_wire".into(), dump(&populated_pktio_port));
+    s.insert(
+        "pkt_io_bond_subif_wire".into(),
+        dump(&populated_pktio_bond_subif),
+    );
     s.insert("pkt_io_bond_wire".into(), dump(&populated_pktio_bond));
+    s.insert(
+        "pkt_io_lacp_member_status_wire".into(),
+        dump(&populated_pktio_lacp_member),
+    );
+    s.insert(
+        "pkt_io_lacp_bond_status_wire".into(),
+        dump(&populated_pktio_lacp_bond),
+    );
     s.insert(
         "pkt_io_inject_l2_request".into(),
         dump(&PktIoInjectL2Request {
@@ -5024,6 +5103,7 @@ fn wire_invariant_default_specimens() {
             outer_tpid: 0x88a8,
             peer_ifindex: 1_000_001,
             peer_interface: "lt-0/0/0.2".into(),
+            lag_parent: "ae0".into(),
             secure_tunnel: true,
             link_up: Some(true),
             family_mpls: true,

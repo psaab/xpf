@@ -607,6 +607,7 @@ func buildUserspaceBridgeDomainIngressIfindexes(snapshot *ConfigSnapshot) map[ui
 			out[uint32(ifindex)] = struct{}{}
 		}
 	}
+	appendAEMemberBridgeDomainIfindexes20932(snapshot, refused, out)
 	return out
 }
 

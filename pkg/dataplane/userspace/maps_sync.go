@@ -243,6 +243,11 @@ func buildUserspaceIngressDomainEntries(snapshot *ConfigSnapshot) map[userspaceI
 		if isUnclaimedFabricParentRow(iface, fabParents) {
 			continue
 		}
+		if iface.LAGParent != "" && !iface.IsUnit {
+			// #20932: physical ae* LAG members derive their ingress routing
+			// domain(s) from parent ae* rows in propagateAEMemberIngressDomains20932.
+			continue
+		}
 		put(userspaceIngressDomainKey{Ifindex: uint32(iface.Ifindex), VLANID: userspaceIngressDomainUntaggedVLANID}, iface.RoutingDomain)
 	}
 	for _, iface := range snapshot.Interfaces {
@@ -272,6 +277,7 @@ func buildUserspaceIngressDomainEntries(snapshot *ConfigSnapshot) map[userspaceI
 			put(userspaceIngressDomainKey{Ifindex: parent, VLANID: userspaceIngressDomainUntaggedVLANID}, domain)
 		}
 	}
+	propagateAEMemberIngressDomains20932(snapshot, ingress, nativeVLANByParent, ambiguousNativeParents, put)
 	// #18322: priority-tagged VID 0 stays a distinct wire key in the shim,
 	// but a tagged-only parent has no VID-0 unit from which to publish it.
 	// Alias that key to the parent domain used for untagged ingress so the
@@ -2347,6 +2353,7 @@ func buildUserspaceIngressIfindexes(snapshot *ConfigSnapshot) []uint32 {
 		out = append(out, key)
 	}
 	out = appendBridgeDomainIngressIfindexes19575(snapshot, refused, seen, out)
+	out = appendAEMemberIngressIfindexes20932(snapshot, refused, seen, out)
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
 }
@@ -2614,6 +2621,7 @@ func snapshotBindingPlanKey(snapshot *ConfigSnapshot) string {
 		)
 	}
 	writeBridgeDomainPlanKey19575(&b, snapshot, refused)
+	writeAEMemberPlanKey20932(&b, snapshot, refused)
 	return b.String()
 }
 

@@ -1049,6 +1049,10 @@ pub(crate) fn handle_stream(
             }
             "stop_workers" => stop_workers::handle(&mut guard, &mut persist_state),
             "shutdown" => {
+                let _ = guard
+                    .afxdp
+                    .pktio
+                    .leave_all_lacp(crate::afxdp::monotonic_nanos());
                 guard.afxdp.stop_with_event_stream();
                 running.store(false, Ordering::SeqCst);
                 persist_state = true;

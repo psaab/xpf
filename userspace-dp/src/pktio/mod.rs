@@ -8,13 +8,13 @@
 //! (#20271, #20037, #20264).
 
 pub(crate) mod afpacket;
-#[cfg(test)]
-#[allow(dead_code)]
 pub(crate) mod bond;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod dpdk;
 pub(crate) mod gso;
+pub(crate) mod lacp;
+pub(crate) mod lacp_runtime;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod memif;
@@ -28,6 +28,8 @@ pub(crate) mod tunnel_gro;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod vhostuser;
+#[cfg(test)]
+mod lacp_tests;
 
 use std::collections::VecDeque;
 use std::fmt;

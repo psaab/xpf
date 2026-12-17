@@ -1459,12 +1459,36 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     continue;
                 };
                 obs_batch.capture_rx(binding.ifindex, binding.queue_id, raw_frame);
+                let mut meta = meta;
+                // #20932: pre-L2 / pre-L3 LAG & IEEE 802.1AX LACP RX gate.
+                // Runs BEFORE `l2_bridge`, the `addr_family` drop, and
+                // `native_ingress_memo` so 0x8809 slow-protocol frames enter the
+                // Vyukov MPSC SlowRxRing, non-collecting LACP members drop data
+                // frames before bridging, and `native_ingress_memo` sees the
+                // post-bond logical ifindex. Zero overhead when `!has_bonds()`.
+                let bond_logical_override = if !is_injected {
+                    match crate::afxdp::bond_stage::stage_bond_rx_gate(
+                        worker_ctx.forwarding,
+                        meta.ingress_ifindex as i32,
+                        meta.ingress_vlan_id,
+                        raw_frame,
+                    ) {
+                        crate::afxdp::bond_stage::BondRxOutcome::Recycle => {
+                            binding.scratch.scratch_recycle.push(desc.addr);
+                            continue;
+                        }
+                        crate::afxdp::bond_stage::BondRxOutcome::Pass { logical_override } => {
+                            logical_override
+                        }
+                    }
+                } else {
+                    None
+                };
                 // #19575: native userspace L2 switching & IRB/BVI termination.
                 // Zero-overhead fast bypass when no bridge domains are configured
                 // (`l2.has_bridge_domains == false` is a single predicted-not-taken branch).
                 let mut bvi_untagged_frame = l2_bridge::PooledBviFrame::none();
                 let mut bvi_ingress_ifindex: Option<i32> = None;
-                let mut meta = meta;
                 if !is_injected && worker_ctx.forwarding.l2.has_bridge_domains {
                     match l2_bridge::try_handle_l2_ingress_with_limiter(
                         left,
@@ -1601,7 +1625,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         worker_ctx.forwarding,
                         meta.ingress_ifindex as i32,
                         meta.ingress_vlan_id,
-                        qinq_logical_override,
+                        qinq_logical_override.or(bond_logical_override),
                     ))
                 } else {
                     None
@@ -1613,6 +1637,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 }
                 let mut logical_ingress_ifindex = if let Some(irb_ifx) = bvi_ingress_ifindex {
                     irb_ifx
+                } else if let Some(bond_ifx) = bond_logical_override {
+                    bond_ifx
                 } else {
                     match native_ingress_memo {
                         Some(memo) => memo.logical_ifindex,

@@ -1674,6 +1674,7 @@ type InterfaceSnapshot struct {
 	// interface rows carry this field.
 	NativeVLANID    int    `json:"native_vlan_id,omitempty"`
 	LocalFabric     string `json:"local_fabric_member,omitempty"`
+	LAGParent       string `json:"lag_parent,omitempty"`
 	RedundancyGroup int    `json:"redundancy_group,omitempty"`
 	// ConnectedRGPeerOwned marks this RG>0 interface row peer-owned at
 	// snapshot build (#15742). Go sets it from the daemon's cluster

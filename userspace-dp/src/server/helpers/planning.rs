@@ -273,6 +273,62 @@ fn update_snapshot_binding_plan_key(hasher: &mut Sha256, snapshot: &ConfigSnapsh
             );
         }
     }
+    for iface in &snapshot.interfaces {
+        if iface.is_unit.unwrap_or(false) || iface.admin_disabled || iface.lag_parent.is_empty() {
+            continue;
+        }
+        if !ae_has_active_userspace_binding(snapshot, &iface.lag_parent) {
+            continue;
+        }
+        if iface.linux_name.is_empty()
+            || iface.ifindex <= 0
+            || snapshot_refuses_bridge_member_netdev(snapshot, &iface.linux_name, iface.ifindex)
+        {
+            continue;
+        }
+        let rx_queues = effective_rx_queues(iface.rx_queues, &iface.linux_name).max(1);
+        hash_update(
+            hasher,
+            &format!(
+                "ae_member={}/{}/{}/{};",
+                iface.lag_parent, iface.linux_name, iface.ifindex, rx_queues
+            ),
+        );
+    }
+}
+
+fn ae_has_active_userspace_binding(snapshot: &ConfigSnapshot, ae_name: &str) -> bool {
+    if ae_name.len() < 3
+        || !ae_name.starts_with("ae")
+        || !ae_name.as_bytes()[2..].iter().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let prefix = format!("{ae_name}.");
+    for iface in &snapshot.interfaces {
+        if iface.admin_disabled {
+            continue;
+        }
+        if (iface.name == ae_name || iface.name.starts_with(&prefix))
+            && !iface.zone.is_empty()
+            && include_userspace_binding_interface(iface)
+        {
+            return true;
+        }
+    }
+    for bd in &snapshot.bridge_domains {
+        for m in &bd.members {
+            if m.name == ae_name
+                || m.name.starts_with(&prefix)
+                || m.parent_linux_name == ae_name
+                || m.linux_name == ae_name
+                || m.linux_name.starts_with(&prefix)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn hash_update(hasher: &mut Sha256, input: &str) {
@@ -819,6 +875,34 @@ pub(crate) fn replan_queues(
                 seen_linux.insert(bind_linux.clone());
                 candidates.push((bind_linux, rx_queues));
             }
+        }
+        // #20932: physical member NICs of active zoned/bridged ae* LAGs need
+        // AF_XDP RX/TX bindings so member ports receive and transmit traffic.
+        for iface in &snapshot.interfaces {
+            if iface.is_unit.unwrap_or(false)
+                || iface.admin_disabled
+                || iface.lag_parent.is_empty()
+            {
+                continue;
+            }
+            if !ae_has_active_userspace_binding(snapshot, &iface.lag_parent) {
+                continue;
+            }
+            if iface.ifindex <= 0
+                || iface.linux_name.is_empty()
+                || seen_linux.contains(&iface.linux_name)
+                || snapshot_refuses_bridge_member_netdev(
+                    snapshot,
+                    &iface.linux_name,
+                    iface.ifindex,
+                )
+            {
+                continue;
+            }
+            let rx_queues = effective_rx_queues(iface.rx_queues, &iface.linux_name).max(1);
+            ifindex_by_name.insert(iface.linux_name.clone(), iface.ifindex);
+            seen_linux.insert(iface.linux_name.clone());
+            candidates.push((iface.linux_name.clone(), rx_queues));
         }
     }
     replan_bindings_from_candidates(

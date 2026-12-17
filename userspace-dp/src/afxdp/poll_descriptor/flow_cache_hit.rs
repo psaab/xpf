@@ -1126,7 +1126,7 @@ pub(super) fn stage_flow_cache_hit(
             // ── Inline in-place rewrite fast path ──
             // Skip PendingForwardRequest + enqueue_pending_forwards entirely.
             // Resolve target binding, rewrite frame in UMEM, push PreparedTxRequest.
-            let target_ifindex = if cached_decision.resolution.tx_ifindex > 0 {
+            let raw_target_ifindex = if cached_decision.resolution.tx_ifindex > 0 {
                 cached_decision.resolution.tx_ifindex
             } else {
                 resolve_tx_binding_ifindex(
@@ -1134,8 +1134,31 @@ pub(super) fn stage_flow_cache_hit(
                     cached_decision.resolution.egress_ifindex,
                 )
             };
+            // #20932: route established-flow TX through LAG/LACP member hashing
+            // and distributing gate, bypassing stale `target_binding_index` when
+            // bonds are active so failover/non-distributing members take effect
+            // immediately. Zero overhead when `!has_bonds()`.
+            let has_bonds = worker_ctx
+                .forwarding
+                .pktio
+                .as_ref()
+                .is_some_and(|p| p.has_bonds());
+            let target_ifindex = crate::afxdp::bond_stage::resolve_bond_tx_ifindex(
+                worker_ctx.forwarding,
+                raw_target_ifindex,
+                packet_frame,
+            );
+            if has_bonds && target_ifindex <= 0 {
+                scratch.scratch_recycle.push(desc.addr);
+                return FlowCacheOutcome::Consumed;
+            }
             let expected_ports = authoritative_forward_ports(packet_frame, meta, Some(flow));
-            let target_bi = cached_descriptor.target_binding_index.or_else(|| {
+            let cached_bi = if has_bonds {
+                None
+            } else {
+                cached_descriptor.target_binding_index
+            };
+            let target_bi = cached_bi.or_else(|| {
                 if cached_decision.resolution.disposition == ForwardingDisposition::FabricRedirect {
                     worker_ctx.binding_lookup.fabric_target_index(
                         target_ifindex,

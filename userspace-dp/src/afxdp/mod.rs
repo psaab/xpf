@@ -81,6 +81,8 @@ macro_rules! dbg_count {
 
 #[path = "bind.rs"]
 mod bind;
+#[path = "bond_stage.rs"]
+pub(crate) mod bond_stage;
 #[path = "binding_state/mod.rs"]
 pub(crate) mod binding_state;
 #[path = "bounded_inbox.rs"]

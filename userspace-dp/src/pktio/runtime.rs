@@ -27,9 +27,15 @@
 //!   another.
 
 use super::afpacket::{AfPacketConfig, AfPacketPktIo};
+use super::bond::{BondLookupSnapshot, BondTable};
 #[cfg(test)]
-use super::bond::{BondTable, bond_flow_hash_v4};
+use super::bond::bond_flow_hash_v4;
 use super::gso::{self, GsoError, GsoStats};
+use super::lacp::{ETHERTYPE_SLOW_PROTOCOLS, LacpTxFrame, parse_mac_or_zero};
+use super::lacp_runtime::{
+    LacpRuntimeManager, RuntimeLacpBondStatus, SLOW_MAX_FRAME_LEN, SLOW_PER_PORT_PER_TICK,
+    SlowRxFrame, SlowRxRing,
+};
 #[cfg(test)]
 use super::tunnel_gro::{TunnelGroBatch, TunnelGroStats};
 use super::{
@@ -75,6 +81,9 @@ pub(crate) struct PktIoCounters {
     tunnel_gro_coalesced: AtomicU64,
     tunnel_gro_flushes: AtomicU64,
     l2_injected_packets: AtomicU64,
+    lacp_rx_blocked_drops: AtomicU64,
+    lacp_tx_blocked_drops: AtomicU64,
+    lacp_tx_errors: AtomicU64,
 }
 
 impl PktIoCounters {
@@ -88,6 +97,9 @@ impl PktIoCounters {
             tunnel_gro_coalesced: AtomicU64::new(0),
             tunnel_gro_flushes: AtomicU64::new(0),
             l2_injected_packets: AtomicU64::new(0),
+            lacp_rx_blocked_drops: AtomicU64::new(0),
+            lacp_tx_blocked_drops: AtomicU64::new(0),
+            lacp_tx_errors: AtomicU64::new(0),
         }
     }
 }
@@ -212,13 +224,34 @@ pub(crate) struct RuntimePortConfig {
 }
 
 /// Configuration for one LAG/bond group in `PktIoRuntime`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RuntimeBondConfig {
     pub(crate) bond_if_id: u16,
     pub(crate) name: String,
     pub(crate) members: Vec<u16>,
     /// `None` = all members active; `Some(vec)` = exact active subset (`Some([])` = all down).
     pub(crate) active_members: Option<Vec<u16>>,
+    /// 802.1Q VLAN subinterfaces `(sub_if_id, vlan_id)` bound to this bond.
+    pub(crate) subinterfaces: Vec<(u16, u16)>,
+    pub(crate) mac: String,
+    pub(crate) member_macs: Vec<String>,
+    pub(crate) member_names: Vec<String>,
+    /// `""` = static LAG, `"active"` or `"passive"` = IEEE 802.1AX LACP.
+    pub(crate) lacp_mode: String,
+    /// `"fast"` (default, 1s) or `"slow"` (30s).
+    pub(crate) lacp_rate: String,
+    /// Actor system priority (0 -> default 32768).
+    pub(crate) lacp_system_priority: u16,
+    /// Minimum active/partner-synced links required for the bundle to forward.
+    pub(crate) min_links: u16,
+}
+
+impl RuntimeBondConfig {
+    #[inline]
+    pub(crate) fn is_lacp(&self) -> bool {
+        self.lacp_mode.eq_ignore_ascii_case("active")
+            || self.lacp_mode.eq_ignore_ascii_case("passive")
+    }
 }
 
 /// Status snapshot for one active `PktIo` port.
@@ -241,6 +274,9 @@ pub(crate) struct RuntimePktIoStatus {
     pub(crate) compiled_drivers: Vec<String>,
     pub(crate) active_ports: Vec<RuntimePortStatus>,
     pub(crate) bonds: Vec<RuntimeBondConfig>,
+    pub(crate) lacp_bonds: Vec<RuntimeLacpBondStatus>,
+    pub(crate) lacp_rx_blocked_drops: u64,
+    pub(crate) lacp_tx_blocked_drops: u64,
     pub(crate) gso_enabled: bool,
     pub(crate) gso_packets_in: u64,
     pub(crate) gso_segments_out: u64,
@@ -262,17 +298,26 @@ struct ManagedPort {
 pub(crate) struct PktIoRuntime {
     pub(crate) hot: PktIoHotConfig,
     pub(crate) counters: PktIoCounters,
-    /// Test-only bond table (#20271: not wired to production worker egress).
-    #[cfg(test)]
-    bonds: ArcSwap<BondTable>,
+    /// Single-indirection lock-free LAG/bond fast-path lookup snapshot (#20932).
+    bonds: ArcSwap<BondLookupSnapshot>,
+    /// Lock-free, zero-allocation slow-protocol (`0x8809`) RX ring from AF_XDP workers.
+    slow_rx: SlowRxRing,
+    /// Lightweight per-LACP-member `AF_PACKET` (`ETH_P_SLOW = 0x8809`) sockets for
+    /// real LACPDU TX and L3 `XDP_PASS` RX (zero sockets when no LACP bonds exist).
+    lacp_slow_socks: Mutex<BTreeMap<u16, AfPacketPktIo>>,
     /// Lock-free port registry mapping port_id -> per-port locked `ManagedPort`.
     ports: Arc<ArcSwap<BTreeMap<u16, Arc<Mutex<ManagedPort>>>>>,
-    /// Control-plane serialization for `apply_config`.
+    /// Control-plane serialization for `apply_config`, bond updates, and LACP ticks.
     ctrl_mu: Mutex<ControlState>,
+    /// True while the autonomous 250ms LACP ticker thread is running (zero threads when no LACP bonds).
+    lacp_ticker_running: AtomicBool,
 }
 
 struct ControlState {
     bond_configs: BTreeMap<u16, RuntimeBondConfig>,
+    bond_table: BondTable,
+    lacp: LacpRuntimeManager,
+    lacp_tx_sink: Option<Vec<LacpTxFrame>>,
 }
 
 impl Default for PktIoRuntime {
@@ -297,12 +342,17 @@ impl PktIoRuntime {
         Self {
             hot: PktIoHotConfig::new(),
             counters: PktIoCounters::new(),
-            #[cfg(test)]
-            bonds: ArcSwap::from_pointee(BondTable::new()),
+            bonds: ArcSwap::from_pointee(BondLookupSnapshot::default()),
+            slow_rx: SlowRxRing::new(),
+            lacp_slow_socks: Mutex::new(BTreeMap::new()),
             ports: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
             ctrl_mu: Mutex::new(ControlState {
                 bond_configs: BTreeMap::new(),
+                bond_table: BondTable::new(),
+                lacp: LacpRuntimeManager::new(),
+                lacp_tx_sink: None,
             }),
+            lacp_ticker_running: AtomicBool::new(false),
         }
     }
 
@@ -345,15 +395,20 @@ impl PktIoRuntime {
         tunnel_gro_enabled: bool,
         tunnel_gro_max_flows: u32,
     ) -> Result<(), String> {
-        if !bonds.is_empty() {
-            return Err(
-                "pktio bonding is not wired to production worker egress (#20271)".to_string(),
-            );
-        }
         if tunnel_gro_enabled {
             return Err(
                 "tunnel_gro is not wired to production worker decap (#20264/#20271)".to_string(),
             );
+        }
+        // Validate bond configs up front before mutating any live state.
+        let mut seen_bond_ids = std::collections::BTreeSet::new();
+        for b in &bonds {
+            if !seen_bond_ids.insert(b.bond_if_id) {
+                return Err(format!("duplicate bond_if_id {}", b.bond_if_id));
+            }
+            if b.members.is_empty() {
+                return Err(format!("bond {} has no members", b.name));
+            }
         }
         // Pre-validate all requested port drivers and port_id uniqueness BEFORE
         // opening any sockets or mutating live ports (#20037/#20041/#20271).
@@ -393,6 +448,128 @@ impl PktIoRuntime {
             }
         }
 
+        // Validate cross-bond member uniqueness up front before mutating live state.
+        let mut seen_members = std::collections::BTreeSet::new();
+        for b in &bonds {
+            for &m in &b.members {
+                if !seen_members.insert(m) {
+                    return Err(format!(
+                        "bond {}: member port {m} assigned to multiple bonds",
+                        b.name
+                    ));
+                }
+            }
+        }
+
+        // Reconcile `ctrl.bond_table` IN PLACE so existing bonds preserve their
+        // 256-slot minimal-disruption bucket assignments across commits (#20932).
+        let mut next_bond_cfgs = BTreeMap::new();
+        for b in bonds {
+            next_bond_cfgs.insert(b.bond_if_id, b);
+        }
+
+        let mut table_dirty = false;
+        let existing_bond_ids: Vec<u16> = ctrl.bond_configs.keys().copied().collect();
+        for bond_id in existing_bond_ids {
+            if !next_bond_cfgs.contains_key(&bond_id) && ctrl.bond_table.remove_bond(bond_id) {
+                table_dirty = true;
+            }
+        }
+        // Release departed members across surviving bonds BEFORE adding new
+        // members so moving a member port between bonds never conflicts.
+        let surviving_ids: Vec<u16> = ctrl
+            .bond_configs
+            .keys()
+            .copied()
+            .filter(|id| next_bond_cfgs.contains_key(id))
+            .collect();
+        for bond_id in surviving_ids {
+            let want_members = &next_bond_cfgs[&bond_id].members;
+            let trimmed: Vec<u16> = ctrl
+                .bond_table
+                .get_bond(bond_id)
+                .map(|g| {
+                    g.members()
+                        .iter()
+                        .copied()
+                        .filter(|m| want_members.contains(m))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ctrl
+                .bond_table
+                .get_bond(bond_id)
+                .is_some_and(|g| g.members() != trimmed.as_slice())
+            {
+                let _ = ctrl.bond_table.set_members(bond_id, &trimmed);
+                table_dirty = true;
+            }
+        }
+
+        for (&bond_id, b) in &next_bond_cfgs {
+            let mac = parse_mac_or_zero(&b.mac);
+            if ctrl.bond_table.get_bond(bond_id).is_none() {
+                ctrl.bond_table
+                    .add_bond(bond_id, b.name.clone(), mac, &b.members)
+                    .map_err(|e| format!("bond {}: {e}", b.name))?;
+                table_dirty = true;
+            } else if ctrl
+                .bond_table
+                .get_bond(bond_id)
+                .is_some_and(|g| g.members() != b.members.as_slice())
+            {
+                if !ctrl.bond_table.set_members(bond_id, &b.members) {
+                    return Err(format!("bond {}: failed to update members", b.name));
+                }
+                table_dirty = true;
+            }
+            if ctrl.bond_table.sync_subifs(bond_id, &b.subinterfaces) {
+                table_dirty = true;
+            }
+            if ctrl
+                .bond_table
+                .get_bond(bond_id)
+                .is_some_and(|g| g.min_links != b.min_links)
+            {
+                ctrl.bond_table.set_min_links(bond_id, b.min_links);
+                table_dirty = true;
+            }
+            if !b.is_lacp() {
+                if ctrl
+                    .bond_table
+                    .get_bond(bond_id)
+                    .is_some_and(|g| g.lacp_enabled)
+                {
+                    ctrl.bond_table.set_lacp_sets(bond_id, false, &[], &[]);
+                    table_dirty = true;
+                }
+                if let Some(ref active) = b.active_members {
+                    for &m in &b.members {
+                        ctrl.bond_table.set_member_carrier(m, active.contains(&m));
+                    }
+                    table_dirty = true;
+                }
+            }
+        }
+
+        let now_ns = crate::afxdp::monotonic_nanos();
+        let mut next_table = std::mem::take(&mut ctrl.bond_table);
+        let (lacp_tx, lacp_dirty) = ctrl
+            .lacp
+            .reconcile(&next_bond_cfgs, &mut next_table, now_ns);
+        ctrl.bond_table = next_table;
+        if lacp_dirty {
+            table_dirty = true;
+        }
+        for (bond_id, cfg) in &mut next_bond_cfgs {
+            if let Some(group) = ctrl.bond_table.get_bond(*bond_id) {
+                cfg.active_members = Some(group.active_members().to_vec());
+            }
+        }
+        let lacp_member_ports = ctrl.lacp.all_member_ports();
+        let test_capture = ctrl.lacp_tx_sink.is_some();
+
+        let any_bonds = !next_bond_cfgs.is_empty();
         let any_ports = !next_ports.is_empty();
         let max_flows = if tunnel_gro_max_flows == 0 {
             64
@@ -400,20 +577,39 @@ impl PktIoRuntime {
             tunnel_gro_max_flows.min(4096)
         };
 
-        // Always commit reconciled live ports & removals (#20041) so one
-        // vanished veth cannot block removing or updating healthy ports.
+        // Always commit reconciled live ports, bonds, & removals (#20041, #20932).
         self.ports.store(Arc::new(next_ports));
-        ctrl.bond_configs.clear();
+        if table_dirty || !any_bonds {
+            self.bonds.store(ctrl.bond_table.snapshot());
+        }
+        ctrl.bond_configs = next_bond_cfgs;
 
         self.hot.gso_enabled.store(gso_enabled, Ordering::Release);
         self.hot.tunnel_gro_enabled.store(false, Ordering::Release);
         self.hot
             .tunnel_gro_max_flows
             .store(max_flows, Ordering::Release);
-        self.hot.has_bonds.store(false, Ordering::Release);
+        self.hot.has_bonds.store(any_bonds, Ordering::Release);
         self.hot
             .fast_path_hooks_active
-            .store(gso_enabled || any_ports, Ordering::Release);
+            .store(gso_enabled || any_bonds || any_ports, Ordering::Release);
+
+        if let Some(ref mut sink) = ctrl.lacp_tx_sink {
+            sink.extend(lacp_tx);
+        } else {
+            drop(ctrl);
+            // Open sockets for new LACP members BEFORE transmitting so newly
+            // added members can emit initial LACPDUs and departing members
+            // still have their open socket available to transmit goodbye frames,
+            // then prune sockets for departed members (#20932).
+            if !test_capture {
+                self.open_lacp_slow_sockets(&lacp_member_ports);
+            }
+            self.transmit_lacp_frames(&lacp_tx);
+            if !test_capture {
+                self.prune_lacp_slow_sockets(&lacp_member_ports);
+            }
+        }
 
         if !open_errors.is_empty() {
             return Err(open_errors.join("; "));
@@ -483,7 +679,8 @@ impl PktIoRuntime {
         };
 
         self.ports.store(Arc::new(next_ports));
-        self.bonds.store(Arc::new(next_bond_table));
+        self.bonds.store(next_bond_table.snapshot());
+        ctrl.bond_table = next_bond_table;
         ctrl.bond_configs = next_bond_cfgs;
 
         self.hot.gso_enabled.store(gso_enabled, Ordering::Release);
@@ -501,38 +698,85 @@ impl PktIoRuntime {
         Ok(())
     }
 
-    /// Test-only bond carrier update (#20271).
-    #[cfg(test)]
-    pub(crate) fn set_bond_member_carrier(&self, phys_port: u16, up: bool) {
-        let mut ctrl = self.ctrl_mu.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next_table = BondTable::new();
-        for cfg in ctrl.bond_configs.values_mut() {
-            if next_table
-                .add_bond(cfg.bond_if_id, cfg.name.clone(), [0u8; 6], &cfg.members)
-                .is_err()
-            {
-                continue;
-            }
-            if let Some(ref prev_active) = cfg.active_members {
-                for &m in &cfg.members {
-                    let member_up = if m == phys_port {
-                        up
-                    } else {
-                        prev_active.contains(&m)
-                    };
-                    next_table.set_member_carrier(m, member_up);
-                }
-            } else {
-                next_table.set_member_carrier(phys_port, up);
-            }
-            if let Some(group) = next_table.get_bond(cfg.bond_if_id) {
-                cfg.active_members = Some(group.active_members().to_vec());
-            }
-        }
-        self.bonds.store(Arc::new(next_table));
+    /// Single-indirection lock-free load of the current `BondLookupSnapshot`
+    /// (one `ArcSwap::load()` per packet on LAG deployments, #20932).
+    #[inline(always)]
+    pub(crate) fn bond_snapshot(&self) -> arc_swap::Guard<Arc<BondLookupSnapshot>> {
+        self.bonds.load()
     }
 
-    /// Test-only LAG/bond egress port selection for IPv4 flows (#20271).
+    #[inline(always)]
+    pub(crate) fn record_lacp_rx_blocked_drop(&self) {
+        self.counters
+            .lacp_rx_blocked_drops
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) fn record_lacp_tx_blocked_drop(&self) {
+        self.counters
+            .lacp_tx_blocked_drops
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Updates live physical carrier state for a bond member port (both static
+    /// and LACP bonds), failing over with minimal flow disruption (#20932).
+    #[cfg(test)]
+    pub(crate) fn set_bond_member_carrier(&self, phys_port: u16, up: bool) {
+        let now_ns = crate::afxdp::monotonic_nanos();
+        self.set_bond_member_carrier_at(phys_port, up, now_ns);
+    }
+
+    /// Deterministic-timestamp carrier update for LACP and static bonds.
+    #[cfg(test)]
+    pub(crate) fn set_bond_member_carrier_at(&self, phys_port: u16, up: bool, now_ns: u64) {
+        let mut ctrl = self.ctrl_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lacp_tx = Vec::new();
+        let has_lacp_member = ctrl
+            .bond_configs
+            .values()
+            .any(|c| c.is_lacp() && c.members.contains(&phys_port));
+        let dirty = if has_lacp_member {
+            let mut next_table = std::mem::take(&mut ctrl.bond_table);
+            let (tx, changed) = ctrl.lacp.set_link(phys_port, up, &mut next_table, now_ns);
+            ctrl.bond_table = next_table;
+            lacp_tx = tx;
+            changed
+        } else {
+            ctrl.bond_table.set_member_carrier(phys_port, up);
+            true
+        };
+        let mut active_updates: Vec<(u16, Vec<u16>)> = Vec::new();
+        for (&bond_id, cfg) in &ctrl.bond_configs {
+            if let Some(group) = ctrl.bond_table.get_bond(bond_id) {
+                active_updates.push((bond_id, group.active_members().to_vec()));
+            } else if cfg.members.contains(&phys_port) {
+                active_updates.push((bond_id, Vec::new()));
+            }
+        }
+        for (bond_id, active) in active_updates {
+            if let Some(cfg) = ctrl.bond_configs.get_mut(&bond_id) {
+                cfg.active_members = Some(active);
+            }
+        }
+        if dirty {
+            self.bonds.store(ctrl.bond_table.snapshot());
+        }
+        if let Some(ref mut sink) = ctrl.lacp_tx_sink {
+            sink.extend(lacp_tx);
+        } else {
+            drop(ctrl);
+            self.transmit_lacp_frames(&lacp_tx);
+        }
+    }
+
+    /// Lock-free AF_XDP fast-path RX slow-protocol enqueue (zero locks, zero allocs).
+    #[inline]
+    pub(crate) fn enqueue_slow_frame_rx(&self, phys_port: u16, frame: &[u8]) -> bool {
+        self.slow_rx.try_push(phys_port, frame)
+    }
+
+    /// Lock-free LAG/bond egress port selection for IPv4 flows.
     #[cfg(test)]
     #[inline]
     pub(crate) fn select_bond_egress_v4(
@@ -549,6 +793,242 @@ impl PktIoRuntime {
         }
         let hash = bond_flow_hash_v4(src_ip, dst_ip, src_port, dst_port, proto);
         self.bonds.load().select_egress_port(logical_if_id, hash)
+    }
+
+    /// Opens lightweight per-LACP-member `AF_PACKET` (`ETH_P_SLOW = 0x8809`)
+    /// sockets for any newly configured member ports without closing departed
+    /// member sockets yet (so goodbye LACPDUs can transmit first, #20932).
+    fn open_lacp_slow_sockets(&self, member_ports: &[u16]) {
+        if member_ports.is_empty() {
+            return;
+        }
+        let registered_ports = self.ports.load();
+        let mut socks = self
+            .lacp_slow_socks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for &port_id in member_ports {
+            if port_id == 0
+                || registered_ports.contains_key(&port_id)
+                || socks.contains_key(&port_id)
+            {
+                continue;
+            }
+            let cfg = AfPacketConfig::new_slow_proto(
+                i32::from(port_id),
+                port_id,
+                ETHERTYPE_SLOW_PROTOCOLS,
+            );
+            if let Ok(sock) = AfPacketPktIo::open(&cfg) {
+                socks.insert(port_id, sock);
+            }
+        }
+    }
+
+    /// Closes `AF_PACKET` slow-protocol sockets for member ports that are no
+    /// longer part of any LACP bond (or moved onto registered `self.ports`).
+    fn prune_lacp_slow_sockets(&self, member_ports: &[u16]) {
+        let mut socks = self
+            .lacp_slow_socks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if member_ports.is_empty() {
+            socks.clear();
+            return;
+        }
+        let registered_ports = self.ports.load();
+        socks.retain(|port_id, _| {
+            member_ports.contains(port_id) && !registered_ports.contains_key(port_id)
+        });
+    }
+
+    /// Drains non-blocking `0x8809` slow-protocol RX frames from per-member
+    /// `AF_PACKET` sockets (L3 `XDP_PASS` path), bounded per port per tick.
+    fn poll_lacp_slow_sockets_rx(&self, out: &mut Vec<SlowRxFrame>) {
+        let mut socks = self
+            .lacp_slow_socks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if socks.is_empty() {
+            return;
+        }
+        for (&port_id, sock) in socks.iter_mut() {
+            for _ in 0..SLOW_PER_PORT_PER_TICK {
+                let mut data = [0u8; SLOW_MAX_FRAME_LEN];
+                match sock.recv_slow_frame(&mut data) {
+                    Ok(Some(len)) => out.push(SlowRxFrame { port_id, len, data }),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+
+    /// Advances all LACP aggregators, drains queued slow-protocol RX frames from
+    /// both AF_XDP bridge ports (`SlowRxRing`) and L3 `XDP_PASS` ports (`AF_PACKET`
+    /// `0x8809` sockets), publishes updated collecting/distributing gates ONLY when
+    /// dirty, and transmits outgoing LACPDUs.
+    pub(crate) fn tick_lacp(&self, now_ns: u64) -> Vec<LacpTxFrame> {
+        let mut rx_frames: Vec<SlowRxFrame> = Vec::new();
+        // Poll L3 slow-protocol AF_PACKET sockets BEFORE taking `ctrl_mu` so
+        // lock order stays strictly acyclic (never hold `ctrl_mu` while locking
+        // `lacp_slow_socks`).
+        self.poll_lacp_slow_sockets_rx(&mut rx_frames);
+        let mut ctrl = self.ctrl_mu.lock().unwrap_or_else(|e| e.into_inner());
+        // Single-consumer Vyukov MPSC drain & budget refill are strictly
+        // serialized under `ctrl_mu` so concurrent `pktio_status` and the
+        // 250ms ticker never race on `SlowRxRing::drain` (#20932).
+        self.slow_rx.drain(&mut rx_frames);
+        self.slow_rx.refill_budgets();
+        if !ctrl.lacp.has_lacp_bonds() {
+            return Vec::new();
+        }
+        let mut next_table = std::mem::take(&mut ctrl.bond_table);
+        let (out, dirty) = ctrl.lacp.tick(&rx_frames, &mut next_table, now_ns);
+        ctrl.bond_table = next_table;
+        if dirty {
+            let mut active_updates: Vec<(u16, Vec<u16>)> = Vec::new();
+            for &bond_id in ctrl.bond_configs.keys() {
+                if let Some(group) = ctrl.bond_table.get_bond(bond_id) {
+                    active_updates.push((bond_id, group.active_members().to_vec()));
+                }
+            }
+            for (bond_id, active) in active_updates {
+                if let Some(cfg) = ctrl.bond_configs.get_mut(&bond_id) {
+                    cfg.active_members = Some(active);
+                }
+            }
+            self.bonds.store(ctrl.bond_table.snapshot());
+        }
+        if let Some(ref mut sink) = ctrl.lacp_tx_sink {
+            sink.extend(out.iter().copied());
+            return out;
+        }
+        drop(ctrl);
+        self.transmit_lacp_frames(&out);
+        out
+    }
+
+    /// Graceful router shutdown: clears all LACP bonds from forwarding and emits
+    /// immediate out-of-sync goodbye LACPDUs to partners.
+    pub(crate) fn leave_all_lacp(&self, now_ns: u64) -> Vec<LacpTxFrame> {
+        let mut ctrl = self.ctrl_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if !ctrl.lacp.has_lacp_bonds() {
+            return Vec::new();
+        }
+        let mut next_table = std::mem::take(&mut ctrl.bond_table);
+        let out = ctrl.lacp.leave_all(&mut next_table, now_ns);
+        ctrl.bond_table = next_table;
+        for cfg in ctrl.bond_configs.values_mut() {
+            if cfg.is_lacp() {
+                cfg.active_members = Some(Vec::new());
+            }
+        }
+        self.bonds.store(ctrl.bond_table.snapshot());
+        if let Some(ref mut sink) = ctrl.lacp_tx_sink {
+            sink.extend(out.iter().copied());
+            return out;
+        }
+        drop(ctrl);
+        self.transmit_lacp_frames(&out);
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_lacp_tx_capture_for_test(&self) {
+        let mut ctrl = self.ctrl_mu.lock().unwrap_or_else(|e| e.into_inner());
+        ctrl.lacp_tx_sink = Some(Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bond_buckets_for_test(&self, bond_if_id: u16) -> Vec<u16> {
+        let ctrl = self.ctrl_mu.lock().unwrap_or_else(|e| e.into_inner());
+        ctrl.bond_table
+            .get_bond(bond_if_id)
+            .map(|b| b.buckets().to_vec())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lacp_tx_errors_for_test(&self) -> u64 {
+        self.counters.lacp_tx_errors.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn has_lacp_bonds(&self) -> bool {
+        let ctrl = self.ctrl_mu.lock().unwrap_or_else(|e| e.into_inner());
+        ctrl.lacp.has_lacp_bonds()
+    }
+
+    /// Spawns a single lightweight 250ms LACP timer/RX-drain thread on demand
+    /// when at least one LACP bond is configured. Holds only a `Weak` reference
+    /// and closes the exit/respawn lost-wakeup race via SeqCst double-check.
+    pub(crate) fn ensure_lacp_ticker(this: &Arc<Self>) {
+        if !this.has_lacp_bonds() {
+            return;
+        }
+        if this
+            .lacp_ticker_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(this);
+        if std::thread::Builder::new()
+            .name("xpf-lacp-tick".to_string())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let Some(rt) = weak.upgrade() else {
+                        break;
+                    };
+                    if !rt.has_lacp_bonds() {
+                        rt.lacp_ticker_running.store(false, Ordering::SeqCst);
+                        // Double-check after clearing flag to close lost-wakeup race
+                        // with a concurrent `apply_config` + `ensure_lacp_ticker`.
+                        if rt.has_lacp_bonds()
+                            && rt
+                                .lacp_ticker_running
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    let _ = rt.tick_lacp(crate::afxdp::monotonic_nanos());
+                }
+            })
+            .is_err()
+        {
+            this.lacp_ticker_running.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn transmit_lacp_frames(&self, frames: &[LacpTxFrame]) {
+        if frames.is_empty() {
+            return;
+        }
+        let ports = self.ports.load();
+        for f in frames {
+            if ports.contains_key(&f.port_id) {
+                if self.inject_raw_l2(f.port_id, &f.data).is_err() {
+                    self.counters.lacp_tx_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            }
+            let mut socks = self
+                .lacp_slow_socks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(sock) = socks.get_mut(&f.port_id) {
+                let pkt = PktBuf::with_vnet_hdr(&f.data, VirtioNetHdr::default());
+                if sock.tx_batch(std::slice::from_ref(&pkt)).is_err() {
+                    self.counters.lacp_tx_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                self.counters.lacp_tx_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Cold-path software GSO segmentation hook invoked when `gso_enabled` is true.
@@ -703,6 +1183,7 @@ impl PktIoRuntime {
             .collect();
         let ctrl = self.ctrl_mu.lock().unwrap_or_else(|e| e.into_inner());
         let bonds = ctrl.bond_configs.values().cloned().collect();
+        let lacp_bonds = ctrl.lacp.status_snapshot(self.slow_rx.dropped());
         drop(ctrl);
 
         RuntimePktIoStatus {
@@ -712,6 +1193,9 @@ impl PktIoRuntime {
                 .collect(),
             active_ports,
             bonds,
+            lacp_bonds,
+            lacp_rx_blocked_drops: self.counters.lacp_rx_blocked_drops.load(Ordering::Relaxed),
+            lacp_tx_blocked_drops: self.counters.lacp_tx_blocked_drops.load(Ordering::Relaxed),
             gso_enabled: self.gso_enabled(),
             gso_packets_in: self.counters.gso_packets_in.load(Ordering::Relaxed),
             gso_segments_out: self.counters.gso_segments_out.load(Ordering::Relaxed),

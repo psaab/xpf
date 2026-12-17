@@ -436,3 +436,46 @@ func TestAttachCNIPortRollbackRebuildsLastSyncWithoutPrunedVeth20041(t *testing.
 		t.Fatalf("m.lastPktIOSync poisoned with pre-prune ports: %+v", mgr.lastPktIOSync.Ports)
 	}
 }
+
+func TestClonePktIOSyncRequestPreservesBondSubinterfaces_20932(t *testing.T) {
+	active := []uint16{10, 11}
+	in := PktIOSyncRequest{
+		Bonds: []PktIOBondWire{
+			{
+				BondIfID:      100,
+				Name:          "ae0",
+				Members:       []uint16{10, 11},
+				ActiveMembers: &active,
+				Subinterfaces: []PktIOBondSubifWire{
+					{SubIfID: 110, VlanID: 100},
+					{SubIfID: 120, VlanID: 200},
+				},
+				LACPMode: "active",
+				LACPRate: "fast",
+			},
+			{
+				BondIfID: 101,
+				Name:     "ae1",
+				Members:  []uint16{12},
+			},
+		},
+	}
+
+	cloned := clonePktIOSyncRequest(in)
+	if len(cloned.Bonds) != 2 {
+		t.Fatalf("len(cloned.Bonds) = %d, want 2", len(cloned.Bonds))
+	}
+	if len(cloned.Bonds[0].Subinterfaces) != 2 ||
+		cloned.Bonds[0].Subinterfaces[0] != (PktIOBondSubifWire{SubIfID: 110, VlanID: 100}) ||
+		cloned.Bonds[0].Subinterfaces[1] != (PktIOBondSubifWire{SubIfID: 120, VlanID: 200}) {
+		t.Fatalf("cloned Subinterfaces = %+v", cloned.Bonds[0].Subinterfaces)
+	}
+	if cloned.Bonds[1].Subinterfaces != nil {
+		t.Fatalf("expected nil Subinterfaces when empty, got %#v", cloned.Bonds[1].Subinterfaces)
+	}
+	// Mutating original slice must not alias cloned request.
+	in.Bonds[0].Subinterfaces[0].VlanID = 999
+	if cloned.Bonds[0].Subinterfaces[0].VlanID != 100 {
+		t.Fatalf("cloned Subinterfaces aliased input slice: %+v", cloned.Bonds[0].Subinterfaces)
+	}
+}

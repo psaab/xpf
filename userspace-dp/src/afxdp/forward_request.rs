@@ -114,7 +114,8 @@ pub(in crate::afxdp) fn resolve_forward_target_ifindex_with_dynamic(
             dynamic_neighbors,
         )
     {
-        return resolve_tx_binding_ifindex(forwarding, peer_egress);
+        let resolved = resolve_tx_binding_ifindex(forwarding, peer_egress);
+        return crate::afxdp::bond_stage::resolve_bond_tx_ifindex(forwarding, resolved, frame);
     }
     if let Some(ts_egress) = forwarding.tailscale.egress_physical_ifindex(
         decision,
@@ -124,12 +125,15 @@ pub(in crate::afxdp) fn resolve_forward_target_ifindex_with_dynamic(
         frame_l3_offset_hint,
         dynamic_neighbors,
     ) {
-        return resolve_tx_binding_ifindex(forwarding, ts_egress);
+        let resolved = resolve_tx_binding_ifindex(forwarding, ts_egress);
+        return crate::afxdp::bond_stage::resolve_bond_tx_ifindex(forwarding, resolved, frame);
     }
-    if decision.resolution.tx_ifindex > 0 {
-        return decision.resolution.tx_ifindex;
-    }
-    resolve_tx_binding_ifindex(forwarding, decision.resolution.egress_ifindex)
+    let target = if decision.resolution.tx_ifindex > 0 {
+        decision.resolution.tx_ifindex
+    } else {
+        resolve_tx_binding_ifindex(forwarding, decision.resolution.egress_ifindex)
+    };
+    crate::afxdp::bond_stage::resolve_bond_tx_ifindex(forwarding, target, frame)
 }
 
 #[cfg(test)]

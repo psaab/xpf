@@ -141,15 +141,16 @@ fn pktio_runtime_rejects_unwired_memif_vhost_bonds_and_tunnel_gro_20037_20271() 
         "expected vhost_user refusal, got: {vhost_err}"
     );
 
-    // Production apply_config must reject unwired bonds (#20271).
-    let bond_err = rt
+    // Production apply_config now accepts wired bonds (#20932) while rejecting
+    // memberless bonds and unwired tunnel_gro (#20264/#20271).
+    let empty_bond_err = rt
         .apply_config(
             vec![],
             vec![RuntimeBondConfig {
                 bond_if_id: 100,
                 name: "ae0".into(),
-                members: vec![1, 3],
-                active_members: Some(vec![1, 3]),
+                members: vec![],
+                ..Default::default()
             }],
             false,
             false,
@@ -157,8 +158,8 @@ fn pktio_runtime_rejects_unwired_memif_vhost_bonds_and_tunnel_gro_20037_20271() 
         )
         .unwrap_err();
     assert!(
-        bond_err.contains("bonding"),
-        "expected bonding refusal, got: {bond_err}"
+        empty_bond_err.contains("no members"),
+        "expected empty bond refusal, got: {empty_bond_err}"
     );
 
     // Production apply_config must reject unwired tunnel_gro (#20264/#20271).
@@ -285,6 +286,7 @@ fn pktio_runtime_inmemory_and_bond_component_dispatch() {
             name: "ae0".into(),
             members: vec![1, 3],
             active_members: Some(vec![1, 3]),
+            ..Default::default()
         }],
         true,
         true,
@@ -323,6 +325,7 @@ fn pktio_runtime_inmemory_and_bond_component_dispatch() {
             name: "ae0".into(),
             members: vec![1, 3],
             active_members: Some(vec![]),
+            ..Default::default()
         }],
         true,
         true,
@@ -489,8 +492,9 @@ fn pktio_control_socket_sync_status_and_l2_inject_round_trip() {
     });
     assert!(!bad_driver.ok, "invalid driver must be rejected");
 
-    // Unwired memif, bonds, and tunnel_gro must be rejected over sync_pktio (#20037/#20264/#20271).
-    let unwired_bond = rpc(ControlRequest {
+    // Wired 802.3ad LACP bonds now succeed over sync_pktio (#20932), while
+    // unwired tunnel_gro remains rejected (#20264/#20271).
+    let wired_bond = rpc(ControlRequest {
         request_type: "sync_pktio".to_string(),
         suppress_status: true,
         pktio_sync: Some(PktIoSyncRequest {
@@ -498,8 +502,12 @@ fn pktio_control_socket_sync_status_and_l2_inject_round_trip() {
             bonds: vec![PktIoBondWire {
                 bond_if_id: 200,
                 name: "ae1".into(),
-                members: vec![1, 5],
-                active_members: Some(vec![1]),
+                members: vec![1, 2],
+                active_members: Some(vec![1, 2]),
+                lacp_mode: "active".into(),
+                lacp_rate: "fast".into(),
+                min_links: 1,
+                ..Default::default()
             }],
             gso_enabled: false,
             tunnel_gro_enabled: false,
@@ -507,7 +515,10 @@ fn pktio_control_socket_sync_status_and_l2_inject_round_trip() {
         }),
         ..Default::default()
     });
-    assert!(!unwired_bond.ok, "unwired bonding must be rejected");
+    assert!(wired_bond.ok, "wired bond sync_pktio must succeed: {}", wired_bond.error);
+    let bond_st = wired_bond.pktio_status.expect("pktio_status on bond sync");
+    assert_eq!(bond_st.lacp_bonds.len(), 1);
+    assert_eq!(bond_st.lacp_bonds[0].name, "ae1");
 
     let unwired_gro = rpc(ControlRequest {
         request_type: "sync_pktio".to_string(),

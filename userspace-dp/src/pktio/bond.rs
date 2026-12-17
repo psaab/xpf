@@ -21,13 +21,19 @@ pub(crate) struct BondSubif {
     pub(crate) vid: u16,
 }
 
+/// LACP RX gate per physical member port (packed `u8` for cache density).
+pub(crate) const LACP_RX_OFF: u8 = 0; // not an LACP member (static bond or standalone)
+pub(crate) const LACP_RX_BLOCKED: u8 = 1; // LACP member not collecting: drop non-0x8809
+pub(crate) const LACP_RX_COLLECTING: u8 = 2; // LACP member collecting: accept frames
+
 /// One userspace link-aggregation group (`ae*` / `bond*`).
 #[derive(Clone, Debug)]
 pub(crate) struct BondGroup {
     pub(crate) if_id: u16,
-    pub(crate) name: String,
-    pub(crate) mac: [u8; 6],
+    pub(crate) min_links: u16,
+    pub(crate) lacp_enabled: bool,
     members: Vec<u16>,
+    collecting: Vec<u16>,
     active: Vec<u16>,
     buckets: Vec<u16>,
     subs: Vec<BondSubif>,
@@ -44,28 +50,16 @@ impl BondGroup {
         &self.active
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn buckets(&self) -> &[u16] {
         &self.buckets
     }
 
-    #[inline]
-    pub(crate) fn subinterfaces(&self) -> &[BondSubif] {
-        &self.subs
-    }
-
+    #[cfg(test)]
     #[inline]
     pub(crate) fn primary_member(&self) -> Option<u16> {
         self.active.first().copied()
-    }
-
-    #[inline]
-    pub(crate) fn select_member(&self, flow_hash: u32) -> Option<u16> {
-        if self.buckets.is_empty() {
-            return None;
-        }
-        let mask = self.buckets.len() - 1;
-        Some(self.buckets[(flow_hash as usize) & mask])
     }
 
     fn rebuild_buckets(&mut self) {
@@ -176,9 +170,86 @@ pub(crate) fn bond_flow_hash_v6(
     h
 }
 
+/// Computes a symmetric L2/L3/L4 flow hash directly from a raw Ethernet frame
+/// (handling untagged, 802.1Q, and 802.1ad VLAN tags) with zero heap allocations.
+#[inline]
+pub(crate) fn bond_flow_hash_frame(frame: &[u8]) -> u32 {
+    if frame.len() < 14 {
+        return 0;
+    }
+    let mut off = 12usize;
+    let mut ethertype = u16::from_be_bytes([frame[off], frame[off + 1]]);
+    off += 2;
+    // Strip up to two VLAN tags (802.1Q / 802.1ad / QinQ).
+    for _ in 0..2 {
+        if (ethertype == 0x8100 || ethertype == 0x88a8 || ethertype == 0x9100)
+            && frame.len() >= off + 4
+        {
+            ethertype = u16::from_be_bytes([frame[off + 2], frame[off + 3]]);
+            off += 4;
+        } else {
+            break;
+        }
+    }
+    match ethertype {
+        0x0800 if frame.len() >= off + 20 => {
+            let ip = &frame[off..];
+            let ihl = usize::from(ip[0] & 0x0f) * 4;
+            let frag_offset = u16::from_be_bytes([ip[6], ip[7]]) & 0x1fff;
+            let proto = ip[9];
+            let src_ip = [ip[12], ip[13], ip[14], ip[15]];
+            let dst_ip = [ip[16], ip[17], ip[18], ip[19]];
+            let (src_port, dst_port) = if frag_offset == 0
+                && ihl >= 20
+                && (proto == 6 || proto == 17 || proto == 132)
+                && ip.len() >= ihl + 4
+            {
+                    (
+                        u16::from_be_bytes([ip[ihl], ip[ihl + 1]]),
+                        u16::from_be_bytes([ip[ihl + 2], ip[ihl + 3]]),
+                    )
+                } else {
+                    (0, 0)
+                };
+            bond_flow_hash_v4(src_ip, dst_ip, src_port, dst_port, proto)
+        }
+        0x86dd if frame.len() >= off + 40 => {
+            let ip = &frame[off..];
+            let proto = ip[6];
+            let mut src_ip = [0u8; 16];
+            let mut dst_ip = [0u8; 16];
+            src_ip.copy_from_slice(&ip[8..24]);
+            dst_ip.copy_from_slice(&ip[24..40]);
+            let (src_port, dst_port) =
+                if (proto == 6 || proto == 17 || proto == 132) && ip.len() >= 44 {
+                    (
+                        u16::from_be_bytes([ip[40], ip[41]]),
+                        u16::from_be_bytes([ip[42], ip[43]]),
+                    )
+                } else {
+                    (0, 0)
+                };
+            bond_flow_hash_v6(src_ip, dst_ip, src_port, dst_port, proto)
+        }
+        _ => {
+            // Symmetric L2 MAC hash fallback for non-IP frames (ARP, MPLS, etc.).
+            let mut h = u32::from(ethertype).wrapping_mul(0x9e37_79b1);
+            for i in 0..6 {
+                let a = u32::from(frame[i]);
+                let b = u32::from(frame[6 + i]);
+                h = h.rotate_left(5) ^ (a.wrapping_add(b) ^ ((a ^ b) << 8));
+            }
+            h ^= h >> 16;
+            h = h.wrapping_mul(0x7feb_352d);
+            h ^= h >> 15;
+            h
+        }
+    }
+}
+
 /// Immutable lock-free fast-path lookup tables published via `ArcSwap`.
 #[derive(Clone, Debug, Default)]
-struct BondLookupSnapshot {
+pub(crate) struct BondLookupSnapshot {
     /// Indexed by `phys_port`: `Some(parent_bond_if_id)`.
     untagged_rx: Vec<Option<u16>>,
     /// Indexed by `phys_port`: sorted `(vid, sub_if_id)` pairs (binary/linear scan on few VLANs).
@@ -187,6 +258,85 @@ struct BondLookupSnapshot {
     if_to_bond: Vec<Option<usize>>,
     /// Per-bond active bucket tables (`BOND_BUCKET_COUNT` or empty when down).
     buckets: Vec<Vec<u16>>,
+    /// Indexed by `phys_port`: `LACP_RX_OFF` / `LACP_RX_BLOCKED` / `LACP_RX_COLLECTING`.
+    lacp_rx_gate: Vec<u8>,
+    /// Indexed by `phys_port`: true when port is an LACP member NOT currently distributing.
+    lacp_tx_blocked: Vec<bool>,
+}
+
+impl BondLookupSnapshot {
+    #[inline]
+    pub(crate) fn is_lacp_member(&self, phys_port: u16) -> bool {
+        self.lacp_rx_gate
+            .get(usize::from(phys_port))
+            .copied()
+            .unwrap_or(LACP_RX_OFF)
+            != LACP_RX_OFF
+    }
+
+    #[inline]
+    pub(crate) fn is_lacp_rx_blocked(&self, phys_port: u16, frame: &[u8]) -> bool {
+        let gate = self
+            .lacp_rx_gate
+            .get(usize::from(phys_port))
+            .copied()
+            .unwrap_or(LACP_RX_OFF);
+        if gate != LACP_RX_BLOCKED {
+            return false;
+        }
+        !super::lacp::is_slow_protocol_frame(frame)
+    }
+
+    #[inline]
+    pub(crate) fn is_lacp_tx_blocked(&self, phys_port: u16, frame: &[u8]) -> bool {
+        let blocked = self
+            .lacp_tx_blocked
+            .get(usize::from(phys_port))
+            .copied()
+            .unwrap_or(false);
+        if !blocked {
+            return false;
+        }
+        !super::lacp::is_slow_protocol_frame(frame)
+    }
+
+    #[inline]
+    pub(crate) fn is_bond_logical_if(&self, logical_if_id: u16) -> bool {
+        self.if_to_bond
+            .get(usize::from(logical_if_id))
+            .copied()
+            .flatten()
+            .is_some()
+    }
+
+    #[inline]
+    pub(crate) fn classify_rx(&self, phys_port: u16, vlan_id: Option<u16>) -> Option<u16> {
+        let p = usize::from(phys_port);
+        match vlan_id {
+            None => self.untagged_rx.get(p).copied().flatten(),
+            Some(vid) => {
+                let target = vid & 0x0fff;
+                let list = self.vlan_rx.get(p)?;
+                list.binary_search_by_key(&target, |&(v, _)| v)
+                    .ok()
+                    .map(|i| list[i].1)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn select_egress_port(&self, logical_if_id: u16, flow_hash: u32) -> Option<u16> {
+        let idx = self
+            .if_to_bond
+            .get(usize::from(logical_if_id))
+            .copied()
+            .flatten()?;
+        let buckets = self.buckets.get(idx)?;
+        if buckets.is_empty() {
+            return None;
+        }
+        Some(buckets[(flow_hash as usize) & (buckets.len() - 1)])
+    }
 }
 
 /// Table of userspace LAG/bond groups with lock-free flat fast-path lookups.
@@ -223,8 +373,8 @@ impl BondTable {
     pub(crate) fn add_bond(
         &mut self,
         if_id: u16,
-        name: impl Into<String>,
-        mac: [u8; 6],
+        _name: impl Into<String>,
+        _mac: [u8; 6],
         members: &[u16],
     ) -> Result<(), &'static str> {
         if self.parent_if_to_bond.contains_key(&if_id) || self.sub_if_to_bond.contains_key(&if_id)
@@ -249,9 +399,10 @@ impl BondTable {
             .collect();
         let mut group = BondGroup {
             if_id,
-            name: name.into(),
-            mac,
+            min_links: 0,
+            lacp_enabled: false,
             members: dedup_members.clone(),
+            collecting: Vec::new(),
             active,
             buckets: Vec::new(),
             subs: Vec::new(),
@@ -270,6 +421,7 @@ impl BondTable {
 
     /// Creates an 802.1Q subinterface (`bond.<vid>`) on a parent bond.
     /// Rejects subinterface IDs passed as parent, invalid VIDs, and duplicate `(bond, vid)`.
+    #[cfg(test)]
     pub(crate) fn add_subif(
         &mut self,
         bond_if_id: u16,
@@ -300,8 +452,9 @@ impl BondTable {
         Ok(())
     }
 
-    /// Reconciles a parent bond's member list live. Rejects subinterface IDs
-    /// and member ports already owned by a different bond.
+    /// Reconciles a parent bond's member list live, preserving its 256-slot
+    /// minimal-disruption bucket assignments. Rejects subinterface IDs and
+    /// member ports already owned by a different bond.
     pub(crate) fn set_members(&mut self, bond_if_id: u16, new_members: &[u16]) -> bool {
         let Some(&idx) = self.parent_if_to_bond.get(&bond_if_id) else {
             return false;
@@ -317,6 +470,9 @@ impl BondTable {
                 dedup.push(m);
             }
         }
+        if self.bonds[idx].members == dedup {
+            return true;
+        }
         let old_members = self.bonds[idx].members.clone();
         for &port in &old_members {
             if !dedup.contains(&port) {
@@ -328,16 +484,94 @@ impl BondTable {
             self.port_owner.insert(port, bond_if_id);
         }
 
-        let active: Vec<u16> = dedup
-            .iter()
-            .copied()
-            .filter(|m| *self.carrier_up.get(m).unwrap_or(&true))
-            .collect();
-        self.bonds[idx].members = dedup;
-        self.bonds[idx].active = active;
-        self.bonds[idx].update_buckets_minimal_disruption();
+        self.bonds[idx].members = dedup.clone();
+        if !self.bonds[idx].lacp_enabled {
+            let up: Vec<u16> = dedup
+                .iter()
+                .copied()
+                .filter(|m| *self.carrier_up.get(m).unwrap_or(&true))
+                .collect();
+            let min_links = self.bonds[idx].min_links;
+            self.bonds[idx].active = if min_links > 1 && up.len() < usize::from(min_links) {
+                Vec::new()
+            } else {
+                up
+            };
+            self.bonds[idx].update_buckets_minimal_disruption();
+        }
         self.publish_snapshot();
         true
+    }
+
+    /// Removes a parent bond group and all of its subinterfaces & member claims.
+    pub(crate) fn remove_bond(&mut self, bond_if_id: u16) -> bool {
+        let Some(idx) = self.parent_if_to_bond.remove(&bond_if_id) else {
+            return false;
+        };
+        let removed = self.bonds.swap_remove(idx);
+        for port in &removed.members {
+            if self.port_owner.get(port) == Some(&bond_if_id) {
+                self.port_owner.remove(port);
+            }
+        }
+        for sub in &removed.subs {
+            self.sub_if_to_bond.remove(&sub.if_id);
+        }
+        // If `swap_remove` moved the former last bond into `idx`, fix its indices.
+        if idx < self.bonds.len() {
+            let moved_id = self.bonds[idx].if_id;
+            self.parent_if_to_bond.insert(moved_id, idx);
+            for sub in &self.bonds[idx].subs {
+                self.sub_if_to_bond.insert(sub.if_id, idx);
+            }
+        }
+        self.publish_snapshot();
+        true
+    }
+
+    /// Replaces the VLAN subinterfaces attached to `bond_if_id` in place.
+    /// Returns `true` if the subinterface list changed.
+    pub(crate) fn sync_subifs(&mut self, bond_if_id: u16, desired_subs: &[(u16, u16)]) -> bool {
+        let Some(&idx) = self.parent_if_to_bond.get(&bond_if_id) else {
+            return false;
+        };
+        let mut next = Vec::with_capacity(desired_subs.len());
+        for &(sub_if_id, raw_vid) in desired_subs {
+            let vid = raw_vid & 0x0fff;
+            if vid == 0 || vid == 0x0fff {
+                continue;
+            }
+            if self.parent_if_to_bond.contains_key(&sub_if_id) {
+                continue;
+            }
+            if let Some(&owner_idx) = self.sub_if_to_bond.get(&sub_if_id)
+                && owner_idx != idx
+            {
+                continue;
+            }
+            if next.iter().any(|s: &BondSubif| s.vid == vid || s.if_id == sub_if_id) {
+                continue;
+            }
+            next.push(BondSubif { if_id: sub_if_id, vid });
+        }
+        if self.bonds[idx].subs == next {
+            return false;
+        }
+        for old in &self.bonds[idx].subs {
+            self.sub_if_to_bond.remove(&old.if_id);
+        }
+        for sub in &next {
+            self.sub_if_to_bond.insert(sub.if_id, idx);
+        }
+        self.bonds[idx].subs = next;
+        self.publish_snapshot();
+        true
+    }
+
+    /// Returns the latest immutable fast-path lookup snapshot (`Arc`).
+    #[inline]
+    pub(crate) fn snapshot(&self) -> Arc<BondLookupSnapshot> {
+        self.fast.load_full()
     }
 
     /// Updates live carrier state for a physical member port, failing over its
@@ -349,12 +583,21 @@ impl BondTable {
             if !bond.members.contains(&phys_port) {
                 continue;
             }
-            bond.active = bond
+            if bond.lacp_enabled {
+                // LACP bonds derive active/collecting strictly from the 802.1AX state machine.
+                continue;
+            }
+            let up_members: Vec<u16> = bond
                 .members
                 .iter()
                 .copied()
                 .filter(|m| *self.carrier_up.get(m).unwrap_or(&true))
                 .collect();
+            if bond.min_links > 1 && up_members.len() < usize::from(bond.min_links) {
+                bond.active.clear();
+            } else {
+                bond.active = up_members;
+            }
             bond.update_buckets_minimal_disruption();
             changed = true;
         }
@@ -363,33 +606,100 @@ impl BondTable {
         }
     }
 
+    /// Configures static `min_links` for a bond group (recomputes active buckets
+    /// immediately for non-LACP bonds).
+    pub(crate) fn set_min_links(&mut self, bond_if_id: u16, min_links: u16) -> bool {
+        let Some(&idx) = self.parent_if_to_bond.get(&bond_if_id) else {
+            return false;
+        };
+        let bond = &mut self.bonds[idx];
+        bond.min_links = min_links;
+        if !bond.lacp_enabled {
+            let up_members: Vec<u16> = bond
+                .members
+                .iter()
+                .copied()
+                .filter(|m| *self.carrier_up.get(m).unwrap_or(&true))
+                .collect();
+            if min_links > 1 && up_members.len() < usize::from(min_links) {
+                bond.active.clear();
+            } else {
+                bond.active = up_members;
+            }
+            bond.update_buckets_minimal_disruption();
+            self.publish_snapshot();
+        }
+        true
+    }
+
+    /// Applies LACP collecting and distributing member sets to a bond group,
+    /// rebuilding the 256-slot bucket table over `distributing` with minimal
+    /// flow disruption and publishing a new lock-free lookup snapshot.
+    pub(crate) fn set_lacp_sets(
+        &mut self,
+        bond_if_id: u16,
+        lacp_enabled: bool,
+        collecting: &[u16],
+        distributing: &[u16],
+    ) -> bool {
+        let Some(&idx) = self.parent_if_to_bond.get(&bond_if_id) else {
+            return false;
+        };
+        let bond = &mut self.bonds[idx];
+        let next_collecting: Vec<u16> = if lacp_enabled {
+            bond.members
+                .iter()
+                .copied()
+                .filter(|m| collecting.contains(m))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let next_active: Vec<u16> = if lacp_enabled {
+            bond.members
+                .iter()
+                .copied()
+                .filter(|m| distributing.contains(m))
+                .collect()
+        } else {
+            let up: Vec<u16> = bond
+                .members
+                .iter()
+                .copied()
+                .filter(|m| *self.carrier_up.get(m).unwrap_or(&true))
+                .collect();
+            if bond.min_links > 1 && up.len() < usize::from(bond.min_links) {
+                Vec::new()
+            } else {
+                up
+            }
+        };
+        if bond.lacp_enabled == lacp_enabled
+            && bond.collecting == next_collecting
+            && bond.active == next_active
+        {
+            return false;
+        }
+        bond.lacp_enabled = lacp_enabled;
+        bond.collecting = next_collecting;
+        bond.active = next_active;
+        bond.update_buckets_minimal_disruption();
+        self.publish_snapshot();
+        true
+    }
+
     /// Lock-free O(1) RX classification from physical port + optional 802.1Q VID.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn classify_rx(&self, phys_port: u16, vlan_id: Option<u16>) -> Option<u16> {
-        let snap = self.fast.load();
-        let p = usize::from(phys_port);
-        match vlan_id {
-            None => snap.untagged_rx.get(p).copied().flatten(),
-            Some(vid) => {
-                let target = vid & 0x0fff;
-                let list = snap.vlan_rx.get(p)?;
-                list.binary_search_by_key(&target, |&(v, _)| v)
-                    .ok()
-                    .map(|i| list[i].1)
-            }
-        }
+        self.fast.load().classify_rx(phys_port, vlan_id)
     }
 
     /// Lock-free O(1) egress port selection for a bond or bond VLAN subinterface.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn select_egress_port(&self, logical_if_id: u16, flow_hash: u32) -> Option<u16> {
-        let snap = self.fast.load();
-        let idx = snap.if_to_bond.get(usize::from(logical_if_id)).copied().flatten()?;
-        let buckets = snap.buckets.get(idx)?;
-        if buckets.is_empty() {
-            return None;
-        }
-        Some(buckets[(flow_hash as usize) & (buckets.len() - 1)])
+        self.fast.load().select_egress_port(logical_if_id, flow_hash)
     }
 
     pub(crate) fn get_bond(&self, logical_if_id: u16) -> Option<&BondGroup> {
@@ -416,6 +726,8 @@ impl BondTable {
         let mut vlan_rx: Vec<Vec<(u16, u16)>> = vec![Vec::new(); max_port];
         let mut if_to_bond = vec![None; max_if];
         let mut buckets = Vec::with_capacity(self.bonds.len());
+        let mut lacp_rx_gate = vec![LACP_RX_OFF; max_port];
+        let mut lacp_tx_blocked = vec![false; max_port];
 
         for (idx, bond) in self.bonds.iter().enumerate() {
             if_to_bond[usize::from(bond.if_id)] = Some(idx);
@@ -429,6 +741,14 @@ impl BondTable {
                     vlan_rx[p].push((sub.vid, sub.if_id));
                 }
                 vlan_rx[p].sort_unstable_by_key(|&(v, _)| v);
+                if bond.lacp_enabled {
+                    lacp_rx_gate[p] = if bond.collecting.contains(&port) {
+                        LACP_RX_COLLECTING
+                    } else {
+                        LACP_RX_BLOCKED
+                    };
+                    lacp_tx_blocked[p] = !bond.active.contains(&port);
+                }
             }
             buckets.push(bond.buckets.clone());
         }
@@ -438,6 +758,8 @@ impl BondTable {
             vlan_rx,
             if_to_bond,
             buckets,
+            lacp_rx_gate,
+            lacp_tx_blocked,
         }));
     }
 }
