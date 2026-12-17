@@ -455,7 +455,7 @@ func gateLeafChangesWarnings(g gateLeaf, pre string, epath []string) bool {
 // table export`/`generate route policy`/`rib-groups import-rib` compare; the
 // `generate route discard` flag and `rib-groups import-policy` advisory/blind
 // rows are recorded in testdata/spelling_gate_members_7484.txt).
-const gateCoverageFloor = 1113 // #19581 (1085) + #19587 (+2 -> 1087) + #19576 (+10 VXLAN/EVPN -> 1097) + #19811 (+2 tailscale control-protocol -> 1099) + #19812 (+1 appid protocols-file -> 1100) + #20004 (+5 -> 1105) + #20933 (+5 VRRP parity leaves -> 1110) + #20935 (+3 VRRP follow interface <*> vrrp-group leaves -> 1113).
+const gateCoverageFloor = 1114 // #19581 (1085) + #19587 (+2 -> 1087) + #19576 (+10 VXLAN/EVPN -> 1097) + #19811 (+2 tailscale control-protocol -> 1099) + #19812 (+1 appid protocols-file -> 1100) + #20004 (+5 -> 1105) + #20933 (+5 VRRP parity leaves -> 1110) + #20935 (+3 VRRP follow interface <*> vrrp-group leaves -> 1113) + #20932 (+1 lacp system-priority -> 1114).
 
 var gateBlindCeiling = map[gateBlindClass]int{
 	// #7492 moved leaves out of `unreachable` in two rounds. The parent

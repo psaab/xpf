@@ -316,20 +316,21 @@ type InterfaceConfig struct {
 	// daemon DHCP lease (#14594), it requires KeepConfiguration=yes so
 	// networkctl reconfigure preserves both finite- and forever-lifetime
 	// PD addresses across unrelated commits.
-	DHCPv6PDTarget bool
-	Unmanaged      bool   // true = not in config; keep down with no addresses
-	Disable        bool   // true = administratively disabled (keep down)
-	DADDisable     bool   // true = disable IPv6 Duplicate Address Detection
-	Speed          string // Junos link speed, converted to numeric networkd BitsPerSecond
-	Duplex         string // "full", "half", or "auto"
-	MTU            int    // interface MTU (0 = default)
-	Description    string // interface description (maps to .network [Network] Description)
-	BondMaster     string // LAG parent: bind this interface to a bond master (ae0, etc.)
-	IsBond         bool   // true = this is a bond/LAG device (needs .netdev file)
-	BondMode       string // bond mode: "802.3ad" (default for ae interfaces)
-	LACPRate       string // LACP transmit rate: "fast" or "slow" (default)
-	MinLinks       int    // minimum active member links (0 = no minimum)
-	KeepAddresses  bool   // true = KeepConfiguration=static (preserve external addresses across reload)
+	DHCPv6PDTarget     bool
+	Unmanaged          bool   // true = not in config; keep down with no addresses
+	Disable            bool   // true = administratively disabled (keep down)
+	DADDisable         bool   // true = disable IPv6 Duplicate Address Detection
+	Speed              string // Junos link speed, converted to numeric networkd BitsPerSecond
+	Duplex             string // "full", "half", or "auto"
+	MTU                int    // interface MTU (0 = default)
+	Description        string // interface description (maps to .network [Network] Description)
+	BondMaster         string // LAG parent: bind this interface to a bond master (ae0, etc.)
+	IsBond             bool   // true = this is a bond/LAG device (needs .netdev file)
+	BondMode           string // bond mode: "802.3ad", "balance-xor", or "active-backup"
+	LACPRate           string // LACP transmit rate: "fast" or "slow" (802.3ad only)
+	LACPSystemPriority int    // IEEE 802.1AX actor system priority 1..65535 (802.3ad only)
+	MinLinks           int    // minimum active member links (0 = no minimum)
+	KeepAddresses      bool   // true = KeepConfiguration=static (preserve external addresses across reload)
 	// VRFName names the daemon-owned VRF master of this link (e.g.
 	// "vrf-mgmt"). pkg/routing creates that VRF over netlink, not as a
 	// networkd NetDev, so a `VRF=` line can never resolve: networkd logs
@@ -1472,7 +1473,7 @@ func renderedUnitTokenError(ifc InterfaceConfig) error {
 		if err := unitTokenError("Mode", mode); err != nil {
 			return err
 		}
-		if mode != "active-backup" {
+		if mode != "active-backup" && mode != "balance-xor" {
 			rate := ifc.LACPRate
 			if rate == "" {
 				rate = "fast"
@@ -1538,14 +1539,22 @@ func (m *Manager) generateNetdev(ifc InterfaceConfig) string {
 	if mode == "active-backup" {
 		// Active-backup uses MII monitoring, no LACP
 		b.WriteString("MIIMonitorSec=100ms\n")
+	} else if mode == "balance-xor" {
+		// Static/userspace-LACP balance-xor: MII monitoring + L3+4 hash, no kernel LACPDU TX
+		b.WriteString("MIIMonitorSec=100ms\n")
+		b.WriteString("TransmitHashPolicy=layer3+4\n")
 	} else {
-		// LACP modes (802.3ad, balance-xor, etc.)
+		// Kernel 802.3ad LACP mode
+		b.WriteString("MIIMonitorSec=100ms\n")
 		rate := ifc.LACPRate
 		if rate == "" {
 			rate = "fast"
 		}
 		fmt.Fprintf(&b, "LACPTransmitRate=%s\n", rate)
 		b.WriteString("TransmitHashPolicy=layer3+4\n")
+		if ifc.LACPSystemPriority >= 1 && ifc.LACPSystemPriority <= 65535 {
+			fmt.Fprintf(&b, "AdActorSystemPriority=%d\n", ifc.LACPSystemPriority)
+		}
 	}
 	if ifc.MinLinks > 0 {
 		fmt.Fprintf(&b, "MinLinks=%d\n", ifc.MinLinks)

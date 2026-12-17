@@ -101,9 +101,28 @@ var schemaInterfaces = &schemaNode{desc: "Interface configuration", wildcard: &s
 	}},
 	"aggregated-ether-options": {desc: "Aggregated Ethernet interface options", children: map[string]*schemaNode{
 		"lacp": {desc: "LACP parameters", children: map[string]*schemaNode{
-			"active":   {desc: "Active LACP mode", children: nil},
-			"passive":  {desc: "Passive LACP mode", children: nil},
-			"periodic": {desc: "LACP timer period", args: 1, children: nil},
+			"active":  {desc: "Active LACP mode", children: nil},
+			"passive": {desc: "Passive LACP mode", children: nil},
+			"periodic": {
+				desc:          "LACP timer period (fast | slow)",
+				args:          1,
+				placeholder:   "<rate>",
+				valueType:     ValueEnumOf,
+				valueDesc:     "LACPDU periodic transmission rate (fast = 1s, slow = 30s)",
+				valueExamples: []string{"fast", "slow"},
+				validator:     ValidateEnum([]string{"fast", "slow"}),
+				children:      nil,
+			},
+			"system-priority": {
+				desc:          "LACP system priority",
+				args:          1,
+				placeholder:   "<priority>",
+				valueType:     ValueInteger,
+				valueDesc:     "IEEE 802.1AX LACP actor system priority (1..65535; default 32768)",
+				valueExamples: []string{"127", "32768"},
+				validator:     ValidateInteger(1, 65535),
+				children:      nil,
+			},
 		}},
 		"link-speed": {desc: "Member link speed", args: 1, children: nil},
 		"minimum-links": {

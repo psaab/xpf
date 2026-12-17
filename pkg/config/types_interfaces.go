@@ -94,11 +94,12 @@ func (ifc *InterfaceConfig) TaggingEnabled() bool {
 
 // AggregatedEtherOptions defines LAG/ae interface parameters.
 type AggregatedEtherOptions struct {
-	LACPActive   bool   // LACP active mode
-	LACPPassive  bool   // LACP passive mode
-	LACPPeriodic string // LACP periodic timer: "fast" or "slow"
-	LinkSpeed    string // required member link speed (e.g. "1g", "10g")
-	MinimumLinks int    // minimum active member links before bundle goes down
+	LACPActive         bool   // LACP active mode
+	LACPPassive        bool   // LACP passive mode
+	LACPPeriodic       string // LACP periodic timer: "fast" or "slow"
+	LACPSystemPriority int    `json:"LACPSystemPriority,omitempty"` // IEEE 802.1AX system priority (1..65535; 0 = default 32768)
+	LinkSpeed          string // required member link speed (e.g. "1g", "10g")
+	MinimumLinks       int    // minimum active member links before bundle goes down
 }
 
 // InterfaceUnit represents a logical unit on an interface.

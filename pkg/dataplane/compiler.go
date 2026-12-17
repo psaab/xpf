@@ -651,6 +651,7 @@ func CompileConfig(dp DataPlane, cfg *config.Config, isRecompile bool, beforeMut
 		// discarded the result on error).
 		return result, fmt.Errorf("compile zones: %w", err)
 	}
+	buildAEBondModels(cfg, result)
 
 	// Phase 10: Compile firewall filters (after Phase 2 so newly created VLAN
 	// sub-interfaces resolve, and before flow config so lo0 IDs are available).

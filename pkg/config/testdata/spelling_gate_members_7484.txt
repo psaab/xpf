@@ -384,6 +384,7 @@ COMPARED	forwarding-options sampling instance <*> input rate
 flag (read, but value-less)	interfaces <*> aggregated-ether-options lacp active
 flag (read, but value-less)	interfaces <*> aggregated-ether-options lacp passive
 COMPARED	interfaces <*> aggregated-ether-options lacp periodic
+COMPARED	interfaces <*> aggregated-ether-options lacp system-priority
 COMPARED	interfaces <*> aggregated-ether-options link-speed
 COMPARED	interfaces <*> aggregated-ether-options minimum-links
 COMPARED	interfaces <*> bandwidth

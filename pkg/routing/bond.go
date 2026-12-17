@@ -69,38 +69,58 @@ type bondManager struct {
 // (the member set is pre-sorted and joined into a single string) so a
 // plain == is the whole diff.
 type bondSig struct {
-	mode    string // normalized: "active-backup" or "802.3ad"
-	mtu     int    // interface-level MTU (0 = kernel default, not set)
-	members string // sorted, comma-joined resolved Linux member names
+	mode     string // normalized: "active-backup" or "802.3ad"
+	mtu      int    // interface-level MTU (0 = kernel default, not set)
+	members  string // sorted, comma-joined resolved Linux member names
+	lacpRate string // "fast" or "slow" for 802.3ad bonds (empty for active-backup)
+	minLinks int    // minimum active links for 802.3ad bonds (0 for active-backup)
+	sysPrio  int    // actor system priority for 802.3ad bonds (0 for active-backup)
 }
 
 func desiredBondKernelMode(sigMode string) netlink.BondMode {
-	if sigMode == "active-backup" {
+	switch sigMode {
+	case "active-backup":
 		return netlink.BOND_MODE_ACTIVE_BACKUP
+	case "balance-xor":
+		return netlink.BOND_MODE_BALANCE_XOR
+	default:
+		return netlink.BOND_MODE_802_3AD
 	}
-	return netlink.BOND_MODE_802_3AD
 }
 
 // bondSigOf derives the signature of the bond an interface config would
-// realize. The mode is normalized the same way Apply programs it (any
-// non-"active-backup" mode is 802.3ad), and members are resolved to their
-// Linux names and sorted so member-order or Junos-vs-Linux spelling never
-// registers as a spurious change.
+// realize. The mode is normalized the same way Apply programs it ("active-backup",
+// "balance-xor", or "802.3ad"), and members are resolved to their Linux names
+// and sorted so member-order or Junos-vs-Linux spelling never registers as a
+// spurious change.
 func bondSigOf(ifc *config.InterfaceConfig) bondSig {
 	mode := "802.3ad"
-	if ifc.BondMode == "active-backup" {
+	switch ifc.BondMode {
+	case "active-backup":
 		mode = "active-backup"
+	case "balance-xor":
+		mode = "balance-xor"
 	}
 	members := make([]string, 0, len(ifc.FabricMembers))
 	for _, m := range ifc.FabricMembers {
 		members = append(members, config.LinuxIfName(m))
 	}
 	sort.Strings(members)
-	return bondSig{
+	sig := bondSig{
 		mode:    mode,
 		mtu:     ifc.MTU,
 		members: strings.Join(members, ","),
 	}
+	if ifc.AggregatedEtherOpts != nil {
+		if (mode == "802.3ad" || mode == "balance-xor") && ifc.AggregatedEtherOpts.MinimumLinks > 0 {
+			sig.minLinks = ifc.AggregatedEtherOpts.MinimumLinks
+		}
+		if mode == "802.3ad" {
+			sig.lacpRate = ifc.AggregatedEtherOpts.EffectiveLACPRate()
+			sig.sysPrio = ifc.AggregatedEtherOpts.EffectiveLACPSystemPriority()
+		}
+	}
+	return sig
 }
 
 // Apply reconciles the Linux bond devices for interfaces with
@@ -166,6 +186,18 @@ func bondSigOf(ifc *config.InterfaceConfig) bondSig {
 // silently suppresses a bond.
 func (b *bondManager) shouldBond(ifc *config.InterfaceConfig) bool {
 	if len(ifc.FabricMembers) == 0 || ifc.LocalFabricMember != "" {
+		return false
+	}
+	if isAEBondInterface(ifc) {
+		if !b.cluster {
+			return true
+		}
+		for _, m := range ifc.FabricMembers {
+			slot := config.InterfaceSlot(m)
+			if slot < 0 || config.SlotToNodeID(slot) == b.clusterNode {
+				return true
+			}
+		}
 		return false
 	}
 	if !b.cluster {
@@ -288,7 +320,12 @@ func (b *bondManager) Apply(interfaces []*config.InterfaceConfig) error {
 						if err := b.reconcileBondMonitor(name, bondLink); err != nil {
 							errs = append(errs, err)
 						}
-						if err := b.ops.LinkSetUp(link); err != nil {
+						if err := b.reconcileAEBondAttrs(name, bondLink, ifcByName[name], sig); err != nil {
+							errs = append(errs, err)
+						}
+						if ifc := ifcByName[name]; ifc != nil && ifc.Disable {
+							_ = b.ops.LinkSetDown(link)
+						} else if err := b.ops.LinkSetUp(link); err != nil {
 							slog.Warn("failed to bring up existing bond", "name", name, "err", err)
 							errs = append(errs, fmt.Errorf("bond %s: bring up existing: %w", name, err))
 						}
@@ -584,7 +621,12 @@ func (b *bondManager) createLocked(name string, ifc *config.InterfaceConfig, sig
 				if err := b.reconcileBondMonitor(name, existingBond); err != nil {
 					errs = append(errs, err)
 				}
-				if err := b.ops.LinkSetUp(existing); err != nil {
+				if err := b.reconcileAEBondAttrs(name, existingBond, ifc, sig); err != nil {
+					errs = append(errs, err)
+				}
+				if ifc != nil && ifc.Disable {
+					_ = b.ops.LinkSetDown(existing)
+				} else if err := b.ops.LinkSetUp(existing); err != nil {
 					slog.Warn("failed to bring up existing bond", "name", name, "err", err)
 					errs = append(errs, fmt.Errorf("bond %s: bring up existing: %w", name, err))
 				}
@@ -615,6 +657,7 @@ func (b *bondManager) createLocked(name string, ifc *config.InterfaceConfig, sig
 	bond := netlink.NewLinkBond(netlink.LinkAttrs{Name: name})
 	bond.Mode = desiredBondKernelMode(sig.mode)
 	bond.Miimon = defaultBondMiimonMS
+	applyLACPBondAttrs(bond, ifc)
 	// Leave bond.ArpInterval at NewLinkBond's unset sentinel (-1) so netlink
 	// omits IFLA_BOND_ARP_INTERVAL: Linux bonding.ko rejects even arp_interval=0
 	// with -EACCES in 802.3ad/tlb/alb modes, and new bonds already default to
@@ -652,7 +695,9 @@ func (b *bondManager) createLocked(name string, ifc *config.InterfaceConfig, sig
 	}
 
 	enslaved, errs := b.enslaveMembers(name, bondLink, ifc.FabricMembers, nil)
-	if err := b.ops.LinkSetUp(bondLink); err != nil {
+	if ifc != nil && ifc.Disable {
+		_ = b.ops.LinkSetDown(bondLink)
+	} else if err := b.ops.LinkSetUp(bondLink); err != nil {
 		slog.Warn("failed to bring up bond", "name", name, "err", err)
 		errs = append(errs, fmt.Errorf("bond %s: bring up: %w", name, err))
 	}
@@ -877,7 +922,9 @@ func membersCoverDesired(ifc *config.InterfaceConfig, observed map[string]bool) 
 // mode change, or an MTU change is NOT a partial completion — it changes the
 // bond identity and takes the delete+recreate path.
 func isPartialCompletion(tracked, want bondSig) bool {
-	if tracked.mode != want.mode || tracked.mtu != want.mtu {
+	if tracked.mode != want.mode || tracked.mtu != want.mtu ||
+		tracked.lacpRate != want.lacpRate || tracked.minLinks != want.minLinks ||
+		tracked.sysPrio != want.sysPrio {
 		return false
 	}
 	if tracked.members == want.members {

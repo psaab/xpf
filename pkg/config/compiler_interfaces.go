@@ -558,15 +558,7 @@ func compileInterfaces(node *Node, ifaces *InterfacesConfig, opts compileOpts, w
 				ifc.AggregatedEtherOpts = opts
 			}
 			for _, lacpNode := range aeoNode.FindChildren("lacp") {
-				if lacpNode.FindChild("active") != nil {
-					opts.LACPActive = true
-				}
-				if lacpNode.FindChild("passive") != nil {
-					opts.LACPPassive = true
-				}
-				for _, periodicNode := range lacpNode.FindChildren("periodic") {
-					opts.LACPPeriodic = nodeVal(periodicNode)
-				}
+				compileLACPOptions(lacpNode, opts, ifName, warnings)
 			}
 			for _, lsNode := range aeoNode.FindChildren("link-speed") {
 				opts.LinkSpeed = nodeVal(lsNode)
