@@ -417,18 +417,39 @@ func TestParseLocalRGWeights_AgainstRealFormatInformation(t *testing.T) {
 // TestLocalRejoinCompleteFromStatus proves the #5138 fix: rejoin is confirmed
 // ONLY when EVERY configured RG (enumerated fail-closed from the status topic)
 // has left the ForceSecondary drain (non-zero weight in the information topic).
-// A configured RG still at weight 0 — or absent from the local information view
-// — must read as NOT rejoined so RejoinAndConfirm cannot advance the orchestrator
-// to drain the peer while that RG has no primary on either node. RED if the
-// per-RG gate is dropped and rejoin confirms on peer-alive/sync alone.
-func TestLocalRejoinCompleteFromStatus(t *testing.T) {
-	// Status enumerates configured RGs 0, 1, 3 (RG>=3 must be honored).
-	status := strings.Join([]string{
+// TestLocalRejoinCompleteFromTextProjection verifies the production text
+// fallback projection (haStateFromText -> localRejoinCompleteFromState) (#20928).
+// A rowless status fixture without per-node rows leaves LocalState UNKNOWN and
+// must be rejected, while a faithful fixture with per-node rows and weight
+// above ArmFloorWeight succeeds; held, missing, or UNKNOWN RG 3 must fail.
+func TestLocalRejoinCompleteFromTextProjection(t *testing.T) {
+	// Rowless status lacks per-node rows; production projection sets LocalState
+	// UNKNOWN so localRejoinCompleteFromState MUST reject it (#20928).
+	rowlessStatus := strings.Join([]string{
 		"Node name: node0",
 		"Redundancy group: 0 , Failover count: 0",
 		"Redundancy group: 1 , Failover count: 0",
 		"Redundancy group: 3 , Failover count: 0",
 	}, "\n")
+
+	// Faithful status includes per-node rows for RGs 0, 1, 3 (RG>=3 honored).
+	faithfulStatus := strings.Join([]string{
+		"Node name: node0",
+		"Redundancy group: 0 , Failover count: 0",
+		"  node0 100 secondary no 0",
+		"  node1 200 primary no 0",
+		"Redundancy group: 1 , Failover count: 0",
+		"  node0 100 secondary no 0",
+		"  node1 200 primary no 0",
+		"Redundancy group: 3 , Failover count: 0",
+		"  node0 100 secondary no 0",
+		"  node1 200 primary no 0",
+	}, "\n")
+
+	// Status where RG 3 has UNKNOWN local state.
+	statusRG3Unknown := strings.ReplaceAll(faithfulStatus,
+		"Redundancy group: 3 , Failover count: 0\n  node0 100 secondary no 0",
+		"Redundancy group: 3 , Failover count: 0\n  node0 100 unknown no 0")
 
 	// FormatInformation grammar: "Redundancy group N:" header + "Weight: W/255".
 	infoAllEligible := strings.Join([]string{
@@ -442,8 +463,7 @@ func TestLocalRejoinCompleteFromStatus(t *testing.T) {
 		"  Local state: Secondary",
 		"  Weight: 255/255 (threshold: 0)",
 	}, "\n")
-	// RG3 still held in the ForceSecondary drain (weight 0) — the exact #5138
-	// scenario the pre-#5044 {0,1,2} guess would have stranded.
+	// RG3 still held in the ForceSecondary drain (weight 0).
 	infoRG3Held := strings.ReplaceAll(infoAllEligible,
 		"Redundancy group 3:\n  Local state: Secondary\n  Weight: 255/255 (threshold: 0)",
 		"Redundancy group 3:\n  Local state: Secondary\n  Weight: 0/255 (threshold: 0)")
@@ -455,25 +475,28 @@ func TestLocalRejoinCompleteFromStatus(t *testing.T) {
 		"  Weight: 255/255 (threshold: 0)",
 	}, "\n")
 
-	if ok, err := localRejoinCompleteFromStatus(status, nil, infoAllEligible, nil); err != nil || !ok {
-		t.Fatalf("all RGs weight>0: got ok=%v err=%v, want ok=true err=nil", ok, err)
+	eval := func(info, status string) (bool, error) {
+		st, err := haStateFromText(info, status)
+		return localRejoinCompleteFromState(st, err)
 	}
-	if ok, err := localRejoinCompleteFromStatus(status, nil, infoRG3Held, nil); err != nil || ok {
-		t.Fatalf("RG3 held at weight 0: got ok=%v err=%v, want ok=false err=nil "+
-			"(rejoin must NOT confirm while a configured RG is still drained)", ok, err)
+
+	if ok, err := eval(infoAllEligible, rowlessStatus); err != nil || ok {
+		t.Fatalf("rowless status (missing local-node rows): got ok=%v err=%v, want ok=false err=nil", ok, err)
 	}
-	if ok, err := localRejoinCompleteFromStatus(status, nil, infoRG3Missing, nil); err != nil || ok {
-		t.Fatalf("RG3 missing from information: got ok=%v err=%v, want ok=false err=nil "+
-			"(cannot confirm eligibility for an unrendered RG — fail closed)", ok, err)
+	if ok, err := eval(infoAllEligible, faithfulStatus); err != nil || !ok {
+		t.Fatalf("faithful all-eligible RGs: got ok=%v err=%v, want ok=true err=nil", ok, err)
 	}
-	// A status-enumeration failure fails closed with an error (propagated so the
-	// deadline miss surfaces WHY), never a guessed RG set.
-	if ok, err := localRejoinCompleteFromStatus("", errors.New("gRPC unavailable"), infoAllEligible, nil); err == nil || ok {
-		t.Fatalf("status error: got ok=%v err=%v, want ok=false err!=nil", ok, err)
+	if ok, err := eval(infoRG3Held, faithfulStatus); err != nil || ok {
+		t.Fatalf("RG3 held at weight 0: got ok=%v err=%v, want ok=false err=nil", ok, err)
 	}
-	// An information-fetch failure likewise fails closed.
-	if ok, err := localRejoinCompleteFromStatus(status, nil, "", errors.New("gRPC unavailable")); err == nil || ok {
-		t.Fatalf("information error: got ok=%v err=%v, want ok=false err!=nil", ok, err)
+	if ok, err := eval(infoRG3Missing, faithfulStatus); err != nil || ok {
+		t.Fatalf("RG3 missing from information: got ok=%v err=%v, want ok=false err=nil", ok, err)
+	}
+	if ok, err := eval(infoAllEligible, statusRG3Unknown); err != nil || ok {
+		t.Fatalf("RG3 local state UNKNOWN: got ok=%v err=%v, want ok=false err=nil", ok, err)
+	}
+	if ok, err := localRejoinCompleteFromState(nil, errors.New("gRPC unavailable")); err == nil || ok {
+		t.Fatalf("state fetch error: got ok=%v err=%v, want ok=false err!=nil", ok, err)
 	}
 }
 

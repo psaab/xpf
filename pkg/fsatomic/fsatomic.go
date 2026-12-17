@@ -325,10 +325,15 @@ func RemoveDurable(path string) (existed bool, err error) {
 }
 
 var (
-	pendingMkdirSyncMu  sync.Mutex
-	pendingMkdirSync    = map[string]uint64{}
-	pendingMkdirSyncSeq atomic.Uint64
-	hasPendingMkdirSync atomic.Bool
+	pendingMkdirSyncMu     sync.Mutex
+	pendingMkdirSync       = map[string]uint64{}
+	pendingMkdirKeys       []string
+	pendingMkdirKeyIdx     = map[string]int{}
+	pendingMkdirEvictCur   int
+	pendingMkdirSyncSeq    atomic.Uint64
+	hasPendingMkdirSync    atomic.Bool
+	pendingMkdirEvictBatch = 4
+	pendingMkdirStat       = os.Stat
 )
 
 // canonicalizeDirPath normalizes dir outside pendingMkdirSyncMu by resolving
@@ -413,24 +418,47 @@ func isSameOrDescendant(anchor, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func recordPendingMkdirSync(dirs []string) uint64 {
+// deletePendingMkdirKeyLocked removes key from pendingMkdirSync and the O(1)
+// round-robin eviction key index (#20898). Caller must hold pendingMkdirSyncMu.
+func deletePendingMkdirKeyLocked(key string) {
+	delete(pendingMkdirSync, key)
+	if idx, ok := pendingMkdirKeyIdx[key]; ok {
+		last := len(pendingMkdirKeys) - 1
+		if idx != last {
+			moved := pendingMkdirKeys[last]
+			pendingMkdirKeys[idx] = moved
+			pendingMkdirKeyIdx[moved] = idx
+		}
+		pendingMkdirKeys = pendingMkdirKeys[:last]
+		delete(pendingMkdirKeyIdx, key)
+	}
+}
+
+func recordPendingMkdirSync(dirs []string) (uint64, map[string]bool) {
 	if len(dirs) == 0 {
-		return pendingMkdirSyncSeq.Load()
+		return pendingMkdirSyncSeq.Load(), nil
 	}
 	keys := make([]string, len(dirs))
 	for i, d := range dirs {
 		keys[i] = canonicalizeDirPath(d)
 	}
+	prior := make(map[string]bool, len(keys))
 	pendingMkdirSyncMu.Lock()
 	seq := pendingMkdirSyncSeq.Add(1)
 	for _, k := range keys {
+		if _, existed := pendingMkdirSync[k]; existed {
+			prior[k] = true
+		} else {
+			pendingMkdirKeyIdx[k] = len(pendingMkdirKeys)
+			pendingMkdirKeys = append(pendingMkdirKeys, k)
+		}
 		if pendingMkdirSync[k] < seq {
 			pendingMkdirSync[k] = seq
 		}
 	}
 	hasPendingMkdirSync.Store(true)
 	pendingMkdirSyncMu.Unlock()
-	return seq
+	return seq, prior
 }
 
 func clearPendingMkdirSyncIfOlder(dir string, maxSeq uint64) {
@@ -440,12 +468,16 @@ func clearPendingMkdirSyncIfOlder(dir string, maxSeq uint64) {
 	key := canonicalizeDirPath(dir)
 	pendingMkdirSyncMu.Lock()
 	if recorded, ok := pendingMkdirSync[key]; ok && recorded <= maxSeq {
-		delete(pendingMkdirSync, key)
+		deletePendingMkdirKeyLocked(key)
 		hasPendingMkdirSync.Store(len(pendingMkdirSync) > 0)
 	}
 	pendingMkdirSyncMu.Unlock()
 }
 
+// evictMissingPendingMkdirSyncs probes a bounded round-robin batch of pending
+// sync paths so an unrelated healthy existing-directory call does O(1) work
+// regardless of how many live sync-failed paths are retained, while deleted
+// stale entries are still deterministically evicted (#20898).
 func evictMissingPendingMkdirSyncs() {
 	if !hasPendingMkdirSync.Load() {
 		return
@@ -454,16 +486,34 @@ func evictMissingPendingMkdirSyncs() {
 		key string
 		seq uint64
 	}
-	pendingMkdirSyncMu.Lock()
-	snap := make([]entry, 0, len(pendingMkdirSync))
-	for k, seq := range pendingMkdirSync {
-		snap = append(snap, entry{key: k, seq: seq})
+	batch := pendingMkdirEvictBatch
+	if batch <= 0 {
+		batch = 4
 	}
+	pendingMkdirSyncMu.Lock()
+	n := len(pendingMkdirKeys)
+	if n == 0 {
+		hasPendingMkdirSync.Store(false)
+		pendingMkdirSyncMu.Unlock()
+		return
+	}
+	if batch > n {
+		batch = n
+	}
+	if pendingMkdirEvictCur >= n {
+		pendingMkdirEvictCur = 0
+	}
+	snap := make([]entry, 0, batch)
+	for i := 0; i < batch; i++ {
+		k := pendingMkdirKeys[(pendingMkdirEvictCur+i)%n]
+		snap = append(snap, entry{key: k, seq: pendingMkdirSync[k]})
+	}
+	pendingMkdirEvictCur = (pendingMkdirEvictCur + batch) % n
 	pendingMkdirSyncMu.Unlock()
 
 	var missing []entry
 	for _, e := range snap {
-		if _, err := os.Stat(e.key); os.IsNotExist(err) {
+		if _, err := pendingMkdirStat(e.key); os.IsNotExist(err) {
 			missing = append(missing, e)
 		}
 	}
@@ -473,14 +523,18 @@ func evictMissingPendingMkdirSyncs() {
 	pendingMkdirSyncMu.Lock()
 	for _, e := range missing {
 		if curSeq, ok := pendingMkdirSync[e.key]; ok && curSeq == e.seq {
-			delete(pendingMkdirSync, e.key)
+			deletePendingMkdirKeyLocked(e.key)
 		}
 	}
 	hasPendingMkdirSync.Store(len(pendingMkdirSync) > 0)
 	pendingMkdirSyncMu.Unlock()
 }
 
-func reconcileFailedMkdirPending(created []string, parent string, preSeq uint64) {
+// reconcileFailedMkdirPending drops only debt newly introduced by this failed
+// mkdir attempt: any path that already carried pending sync debt before this
+// call (prior[key]) is preserved so an unsuccessful sibling mkdir cannot cancel
+// an earlier unsynced directory entry (#20600).
+func reconcileFailedMkdirPending(created []string, parent string, preSeq uint64, prior map[string]bool) {
 	if len(created) == 0 {
 		return
 	}
@@ -489,10 +543,12 @@ func reconcileFailedMkdirPending(created []string, parent string, preSeq uint64)
 		if _, err := os.Stat(c); err == nil {
 			anyCreated = true
 		} else if os.IsNotExist(err) {
-			clearPendingMkdirSyncIfOlder(c, preSeq)
+			if !prior[canonicalizeDirPath(c)] {
+				clearPendingMkdirSyncIfOlder(c, preSeq)
+			}
 		}
 	}
-	if !anyCreated {
+	if !anyCreated && !prior[canonicalizeDirPath(parent)] {
 		clearPendingMkdirSyncIfOlder(parent, preSeq)
 	}
 }
@@ -500,6 +556,9 @@ func reconcileFailedMkdirPending(created []string, parent string, preSeq uint64)
 func resetPendingMkdirSync() {
 	pendingMkdirSyncMu.Lock()
 	clear(pendingMkdirSync)
+	pendingMkdirKeys = nil
+	clear(pendingMkdirKeyIdx)
+	pendingMkdirEvictCur = 0
 	hasPendingMkdirSync.Store(false)
 	pendingMkdirSyncMu.Unlock()
 }
@@ -617,20 +676,22 @@ func MkdirAllDurable(dir string, perm os.FileMode) error {
 		p = parent
 	}
 	var (
-		preDebt []string
-		preSeq  uint64
+		preDebt  []string
+		preSeq   uint64
+		prePrior map[string]bool
 	)
 	if len(created) > 0 {
 		preDebt = make([]string, 0, len(created)+1)
 		preDebt = append(preDebt, created...)
 		preDebt = append(preDebt, p)
-		preSeq = recordPendingMkdirSync(preDebt)
+		preSeq, prePrior = recordPendingMkdirSync(preDebt)
 	}
 	if err := mkdirAll(dir, perm); err != nil {
 		// Reconcile pre-recorded debt: drop levels that still do not exist
-		// (and p if nothing was created), while retaining any shallow levels
-		// created before mkdirAll failed plus p (#19944).
-		reconcileFailedMkdirPending(created, p, preSeq)
+		// (and p if nothing was created and p had no prior debt), while
+		// retaining any shallow levels created before mkdirAll failed plus any
+		// pre-existing unpaid debt (#19944, #20600).
+		reconcileFailedMkdirPending(created, p, preSeq, prePrior)
 		return err
 	}
 	if len(created) == 0 {
@@ -711,18 +772,19 @@ func MkdirAllDurableFrom(durableAncestor, dir string, perm os.FileMode) error {
 		preParent = next
 	}
 	var (
-		preDebt []string
-		preSeq  uint64
+		preDebt  []string
+		preSeq   uint64
+		prePrior map[string]bool
 	)
 	if len(created) > 0 {
 		preDebt = make([]string, 0, len(created)+1)
 		preDebt = append(preDebt, created...)
 		preDebt = append(preDebt, preParent)
-		preSeq = recordPendingMkdirSync(preDebt)
+		preSeq, prePrior = recordPendingMkdirSync(preDebt)
 	}
 
 	if err := mkdirAll(resolvedDir, perm); err != nil {
-		reconcileFailedMkdirPending(created, preParent, preSeq)
+		reconcileFailedMkdirPending(created, preParent, preSeq, prePrior)
 		return err
 	}
 	if len(preDebt) > 0 {

@@ -566,24 +566,6 @@ func parseRGIDs(s string) []int {
 	return out
 }
 
-func localRejoinCompleteFromStatus(s string, statusErr error, info string, infoErr error) (bool, error) {
-	rgs, err := configuredRGsFromStatus(s, statusErr)
-	if err != nil {
-		return false, err
-	}
-	if infoErr != nil {
-		return false, fmt.Errorf("read cluster information for per-RG rejoin: %w", infoErr)
-	}
-	weights := parseLocalRGWeights(info)
-	for _, rg := range rgs {
-		w, ok := weights[rg]
-		if !ok || w <= 0 {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
 func parseLocalRGWeights(info string) map[int]int {
 	out := map[int]int{}
 	cur := -1

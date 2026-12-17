@@ -1,12 +1,12 @@
 package upgrade
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -34,10 +34,61 @@ import (
 //     xpf-kernel-promote maps it to exit 0 (NO OnFailure reboot), and the
 //     prune-owed sidecar stays intact for retry on the next ordinary boot.
 var (
-	kernelAptPurgeTimeout = 55 * time.Second
-	kernelAptPurgeGrace   = 10 * time.Second
-	kernelAptGetBin       = "apt-get"
+	kernelAptPurgeTimeout     = 55 * time.Second
+	kernelAptPurgeGrace       = 10 * time.Second
+	kernelAptGetBin           = "apt-get"
+	kernelAptPurgeOutputLimit = 64 * 1024
 )
+
+// boundedTailBuffer drains unbounded child stdout/stderr streams while keeping
+// at most limit trailing bytes and counting omitted prefix bytes (#20926).
+type boundedTailBuffer struct {
+	mu      sync.Mutex
+	limit   int
+	buf     []byte
+	omitted int64
+}
+
+func newBoundedTailBuffer(limit int) *boundedTailBuffer {
+	if limit <= 0 {
+		limit = 64 * 1024
+	}
+	return &boundedTailBuffer{limit: limit}
+}
+
+func (b *boundedTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(p)
+	if n == 0 {
+		return 0, nil
+	}
+	if n >= b.limit {
+		b.omitted += int64(len(b.buf) + (n - b.limit))
+		b.buf = append(b.buf[:0], p[n-b.limit:]...)
+		return n, nil
+	}
+	if excess := len(b.buf) + n - b.limit; excess > 0 {
+		b.omitted += int64(excess)
+		copy(b.buf, b.buf[excess:])
+		b.buf = b.buf[:len(b.buf)-excess]
+	}
+	b.buf = append(b.buf, p...)
+	return n, nil
+}
+
+func (b *boundedTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	tail := strings.TrimSpace(string(b.buf))
+	if b.omitted == 0 {
+		return tail
+	}
+	if tail == "" {
+		return fmt.Sprintf("... (%d bytes omitted)", b.omitted)
+	}
+	return fmt.Sprintf("... (%d bytes omitted) ...\n%s", b.omitted, tail)
+}
 
 func (s *realKernelSystem) pkgInstalledCtx(ctx context.Context, pkg string) (bool, error) {
 	if s.pkgInstalledFn != nil {
@@ -72,9 +123,9 @@ func captureCmdContext(ctx context.Context, name string, args ...string) (string
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	out := newBoundedTailBuffer(kernelAptPurgeOutputLimit)
+	cmd.Stdout = out
+	cmd.Stderr = out
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("%s %s: timed out: %w (command error: %v, output: %s)",
@@ -102,9 +153,9 @@ func aptGetWithContext(ctx context.Context, grace time.Duration, args ...string)
 	cmd := exec.Command(kernelAptGetBin, args...)
 	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	out := newBoundedTailBuffer(kernelAptPurgeOutputLimit)
+	cmd.Stdout = out
+	cmd.Stderr = out
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("apt-get %s: %w", strings.Join(args, " "), err)
 	}

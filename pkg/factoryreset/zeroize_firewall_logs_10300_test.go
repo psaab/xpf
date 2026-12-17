@@ -170,9 +170,22 @@ func TestInterruptedZeroizeRemainsFailClosedAndReplaysInventory10742(t *testing.
 	varLog := filepath.Join(root, "var", "log")
 	mustWriteFile(t, filepath.Join(varLog, "trace-10742.log"), []byte("trace"))
 	mustWriteFile(t, filepath.Join(varLog, "syslog-10742.log"), []byte("syslog"))
+	// #20914: include two persistent Tailscale state directories plus one
+	// unrelated directory so interrupted-reset replay verifies the persisted
+	// TailscaleStateDirs JSON field after config and caller inventory are gone.
+	tsDirA := filepath.Join(root, "var", "lib", "ts-replay-a")
+	tsDirB := filepath.Join(root, "var", "lib", "ts-replay-b")
+	tsUnrelated := filepath.Join(root, "var", "lib", "ts-unrelated")
+	tsIDA := filepath.Join(tsDirA, "node-identity.json")
+	tsIDB := filepath.Join(tsDirB, "node-identity.json")
+	tsUnrelatedID := filepath.Join(tsUnrelated, "node-identity.json")
+	mustWriteFile(t, tsIDA, []byte(`{"machine_priv_hex":"aa"}`))
+	mustWriteFile(t, tsIDB, []byte(`{"machine_priv_hex":"bb"}`))
+	mustWriteFile(t, tsUnrelatedID, []byte(`{"machine_priv_hex":"cc"}`))
 	inventory := ZeroizeLogInventory{
-		TraceFile:   "trace-10742.log",
-		SyslogFiles: []string{"syslog-10742.log"},
+		TraceFile:          "trace-10742.log",
+		SyslogFiles:        []string{"syslog-10742.log"},
+		TailscaleStateDirs: []string{tsDirA, tsDirB},
 	}
 	customArchive := filepath.Join(root, "custom-archive")
 	archiveSecret := filepath.Join(customArchive, "config.conf")
@@ -234,6 +247,9 @@ func TestInterruptedZeroizeRemainsFailClosedAndReplaysInventory10742(t *testing.
 	}
 	assertAbsent(t, filepath.Join(varLog, "trace-10742.log"))
 	assertAbsent(t, filepath.Join(varLog, "syslog-10742.log"))
+	assertAbsent(t, tsIDA)
+	assertAbsent(t, tsIDB)
+	assertPresent(t, tsUnrelatedID)
 
 	// A fresh Store.Load must refuse the apparent empty/factory state instead
 	// of permitting day-0 import or normal takeover.
@@ -249,9 +265,12 @@ func TestInterruptedZeroizeRemainsFailClosedAndReplaysInventory10742(t *testing.
 
 	// The retry deliberately supplies the empty values a post-wipe Store would
 	// have. The pending record must restore the original archive path and log
-	// inventory; the custom archive remains an explicit incomplete-reset error.
+	// inventory (including TailscaleStateDirs, #20914); the custom archive
+	// remains an explicit incomplete-reset error.
 	mustWriteFile(t, filepath.Join(varLog, "trace-10742.log"), []byte("late trace generation"))
 	mustWriteFile(t, filepath.Join(varLog, "syslog-10742.log"), []byte("late syslog generation"))
+	mustWriteFile(t, tsIDA, []byte(`{"machine_priv_hex":"replanted-a"}`))
+	mustWriteFile(t, tsIDB, []byte(`{"machine_priv_hex":"replanted-b"}`))
 	retryErr := performWipeWithLogInventory(configDir, "xpf.conf", "", ZeroizeLogInventory{}, wipeComplete)
 	var archiveSkipped *configstore.ArchiveDirSkippedError
 	if !errors.As(retryErr, &archiveSkipped) {
@@ -262,6 +281,9 @@ func TestInterruptedZeroizeRemainsFailClosedAndReplaysInventory10742(t *testing.
 	}
 	assertAbsent(t, filepath.Join(varLog, "trace-10742.log"))
 	assertAbsent(t, filepath.Join(varLog, "syslog-10742.log"))
+	assertAbsent(t, tsIDA)
+	assertAbsent(t, tsIDB)
+	assertPresent(t, tsUnrelatedID)
 	assertPresent(t, archiveSecret)
 	if _, err := os.Stat(loaderMarker); err != nil {
 		t.Fatalf("incomplete retry removed loader marker: %v", err)

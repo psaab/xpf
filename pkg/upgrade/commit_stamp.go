@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -126,6 +127,17 @@ const (
 	// private .predbak-* tree (with recovery.json) is intentionally kept on
 	// disk for recovery and must not be deleted by the scoped finalizer (#19839).
 	predecessorBackupRetained
+	// predecessorBackupRemovedSyncPending means the canonical restore succeeded
+	// and the private .predbak-* directory was already removed from disk, but
+	// the parent-directory fsync failed (#20806). The directory is gone, so
+	// callers must NOT report it as a retained recovery copy.
+	predecessorBackupRemovedSyncPending
+	// predecessorBackupManualOnly means a compensating restore failed AND
+	// durable recovery.json matching the backup's current state is unavailable
+	// (#20601). Any stale/mismatched recovery.json is removed so
+	// RestoreRetainedPredecessorBackup fails closed, while the raw dbsnap copy
+	// stays on disk for manual inspection.
+	predecessorBackupManualOnly
 )
 
 const (
@@ -179,12 +191,16 @@ type predecessorStampBackup struct {
 // Test seams for deterministic predecessor snapshot backup/stash/restore/cleanup
 // fault injection (#17817, #19838, #19839, #19840). Production never mutates these.
 var (
-	backupSnapshotCopyTree     = copyTree
-	stashSnapshotCopyTree      = copyTree
-	restoreSnapshotCopyTree    = copyTree
-	replaceSnapshotSyncDir     func(string) error
-	renameSnapshotDir          = os.Rename
-	removePredecessorBackupDir = os.RemoveAll
+	backupSnapshotCopyTree           = copyTree
+	stashSnapshotCopyTree            = copyTree
+	restoreSnapshotCopyTree          = copyTree
+	replaceSnapshotSyncDir           func(string) error
+	renameSnapshotDir                = os.Rename
+	removePredecessorBackupDir       = os.RemoveAll
+	removeConfigDBSnapshotDir        = os.RemoveAll
+	writePredecessorRecoveryMetaFile = func(path string, data []byte, perm os.FileMode) error {
+		return fsatomic.WriteFileDurable(path, data, perm)
+	}
 )
 
 // backupCommittedPredecessor preserves the committed stamp bytes and the
@@ -230,6 +246,14 @@ func (r *Runner) backupCommittedPredecessor(j *Journal, target string) (*predece
 		}
 		return nil, fmt.Errorf("copy committed snapshot backup: %w", err)
 	}
+	// Persist initial minimal retry identity inside the private backup tree
+	// BEFORE returning so a later common-mode storage fault during restore
+	// cannot leave an un-retryable retained backup (#20601).
+	if err := r.writePredecessorRecoveryMetadata(b, snap, nil); err != nil {
+		_ = os.RemoveAll(tmp)
+		_ = partialSweepSyncDir(r.cfg.VersionsDir)
+		return nil, fmt.Errorf("persist committed snapshot recovery metadata %s: %w", tmp, err)
+	}
 	// Durably link both dbsnap inside .predbak-* and .predbak-* itself inside
 	// VersionsDir so a later retained recovery copy survives power loss (#19839).
 	if err := fsatomic.SyncDir(tmp); err != nil {
@@ -259,7 +283,7 @@ func (r *Runner) discardPredecessorBackupErr(b *predecessorStampBackup) error {
 	if b == nil {
 		return nil
 	}
-	if b.outcome == predecessorBackupRetained {
+	if b.outcome == predecessorBackupRetained || b.outcome == predecessorBackupManualOnly {
 		return nil
 	}
 	if b.backupDir == "" {
@@ -271,12 +295,16 @@ func (r *Runner) discardPredecessorBackupErr(b *predecessorStampBackup) error {
 		r.logf("upgrade: WARN cleanup of predecessor backup %s failed (path retained on disk): %v", dir, err)
 		return fmt.Errorf("remove predecessor backup %s: %w", dir, err)
 	}
+	// Directory is removed from the live namespace; clear backupDir before the
+	// parent fsync so a sync failure never reports a removed directory as a
+	// retained recovery copy (#20806).
+	b.backupDir = ""
+	b.dbsnapDir = ""
 	if serr := partialSweepSyncDir(r.cfg.VersionsDir); serr != nil {
+		b.outcome = predecessorBackupRemovedSyncPending
 		r.logf("upgrade: WARN fsync versions dir after predecessor backup discard (%s): %v", dir, serr)
 		return fmt.Errorf("fsync versions dir after removing predecessor backup %s: %w", dir, serr)
 	}
-	b.backupDir = ""
-	b.dbsnapDir = ""
 	b.outcome = predecessorBackupDisposed
 	return nil
 }
@@ -284,7 +312,7 @@ func (r *Runner) discardPredecessorBackupErr(b *predecessorStampBackup) error {
 // closePredecessorBackup is the single invocation-scoped finalizer for a
 // predecessorStampBackup acquired by Run (#19840). Every Run exit passes
 // through it:
-//   - restored / disposed: already handled; no-op
+//   - restored / disposed / removed-sync-pending: already handled; no-op
 //   - retained: compensating restore failed; keep the named private recovery
 //     tree intact on disk (#19839)
 //   - active (default, including ordinary journal-save error exits): dispose
@@ -294,7 +322,7 @@ func (r *Runner) closePredecessorBackup(b *predecessorStampBackup) {
 		return
 	}
 	switch b.outcome {
-	case predecessorBackupRestored, predecessorBackupDisposed:
+	case predecessorBackupRestored, predecessorBackupDisposed, predecessorBackupRemovedSyncPending:
 		return
 	case predecessorBackupRetained:
 		if b.backupDir != "" {
@@ -482,19 +510,23 @@ func (r *Runner) applySnapshotStash(b *predecessorStampBackup, snapDir string) e
 	return nil
 }
 
-// writePredecessorRecoveryMetadata records recovery.json inside a retained
-// .predbak-* directory so a later retry (even after Run exits) can restore the
-// exact predecessor snapshot and stamp (#19839).
-func (r *Runner) writePredecessorRecoveryMetadata(b *predecessorStampBackup, snapPath string, cause error) {
+// writePredecessorRecoveryMetadata records recovery.json inside a .predbak-*
+// directory so a later retry (even after Run exits) can restore the exact
+// predecessor snapshot and stamp (#19839, #20601).
+func (r *Runner) writePredecessorRecoveryMetadata(b *predecessorStampBackup, snapPath string, cause error) error {
 	if b == nil || b.backupDir == "" {
-		return
+		return nil
+	}
+	failureMsg := ""
+	if cause != nil {
+		failureMsg = cause.Error()
 	}
 	rec := predecessorBackupRecovery{
 		Version:              b.version,
 		TargetSnapshotPath:   snapPath,
 		SourceSnapshotDir:    filepath.Join(b.backupDir, "dbsnap"),
 		DemotedByReplacement: b.demotedByReplacement,
-		Failure:              cause.Error(),
+		Failure:              failureMsg,
 		RetainedAtUnixNano:   r.cfg.Sys.Now().UnixNano(),
 	}
 	if !b.demotedByReplacement && len(b.stampData) > 0 {
@@ -503,17 +535,64 @@ func (r *Runner) writePredecessorRecoveryMetadata(b *predecessorStampBackup, sna
 	data, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		r.logf("upgrade: WARN marshal predecessor recovery metadata for %s: %v", b.backupDir, err)
-		return
+		return fmt.Errorf("marshal predecessor recovery metadata: %w", err)
 	}
 	data = append(data, '\n')
 	metaPath := filepath.Join(b.backupDir, predecessorBackupRecoveryFile)
-	if err := fsatomic.WriteFileDurable(metaPath, data, 0o644); err != nil {
+	if err := writePredecessorRecoveryMetaFile(metaPath, data, 0o644); err != nil {
 		r.logf("upgrade: WARN persist predecessor recovery metadata %s: %v", metaPath, err)
-		return
+		return fmt.Errorf("persist predecessor recovery metadata %s: %w", metaPath, err)
 	}
 	if serr := fsatomic.SyncDir(r.cfg.VersionsDir); serr != nil {
 		r.logf("upgrade: WARN fsync versions dir after persisting predecessor recovery metadata %s: %v", metaPath, serr)
 	}
+	return nil
+}
+
+// markPredecessorDemoted durably records that COPY replaced the predecessor
+// with different or unverifiable bytes so a retained recovery.json can NEVER
+// resurrect the old committed stamp onto replacement binaries (#12177, #20601).
+// Must be called BEFORE replacing the version directory; returns an error if
+// the durable metadata update fails so callers fail closed.
+func (r *Runner) markPredecessorDemoted(b *predecessorStampBackup) error {
+	if b == nil {
+		return nil
+	}
+	b.demotedByReplacement = true
+	b.stampData = nil
+	if b.backupDir == "" {
+		return nil
+	}
+	snap := filepath.Join(r.cfg.VersionsDir, "."+b.version+".dbsnap")
+	if err := r.writePredecessorRecoveryMetadata(b, snap, nil); err != nil {
+		return fmt.Errorf("update predecessor recovery metadata for demoted %s: %w", b.version, err)
+	}
+	return nil
+}
+
+// hasUsablePredecessorRecoveryMetadata checks whether backupDir already holds
+// a readable recovery.json matching b's version, target snapshot path, demotion
+// state, and expected stamp bytes (#20601).
+func hasUsablePredecessorRecoveryMetadata(b *predecessorStampBackup, snapPath string) bool {
+	if b == nil || b.backupDir == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(b.backupDir, predecessorBackupRecoveryFile))
+	if err != nil {
+		return false
+	}
+	var rec predecessorBackupRecovery
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return false
+	}
+	if rec.Version != b.version || rec.TargetSnapshotPath != snapPath || rec.DemotedByReplacement != b.demotedByReplacement {
+		return false
+	}
+	var wantStamp []byte
+	if !b.demotedByReplacement && len(b.stampData) > 0 {
+		wantStamp = b.stampData
+	}
+	return bytes.Equal(rec.StampData, wantStamp)
 }
 
 // restoreCommittedPredecessorBackup restores the backed-up committed stamp
@@ -587,8 +666,22 @@ func (r *Runner) restoreCommittedPredecessorBackup(b *predecessorStampBackup) er
 	if len(restoreErrs) > 0 {
 		restoreErr := errors.Join(restoreErrs...)
 		if b.backupDir != "" {
+			if metaErr := r.writePredecessorRecoveryMetadata(b, snap, restoreErr); metaErr != nil && !hasUsablePredecessorRecoveryMetadata(b, snap) {
+				// Best-effort remove any stale/mismatched recovery.json so
+				// RestoreRetainedPredecessorBackup fails closed instead of
+				// resurrecting stale committed metadata (#20601).
+				metaPath := filepath.Join(b.backupDir, predecessorBackupRecoveryFile)
+				if rmErr := os.Remove(metaPath); rmErr != nil && !os.IsNotExist(rmErr) {
+					r.logf("upgrade: WARN remove stale predecessor recovery metadata %s failed: %v", metaPath, rmErr)
+				} else if rmErr == nil {
+					_ = fsatomic.SyncDir(b.backupDir)
+				}
+				b.outcome = predecessorBackupManualOnly
+				r.logf("upgrade: WARN restore committed predecessor %s failed (%v) and recovery metadata unavailable (%v); manual-only recovery at %s",
+					b.version, restoreErr, metaErr, b.backupDir)
+				return fmt.Errorf("%w; manual-only recovery required at %s (recovery metadata unavailable: %w)", restoreErr, b.backupDir, metaErr)
+			}
 			b.outcome = predecessorBackupRetained
-			r.writePredecessorRecoveryMetadata(b, snap, restoreErr)
 			r.logf("upgrade: WARN restore committed predecessor %s failed (%v); retaining private recovery backup at %s",
 				b.version, restoreErr, b.backupDir)
 		} else {
@@ -691,14 +784,23 @@ func (r *Runner) abandonRetainedPredecessorBackup(backupDir string) error {
 
 // wrapPredecessorRestoreError preserves both the primary cut error and the
 // compensating restore failure via %w while naming the retained recovery path
-// (#19839). When restoreErr is nil, primary is returned verbatim.
+// only when the private copy was genuinely retained for recovery (#19839, #20806).
+// When restoreErr is nil, primary is returned verbatim.
 func wrapPredecessorRestoreError(primary error, b *predecessorStampBackup, restoreErr error) error {
 	if restoreErr == nil {
 		return primary
 	}
-	if b != nil && b.backupDir != "" {
+	if b != nil && b.outcome == predecessorBackupRetained && b.backupDir != "" {
 		return fmt.Errorf("%w; predecessor backup restore failed (recovery copy retained at %s): %w",
 			primary, b.backupDir, restoreErr)
+	}
+	if b != nil && b.outcome == predecessorBackupManualOnly && b.backupDir != "" {
+		return fmt.Errorf("%w; predecessor backup restore failed (manual-only recovery required at %s): %w",
+			primary, b.backupDir, restoreErr)
+	}
+	if b != nil && b.outcome == predecessorBackupRemovedSyncPending {
+		return fmt.Errorf("%w; predecessor backup cleanup durability unverified after restore: %w",
+			primary, restoreErr)
 	}
 	return fmt.Errorf("%w; predecessor backup restore failed: %w", primary, restoreErr)
 }

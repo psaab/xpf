@@ -1803,8 +1803,17 @@ func (r *Runner) snapshotConfigDB(j *Journal, predecessorBackups ...*predecessor
 		j.DBSnapshotPath = snapDir
 	} else {
 		// A DB that is absent NOW must not leave a stale snapshot behind: it
-		// would be restored over a deliberately-empty config root.
-		_ = os.RemoveAll(snapDir)
+		// would be restored over a deliberately-empty config root (#20816).
+		if _, lerr := os.Lstat(snapDir); lerr == nil {
+			if rerr := removeConfigDBSnapshotDir(snapDir); rerr != nil {
+				return fmt.Errorf("remove stale config DB snapshot %s: %w", snapDir, rerr)
+			}
+			if serr := partialSweepSyncDir(r.cfg.VersionsDir); serr != nil {
+				return fmt.Errorf("fsync versions dir after removing stale config DB snapshot %s: %w", snapDir, serr)
+			}
+		} else if !os.IsNotExist(lerr) {
+			return fmt.Errorf("stat stale config DB snapshot %s: %w", snapDir, lerr)
+		}
 		r.logf("upgrade: no config DB at %s; skipping DB snapshot", r.cfg.ConfigDBDir)
 	}
 
@@ -1970,7 +1979,9 @@ func (r *Runner) copyStaged(j *Journal, predecessorBackups ...*predecessorStampB
 				}
 				preservedPredecessorStamp = nil
 				if b := firstPredecessorBackup(predecessorBackups); b != nil {
-					b.demotedByReplacement = true
+					if err := r.markPredecessorDemoted(b); err != nil {
+						return fmt.Errorf("demote predecessor recovery metadata %s before replace: %w", ver, err)
+					}
 				}
 			}
 		}

@@ -120,6 +120,9 @@ func HelperHealthProbe(deps HelperHealthDeps) func(expectVersion string, deadlin
 		for {
 			res := checkHelperReady(ctx, deps, unitActive, statusTimeout, expectVersion, wantDir)
 			if res == nil {
+				if cause := helperReadyDeadlineExceeded(ctx); cause != nil {
+					return deadlineGateErr(expectVersion, deadline, last, cause)
+				}
 				return nil
 			}
 			// Keep the most-informative GENUINE readiness failure as `last`. A
@@ -157,6 +160,18 @@ func deadlineGateErr(expectVersion string, deadline time.Duration, last, cause e
 	return fmt.Errorf("post-cut dataplane readiness gate for target %s did not pass within %s "+
 		"(helper not confirmed armed+forwarding on the target version; last: %v): %w",
 		expectVersion, deadline, last, cause)
+}
+
+// helperReadyDeadlineExceeded reports ctx.Err() or context.DeadlineExceeded
+// when ctx has expired or its deadline has elapsed (#20755).
+func helperReadyDeadlineExceeded(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 0 {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // boundByDeadline returns min(timeout, time-remaining-to-ctx-deadline) (#5808).
@@ -220,6 +235,9 @@ func checkHelperReady(ctx context.Context, deps HelperHealthDeps, unitActive fun
 	if err != nil {
 		return fmt.Errorf("helper control-socket status query failed: %w", err)
 	}
+	if cause := helperReadyDeadlineExceeded(ctx); cause != nil {
+		return fmt.Errorf("helper control-socket status query completed after deadline: %w", cause)
+	}
 	if !enabled || !armed {
 		return fmt.Errorf("helper not forwarding (enabled=%v forwarding_armed=%v)", enabled, armed)
 	}
@@ -233,6 +251,9 @@ func checkHelperReady(ctx context.Context, deps HelperHealthDeps, unitActive fun
 	exe, err := deps.HelperExe(pid)
 	if err != nil {
 		return fmt.Errorf("resolve armed helper (pid %d) executable: %w", pid, err)
+	}
+	if cause := helperReadyDeadlineExceeded(ctx); cause != nil {
+		return fmt.Errorf("helper executable resolution completed after deadline: %w", cause)
 	}
 	// filepath.Dir tolerates a trailing " (deleted)" suffix on /proc/<pid>/exe:
 	// the suffix rides the basename, so the directory is unaffected.

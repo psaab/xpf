@@ -291,15 +291,21 @@ func Seed(cfg Config) (err error) {
 	return nil
 }
 
-// copyStagedToVersion copies staged/* into a .partial dir, fsyncs, and
-// atomically renames to verDir. A leftover .partial from a prior crash is
-// removed first.
+// copyStagedToVersion copies staged/* into a hidden .<ver>.partial dir under
+// versionsDir (matching pkg/upgrade's reserved hidden namespace so seeding 1.0
+// cannot collide with or erase an intact version named 1.0.partial, #20684),
+// verifies the copied tree against the same lockstep/managed manifest rules
+// enforced on adoption (#20677), fsyncs, and atomically renames to verDir.
 func copyStagedToVersion(stagedDir, versionsDir, verDir string) error {
-	partial := verDir + ".partial"
+	partial := filepath.Join(versionsDir, "."+filepath.Base(verDir)+".partial")
 	_ = os.RemoveAll(partial)
 	if err := fsatomic.CopyTreeDurable(stagedDir, partial, fsatomic.CopyTreeOptions{}); err != nil {
 		_ = os.RemoveAll(partial)
 		return fmt.Errorf("seed: copy staged -> partial: %w", err)
+	}
+	if err := verifyVersionDirMatchesStaged(partial, stagedDir); err != nil {
+		_ = os.RemoveAll(partial)
+		return fmt.Errorf("seed: staged payload incomplete or invalid: %w", err)
 	}
 	if err := fsatomic.SyncDir(partial); err != nil {
 		_ = os.RemoveAll(partial)

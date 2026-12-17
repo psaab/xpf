@@ -195,18 +195,53 @@ func wipeIsLogGeneration(entry, base string) bool {
 	}
 }
 
-// wipeRemoveSyslogGenerations is the configured-rsyslog counterpart to
-// wipeRemoveLogGenerations. Rsyslog follows an output symlink, so every
-// matching active/rotated name is checked and refused as a typed skip rather
-// than unlinked while the routed tenant logs survive at the target.
-func wipeRemoveSyslogGenerations(dir, base string, fail func(error), skipped *[]configstore.SymlinkedTarget, hardlinks *[]configstore.HardlinkedPath) {
-	entries, err := os.ReadDir(dir)
+// Test seams for deterministic directory-sync and listing verification
+// (#20844, #20908). Production never mutates these.
+var (
+	wipeStat    = os.Stat
+	wipeReadDir = os.ReadDir
+)
+
+// wipeSyncDirIfExists fsyncs dir when it exists as a directory, suppresses
+// confirmed absence (os.ErrNotExist), and propagates any other Stat or sync
+// error so a non-ENOENT lookup failure cannot silently skip required syncs
+// (#20844).
+func wipeSyncDirIfExists(dir string, fail func(error)) {
+	st, err := wipeStat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		fail(err)
+		return
+	}
+	if st.IsDir() {
+		fail(wipeSyncDir(dir))
+	}
+}
+
+// wipeRemoveSyslogGenerationsBatch enumerates dir once and removes every active
+// or rotated generation matching any validated configured syslog basename
+// (#20908). Overlapping basenames match each entry at most once; symlinks are
+// refused as typed skips because rsyslog follows output links.
+func wipeRemoveSyslogGenerationsBatch(dir string, bases []string, fail func(error), skipped *[]configstore.SymlinkedTarget, hardlinks *[]configstore.HardlinkedPath) {
+	if len(bases) == 0 {
+		return
+	}
+	entries, err := wipeReadDir(dir)
 	if err != nil {
 		fail(err)
 		return
 	}
 	for _, e := range entries {
-		if !wipeIsLogGeneration(e.Name(), base) {
+		matched := false
+		for _, base := range bases {
+			if wipeIsLogGeneration(e.Name(), base) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
@@ -221,6 +256,12 @@ func wipeRemoveSyslogGenerations(dir, base string, fail func(error), skipped *[]
 		}
 		fail(os.Remove(path))
 	}
+}
+
+// wipeRemoveSyslogGenerations is the single-basename wrapper around
+// wipeRemoveSyslogGenerationsBatch.
+func wipeRemoveSyslogGenerations(dir, base string, fail func(error), skipped *[]configstore.SymlinkedTarget, hardlinks *[]configstore.HardlinkedPath) {
+	wipeRemoveSyslogGenerationsBatch(dir, []string{base}, fail, skipped, hardlinks)
 }
 
 // wipeRemoveLogGenerations removes the active log file plus every rotated
@@ -344,16 +385,23 @@ func wipeFirewallLogs(inv ZeroizeLogInventory) error {
 
 	// Configured syslog file outputs. Rsyslog itself does not rotate these
 	// destinations (#7146), but host logrotate may leave numeric/compressed or
-	// dateext generations. They are still firewall logs for this basename and
-	// are removed by the same exact-name recognizer.
+	// dateext generations. Validate all configured names once and enumerate
+	// /var/log in a single ReadDir pass (#20908).
+	seenSyslog := make(map[string]struct{}, len(inv.SyslogFiles))
+	validSyslog := make([]string, 0, len(inv.SyslogFiles))
 	for _, name := range inv.SyslogFiles {
 		if err := config.ValidateSyslogFileName(name); err != nil {
 			slog.Warn("zeroize: ignoring invalid syslog file name; no drop-in was rendered for it, so rsyslog wrote nothing",
 				"name", name, "err", err)
 			continue
 		}
-		wipeRemoveSyslogGenerations(wipeVarLogDir, name, fail, &skipped, &hardlinks)
+		if _, dup := seenSyslog[name]; dup {
+			continue
+		}
+		seenSyslog[name] = struct{}{}
+		validSyslog = append(validSyslog, name)
 	}
+	wipeRemoveSyslogGenerationsBatch(wipeVarLogDir, validSyslog, fail, &skipped, &hardlinks)
 
 	// Remove xpf-owned rsyslog selectors as part of the same firewall-log
 	// surface. This leg is independent of the config inventory because stale
@@ -361,18 +409,12 @@ func wipeFirewallLogs(inv ZeroizeLogInventory) error {
 	// config state has been erased.
 	wipeRemoveRsyslogDropins(wipeRsyslogConfDir, fail, &skipped, &hardlinks)
 
-	// Durability (#5197): make the unlinks stable before the reboot that
-	// completes the reset. A dir that no longer exists (or never did) holds
-	// nothing to make durable, so only existing dirs are synced.
-	if st, err := os.Stat(wipeSecurityLogDir); err == nil && st.IsDir() {
-		fail(wipeSyncDir(wipeSecurityLogDir))
-	}
-	if st, err := os.Stat(wipeVarLogDir); err == nil && st.IsDir() {
-		fail(wipeSyncDir(wipeVarLogDir))
-	}
-	if st, err := os.Stat(wipeRsyslogConfDir); err == nil && st.IsDir() {
-		fail(wipeSyncDir(wipeRsyslogConfDir))
-	}
+	// Durability (#5197, #20844): make the unlinks stable before the reboot that
+	// completes the reset. Confirmed absence needs no sync; any non-ENOENT Stat
+	// or sync error is propagated via fail.
+	wipeSyncDirIfExists(wipeSecurityLogDir, fail)
+	wipeSyncDirIfExists(wipeVarLogDir, fail)
+	wipeSyncDirIfExists(wipeRsyslogConfDir, fail)
 
 	var result []error
 	if len(skipped) > 0 {
