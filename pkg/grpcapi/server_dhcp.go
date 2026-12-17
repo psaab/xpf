@@ -34,6 +34,10 @@ func (s *Server) GetDHCPLeases(_ context.Context, _ *pb.GetDHCPLeasesRequest) (*
 // (and the PD-only row) while gRPC reported them.
 func BuildDHCPLeasesResponse(leases []*dhcp.Lease, pds []dhcp.DelegatedPrefix) *pb.GetDHCPLeasesResponse {
 	resp := &pb.GetDHCPLeasesResponse{}
+	// Index each interface's first inet6 row during the initial copy pass so
+	// delegated prefix attachment is O(1) instead of rescanning resp.Leases
+	// linearly per prefix (#20918).
+	inet6ByIface := make(map[string]*pb.DHCPLeaseInfo, len(leases))
 	for _, l := range leases {
 		if l == nil {
 			continue
@@ -65,6 +69,11 @@ func BuildDHCPLeasesResponse(leases []*dhcp.Lease, pds []dhcp.DelegatedPrefix) *
 			info.Dns = []string{}
 		}
 		resp.Leases = append(resp.Leases, info)
+		if family == "inet6" {
+			if _, exists := inet6ByIface[l.Interface]; !exists {
+				inet6ByIface[l.Interface] = info
+			}
+		}
 	}
 
 	// Add delegated prefixes
@@ -80,29 +89,21 @@ func BuildDHCPLeasesResponse(leases []*dhcp.Lease, pds []dhcp.DelegatedPrefix) *
 			ValidLifetime:     dp.ValidLifetime.String(),
 			Obtained:          dp.Obtained.Format(time.RFC3339),
 		}
-		// Attach PD to the matching inet6 lease if one exists.
-		attached := false
-		for _, lease := range resp.Leases {
-			if lease.Interface == dp.Interface && lease.Family == "inet6" {
-				lease.DelegatedPrefixes = append(lease.DelegatedPrefixes, pdInfo)
-				attached = true
-				break
-			}
+		if lease, ok := inet6ByIface[dp.Interface]; ok {
+			lease.DelegatedPrefixes = append(lease.DelegatedPrefixes, pdInfo)
+			continue
 		}
-		if !attached {
-			// No inet6 address lease to attach to — surface the prefix as a
-			// standalone PD-only lease entry. This must fire even when there
-			// are no IA_NA leases at all (resp.Leases empty), otherwise a
-			// prefix-delegation-only interface reports an empty lease table
-			// (#5382). A subsequent PD for the same interface attaches to the
-			// standalone entry created here (it now matches the inner loop).
-			resp.Leases = append(resp.Leases, &pb.DHCPLeaseInfo{
-				Interface:         dp.Interface,
-				Family:            "inet6",
-				Dns:               []string{},
-				DelegatedPrefixes: []*pb.DHCPDelegatedPrefix{pdInfo},
-			})
+		// No inet6 address lease to attach to — surface the prefix as a
+		// standalone PD-only lease entry (#5382) and index it so subsequent
+		// PDs on the same interface attach in O(1) (#20918).
+		standalone := &pb.DHCPLeaseInfo{
+			Interface:         dp.Interface,
+			Family:            "inet6",
+			Dns:               []string{},
+			DelegatedPrefixes: []*pb.DHCPDelegatedPrefix{pdInfo},
 		}
+		resp.Leases = append(resp.Leases, standalone)
+		inet6ByIface[dp.Interface] = standalone
 	}
 
 	return resp

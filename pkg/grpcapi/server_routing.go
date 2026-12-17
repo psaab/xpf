@@ -297,17 +297,57 @@ func (s *Server) clearBGPSoft(ctx context.Context) (*pb.SystemActionResponse, er
 	return &pb.SystemActionResponse{Message: summary}, nil
 }
 
+type ospfMultiQueryError struct {
+	msg     string
+	allBusy bool
+	causes  []error
+}
+
+func (e *ospfMultiQueryError) Error() string { return e.msg }
+
+func (e *ospfMultiQueryError) Unwrap() []error {
+	if e.allBusy {
+		return e.causes
+	}
+	// When an operational failure accompanies a busy refusal, suppress
+	// ErrVtyshBusy from Unwrap so frrStatusErr classifies the mixed failure
+	// as codes.Internal instead of ResourceExhausted (#20657).
+	var nonBusy []error
+	for _, err := range e.causes {
+		if !errors.Is(err, frr.ErrVtyshBusy) {
+			nonBusy = append(nonBusy, err)
+		}
+	}
+	return nonBusy
+}
+
+func joinOSPFQueryErrors(queryErrs []string, rawErrs []error) error {
+	if len(rawErrs) == 1 {
+		return rawErrs[0]
+	}
+	allBusy := len(rawErrs) > 0
+	for _, err := range rawErrs {
+		if !errors.Is(err, frr.ErrVtyshBusy) {
+			allBusy = false
+			break
+		}
+	}
+	return &ospfMultiQueryError{
+		msg:     fmt.Sprintf("OSPF neighbors: %s", strings.Join(queryErrs, "; ")),
+		allBusy: allBusy,
+		causes:  rawErrs,
+	}
+}
+
 func (s *Server) getOSPFStatusNeighbors(ctx context.Context) (string, error) {
 	includeDefault, ospfVRFs := s.configuredProtocolVRFs(false)
 	var neighbors []frr.OSPFNeighbor
 	var queryErrs []string
-	var firstErr error
+	var rawErrs []error
 	if includeDefault {
 		n, err := s.frr.GetOSPFNeighbors(ctx)
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+			rawErrs = append(rawErrs, err)
 			queryErrs = append(queryErrs, fmt.Sprintf("default: %v", err))
 		} else {
 			neighbors = append(neighbors, n...)
@@ -316,19 +356,14 @@ func (s *Server) getOSPFStatusNeighbors(ctx context.Context) (string, error) {
 	for _, vrf := range ospfVRFs {
 		n, err := s.frr.GetOSPFNeighborsVRF(ctx, vrf)
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+			rawErrs = append(rawErrs, err)
 			queryErrs = append(queryErrs, fmt.Sprintf("%s: %v", vrf, err))
 			continue
 		}
 		neighbors = append(neighbors, n...)
 	}
 	if len(neighbors) == 0 && len(queryErrs) > 0 {
-		if len(queryErrs) == 1 {
-			return "", firstErr
-		}
-		return "", fmt.Errorf("OSPF neighbors: %s", strings.Join(queryErrs, "; "))
+		return "", joinOSPFQueryErrors(queryErrs, rawErrs)
 	}
 
 	showInstance := len(ospfVRFs) > 0

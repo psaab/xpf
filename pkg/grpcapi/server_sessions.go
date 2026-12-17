@@ -837,19 +837,16 @@ func (s *Server) fetchPeerSessions(ctx context.Context, req *pb.GetSessionsReque
 	// The classification matches the summary surfaces exactly
 	// (peerAbsentStatus, peerFetchErrorStatus), because a list and a summary
 	// disagreeing about the same peer fetch would always be a bug.
-	if !req.GetIncludePeer() || s.cluster == nil || !s.cluster.PeerAlive() {
-		resp.PeerStatus = s.peerAbsentStatus()
+	// #20671: classify opt-out and continuation-token requests as
+	// NOT_APPLICABLE before testing peer liveness — neither attempts a peer
+	// fetch. Reserve peerAbsentStatus() (UNREACHABLE when a cluster peer is
+	// down) strictly for eligible opted-in first pages.
+	if !req.GetIncludePeer() || req.GetPageToken() != "" {
+		resp.PeerStatus = pb.PeerFetchStatus_PEER_FETCH_STATUS_NOT_APPLICABLE
 		return
 	}
-	// When paginating via page_token, suppress peer results — the caller
-	// is on a later local page but the peer would return its first page,
-	// producing misleading mixed-page responses. Peer sessions should
-	// only be fetched on the first page (no token).
-	if req.GetPageToken() != "" {
-		// NOT_APPLICABLE, not UNREACHABLE: nothing was attempted and nothing
-		// failed. This is the one arm where the request itself, rather than
-		// the cluster, is why there is no peer data.
-		resp.PeerStatus = pb.PeerFetchStatus_PEER_FETCH_STATUS_NOT_APPLICABLE
+	if s.cluster == nil || !s.cluster.PeerAlive() {
+		resp.PeerStatus = s.peerAbsentStatus()
 		return
 	}
 	// #9041: the local walk is done; everything below is remote. Hand the

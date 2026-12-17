@@ -68,12 +68,17 @@ func (s *Server) GetInterfaces(_ context.Context, _ *pb.GetInterfacesRequest) (*
 		// (reth0, fab0, irb.0, gr-0/0/0.0) that don't directly map to a
 		// kernel ifindex. Matches REST /interfaces (pkg/api/interfaces.go)
 		// and the Prometheus collector. See #1565, #3460.
-		iface, err := net.InterfaceByName(cfg.ResolveKernelIfName(ifName))
+		iface, err := netInterfaceByNameGRPC(cfg.ResolveKernelIfName(ifName))
 		binding := ifBindings[ifName]
+		// #20760: default Unavailable=true and clear it only after a
+		// successful counter read, matching REST /interfaces (#20361). A
+		// missing kernel device or nil/unloaded dataplane never attempted a
+		// counter read and must not report unread zeros as measured idle.
 		ii := &pb.InterfaceInfo{
 			Name:                ifName,
 			Zone:                binding.Zone,
 			ZoneQuarantineState: grpcInterfaceZoneQuarantineState(binding.QuarantineKind),
+			Unavailable:         true,
 		}
 		if binding.QuarantineKind != config.InterfaceZoneNotQuarantined {
 			ii.ZoneQuarantineClaimants = append([]string(nil), binding.Claimants...)
@@ -85,6 +90,7 @@ func (s *Server) GetInterfaces(_ context.Context, _ *pb.GetInterfacesRequest) (*
 				ctrs, err := s.dp.ReadInterfaceCounters(iface.Index)
 				switch {
 				case err == nil:
+					ii.Unavailable = false
 					ii.RxPackets = ctrs.RxPackets
 					ii.RxBytes = ctrs.RxBytes
 					ii.TxPackets = ctrs.TxPackets
@@ -92,16 +98,10 @@ func (s *Server) GetInterfaces(_ context.Context, _ *pb.GetInterfacesRequest) (*
 				case errors.Is(err, dataplane.ErrInterfaceCountersNotApplicable):
 					// #19503: design-unbound non-AF_XDP interfaces and logical
 					// VLAN children have no per-interface userspace counter
-					// source (not a bridge failure). Keep the row marked
-					// Unavailable so the zero fields are not mistaken for an
-					// authoritative idle bound interface (#15656/#16646).
+					// source (not a bridge failure). Keep Unavailable=true.
 					ii.Unavailable = true
 				default:
-					// #3464: counter read failed — keep the row but set
-					// Unavailable so the clean-0 counters are not mistaken for a
-					// real idle interface. Uniform with REST /stats/interfaces,
-					// REST /interfaces, and the Prometheus
-					// xpf_interface_counter_read_errors_total contract.
+					// #3464: counter read failed — keep Unavailable=true.
 					ii.Unavailable = true
 				}
 			}
