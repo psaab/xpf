@@ -7,7 +7,11 @@ const SVG = 'http://www.w3.org/2000/svg';
 
 let activeWindow = '10m';
 let interfaces = [];
+let interfacesOk = true;
+let interfacesLoaded = false;
 let ratesData = { total: [], interfaces: {} };
+let ratesOk = true;
+let ratesLastOkAtMs = 0;
 let selected = null;
 
 // Shared authenticated API fetch gate (#20135): caps overlapping /api/v1/*
@@ -69,12 +73,37 @@ async function apiGet(path) {
 // fetchHealth parses structured /health payloads even on HTTP 503 so degraded
 // daemon states (compile failure, config persist failure, apply debt) reach
 // the dashboard banner instead of being discarded as transport errors (#19765).
+// Applies an AbortController + timer deadline across both headers and body
+// parsing so a stalled /health response cannot block pollFast (#20716).
 async function fetchHealth() {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      if (controller) controller.abort();
+      const err = new Error('timeout');
+      err.name = 'AbortError';
+      reject(err);
+    }, API_FETCH_TIMEOUT_MS);
+  });
   try {
-    const r = await fetch('/health', { cache: 'no-store', credentials: 'same-origin' });
+    const opts = { cache: 'no-store', credentials: 'same-origin' };
+    if (controller) opts.signal = controller.signal;
+    const r = await Promise.race([fetch('/health', opts), timeoutPromise]);
     if (r.ok || r.status === 503) {
       let j = null;
-      try { j = await r.json(); } catch (_) { j = null; }
+      let timedOut = false;
+      try {
+        j = await Promise.race([r.json(), timeoutPromise]);
+      } catch (bodyErr) {
+        if ((bodyErr && bodyErr.name === 'AbortError') || (controller && controller.signal && controller.signal.aborted)) {
+          timedOut = true;
+        }
+        j = null;
+      }
+      if (timedOut) {
+        return { available: false, reason: 'timeout' };
+      }
       if (j && typeof j === 'object') {
         const data = Object.prototype.hasOwnProperty.call(j, 'data') ? j.data : j;
         if (data && typeof data === 'object' && typeof data.status === 'string' && data.status.length > 0) {
@@ -94,7 +123,12 @@ async function fetchHealth() {
     }
     return { available: false, reason: 'HTTP ' + r.status };
   } catch (err) {
-    return { available: false, reason: (err && err.message) ? err.message : 'request failed' };
+    const reason = (err && err.name === 'AbortError')
+      ? 'timeout'
+      : ((err && err.message) ? err.message : 'request failed');
+    return { available: false, reason };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
 }
 
@@ -158,6 +192,16 @@ function setConn(state, text) {
 
 function latest(ss) { return ss && ss.length ? ss[ss.length - 1] : null; }
 
+function effectiveRatesAsOf() {
+  const baseAsOf = Number(ratesData && ratesData.as_of) || 0;
+  if (!baseAsOf) return 0;
+  if (ratesOk || !ratesLastOkAtMs) return baseAsOf;
+  // Advance effective as_of by elapsed wall time since the last successful
+  // rates poll so cached samples age past the freshness horizon on failed
+  // refreshes instead of looking live indefinitely (#20620).
+  return baseAsOf + Math.max(0, (Date.now() - ratesLastOkAtMs) / 1000);
+}
+
 function isRateFresh(sample, asOf, stepSec) {
   if (!sample) return false;
   if (!asOf) return true;
@@ -166,7 +210,61 @@ function isRateFresh(sample, asOf, stepSec) {
   return age >= -maxAge && age <= maxAge;
 }
 
-function spark(ss) {
+// ratePlotGeometry maps sample timestamps onto [xMin, xMax] over the selected
+// window and splits contiguous segments whenever an inter-sample gap exceeds
+// 2 * stepSec so missing intervals render as visible discontinuities (#20851).
+function ratePlotGeometry(ss, xMin, xMax, opts) {
+  const stepSec = Math.max(1, Number((opts && opts.stepSec) || (ratesData && ratesData.step_sec) || (activeWindow === '24h' ? 60 : 1)));
+  const windowSec = Math.max(stepSec, Number((opts && opts.windowSec) || (activeWindow === '24h' ? 86400 : 600)));
+  const hasTimestamps = ss.every((s) => Number.isFinite(Number(s && s.t)) && Number(s.t) > 0);
+  if (!hasTimestamps) {
+    const n = ss.length;
+    const xAt = (_s, i) => xMin + (n > 1 ? (i / (n - 1)) * (xMax - xMin) : 0);
+    return { segments: [ss.map((s, i) => ({ s, x: xAt(s, i) }))] };
+  }
+  const tFirst = Number(ss[0].t);
+  const tLast = Number(ss[ss.length - 1].t);
+  const rawAsOf = Number((opts && opts.asOf) || effectiveRatesAsOf() || 0);
+  const tEnd = Math.max(tLast, rawAsOf);
+  const tStart = Math.min(tFirst, tEnd - windowSec);
+  const span = Math.max(stepSec, tEnd - tStart);
+  const gapThreshold = stepSec * 2;
+  const segments = [];
+  let cur = [];
+  for (let i = 0; i < ss.length; i++) {
+    const s = ss[i];
+    const t = Number(s.t);
+    const x = xMin + ((t - tStart) / span) * (xMax - xMin);
+    if (cur.length > 0 && (t - Number(cur[cur.length - 1].s.t)) > gapThreshold) {
+      segments.push(cur);
+      cur = [];
+    }
+    cur.push({ s, x });
+  }
+  if (cur.length > 0) segments.push(cur);
+  return { segments };
+}
+
+function appendRateSeriesSVG(svg, segments, yFn, key, cls) {
+  for (const seg of segments) {
+    if (seg.length >= 2) {
+      const p = document.createElementNS(SVG, 'polyline');
+      p.setAttribute('class', cls);
+      p.setAttribute('points', seg.map((pt) => pt.x.toFixed(1) + ',' + yFn(pt.s[key]).toFixed(1)).join(' '));
+      svg.appendChild(p);
+    } else if (seg.length === 1) {
+      const pt = seg[0];
+      const dot = document.createElementNS(SVG, 'circle');
+      dot.setAttribute('class', cls);
+      dot.setAttribute('cx', pt.x.toFixed(1));
+      dot.setAttribute('cy', yFn(pt.s[key]).toFixed(1));
+      dot.setAttribute('r', '1.5');
+      svg.appendChild(dot);
+    }
+  }
+}
+
+function spark(ss, opts) {
   const svg = document.createElementNS(SVG, 'svg');
   svg.setAttribute('class', 'spark');
   svg.setAttribute('viewBox', '0 0 200 24');
@@ -174,19 +272,15 @@ function spark(ss) {
   if (!ss || ss.length < 2) return svg;
   let max = 1;
   for (const s of ss) max = Math.max(max, s.rx_bps || 0, s.tx_bps || 0);
-  const n = ss.length;
-  const x = (i) => (i / (n - 1)) * 200;
   const y = (v) => 23 - ((v || 0) / max) * 22;
+  const { segments } = ratePlotGeometry(ss, 0, 200, opts);
   for (const [key, cls] of [['rx_bps', 'rx'], ['tx_bps', 'tx']]) {
-    const p = document.createElementNS(SVG, 'polyline');
-    p.setAttribute('class', cls);
-    p.setAttribute('points', ss.map((s, i) => x(i).toFixed(1) + ',' + y(s[key]).toFixed(1)).join(' '));
-    svg.appendChild(p);
+    appendRateSeriesSVG(svg, segments, y, key, cls);
   }
   return svg;
 }
 
-function chart(svg, ss) {
+function chart(svg, ss, opts) {
   svg.replaceChildren();
   const W = 900, H = 160, L = 68, B = 18;
   svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
@@ -194,8 +288,6 @@ function chart(svg, ss) {
   if (!ss || ss.length < 2) return;
   let max = 1;
   for (const s of ss) max = Math.max(max, s.rx_bps || 0, s.tx_bps || 0);
-  const n = ss.length;
-  const x = (i) => L + (i / (n - 1)) * (W - L - 4);
   const y = (v) => (H - B) - ((v || 0) / max) * (H - B - 8);
   const line = (x1, y1, x2, y2) => {
     const l = document.createElementNS(SVG, 'line');
@@ -214,11 +306,9 @@ function chart(svg, ss) {
     line(L, y(max * f), W - 4, y(max * f));
     text(L - 4, y(max * f) + 3, human(max * f, 'bps'), 'end');
   }
+  const { segments } = ratePlotGeometry(ss, L, W - 4, opts);
   for (const [key, cls] of [['rx_bps', 'rx'], ['tx_bps', 'tx']]) {
-    const p = document.createElementNS(SVG, 'polyline');
-    p.setAttribute('class', cls);
-    p.setAttribute('points', ss.map((s, i) => x(i).toFixed(1) + ',' + y(s[key]).toFixed(1)).join(' '));
-    svg.appendChild(p);
+    appendRateSeriesSVG(svg, segments, y, key, cls);
   }
 }
 
@@ -231,6 +321,8 @@ function renderSystem(st, health, vrrp) {
       ['zones', count(st.zone_count)],
       ['active sessions', count(st.session_count)],
     ]);
+  } else {
+    kv($('system-kv'), [['status', 'system status unavailable', 'bad']]);
   }
   const deg = $('degraded');
   if (!health || health.available === false) {
@@ -273,8 +365,9 @@ function renderSystem(st, health, vrrp) {
 }
 
 function renderInterfaces() {
+  const asOf = effectiveRatesAsOf();
   const tot = latest(ratesData.total);
-  const totFresh = isRateFresh(tot, ratesData.as_of, ratesData.step_sec);
+  const totFresh = isRateFresh(tot, asOf, ratesData.step_sec);
   $('totals').replaceChildren();
   if (tot) {
     const staleTag = totFresh ? '' : ' (stale)';
@@ -288,12 +381,20 @@ function renderInterfaces() {
     if (ratesData.omitted_interfaces > 0) {
       totalPairs.push(['Omitted series', count(ratesData.omitted_interfaces)]);
     }
+    if (!ratesOk) {
+      totalPairs.push(['Rates refresh', 'unavailable (showing cached data)']);
+    }
     for (const [k, v] of totalPairs) {
       const d = el('div');
       d.appendChild(el('span', 'k', k));
-      d.appendChild(el('span', 'v' + (totFresh ? '' : ' muted'), v));
+      d.appendChild(el('span', 'v' + (totFresh && ratesOk ? '' : ' muted'), v));
       $('totals').appendChild(d);
     }
+  } else if (!ratesOk) {
+    const d = el('div');
+    d.appendChild(el('span', 'k', 'Rates'));
+    d.appendChild(el('span', 'v bad', 'unavailable'));
+    $('totals').appendChild(d);
   }
 
   const rows = [];
@@ -303,8 +404,8 @@ function renderInterfaces() {
     const tr = el('tr', 'click' + (i.name === selected ? ' selected' : ''));
     const ss = (ratesData.interfaces && ratesData.interfaces[i.name]) || [];
     const now = latest(ss);
-    const rateUnavailable = unavailIfs.has(i.name);
-    const rateFresh = isRateFresh(now, ratesData.as_of, ratesData.step_sec);
+    const rateUnavailable = unavailIfs.has(i.name) || (!ratesOk && !now);
+    const rateFresh = isRateFresh(now, asOf, ratesData.step_sec);
     const hw = i.hw_drops || null;
     const oob = hw ? hw.rx_out_of_buffer : 0;
     const otherRx = hw ? (hw.rx_discards_phy + hw.rx_missed_errors + hw.rx_crc_errors) : 0;
@@ -322,16 +423,23 @@ function renderInterfaces() {
       tr.appendChild(td(now ? human(now.rx_bps, 'bps') + '  ' + human(now.rx_pps, 'pps') : '—', 'num'));
       tr.appendChild(td(now ? human(now.tx_bps, 'bps') + '  ' + human(now.tx_pps, 'pps') : '—', 'num'));
     }
-    tr.appendChild(td(hw ? count(oob) : '—', 'num' + (oob > 0 ? ' bad' : '')));
-    tr.appendChild(td(hw ? count(otherRx) : '—', 'num' + (otherRx > 0 ? ' bad' : '')));
-    tr.appendChild(td(hw ? count(txDrop) : '—', 'num' + (txDrop > 0 ? ' bad' : '')));
+    if (!interfacesOk) {
+      tr.appendChild(td('unavailable', 'num muted'));
+      tr.appendChild(td('unavailable', 'num muted'));
+      tr.appendChild(td('unavailable', 'num muted'));
+    } else {
+      tr.appendChild(td(hw ? count(oob) : '—', 'num' + (oob > 0 ? ' bad' : '')));
+      tr.appendChild(td(hw ? count(otherRx) : '—', 'num' + (otherRx > 0 ? ' bad' : '')));
+      tr.appendChild(td(hw ? count(txDrop) : '—', 'num' + (txDrop > 0 ? ' bad' : '')));
+    }
     const sc = td('', 'spark');
     sc.appendChild(spark(ss));
     tr.appendChild(sc);
     tr.addEventListener('click', () => selectIface(i.name === selected ? null : i.name));
     rows.push(tr);
   }
-  fill(tbody('if-table'), rows, 'no interfaces configured', 8);
+  const emptyIfText = (!interfacesOk && !interfacesLoaded) ? 'interface data unavailable' : 'no interfaces configured';
+  fill(tbody('if-table'), rows, emptyIfText, 8);
   if (selected) renderDetail();
 }
 
@@ -355,7 +463,7 @@ function renderDetail() {
   const ss = (ratesData.interfaces && ratesData.interfaces[selected]) || [];
   chart($('if-chart'), ss);
   $('if-chart-note').textContent = 'Window ' + activeWindow + ' (' + ss.length + ' samples); blue RX, amber TX';
-  const unavailable = Boolean(i.unavailable);
+  const unavailable = Boolean(i.unavailable) || !interfacesOk;
   const pairs = [
     ['ifindex', i.ifindex],
     ['zone', i.zone || '—'],
@@ -367,11 +475,11 @@ function renderDetail() {
   if (i.hw_drops && i.hw_drops.supported) {
     pairs.push(
       ['driver', i.hw_drops.driver],
-      ['rx_out_of_buffer', count(i.hw_drops.rx_out_of_buffer), i.hw_drops.rx_out_of_buffer ? 'bad' : ''],
-      ['rx_discards_phy', count(i.hw_drops.rx_discards_phy), i.hw_drops.rx_discards_phy ? 'bad' : ''],
-      ['rx_missed_errors', count(i.hw_drops.rx_missed_errors), i.hw_drops.rx_missed_errors ? 'bad' : ''],
-      ['rx_crc_errors', count(i.hw_drops.rx_crc_errors), i.hw_drops.rx_crc_errors ? 'bad' : ''],
-      ['tx_dropped', count(i.hw_drops.tx_dropped), i.hw_drops.tx_dropped ? 'bad' : ''],
+      ['rx_out_of_buffer', interfacesOk ? count(i.hw_drops.rx_out_of_buffer) : 'unavailable', !interfacesOk ? 'muted' : (i.hw_drops.rx_out_of_buffer ? 'bad' : '')],
+      ['rx_discards_phy', interfacesOk ? count(i.hw_drops.rx_discards_phy) : 'unavailable', !interfacesOk ? 'muted' : (i.hw_drops.rx_discards_phy ? 'bad' : '')],
+      ['rx_missed_errors', interfacesOk ? count(i.hw_drops.rx_missed_errors) : 'unavailable', !interfacesOk ? 'muted' : (i.hw_drops.rx_missed_errors ? 'bad' : '')],
+      ['rx_crc_errors', interfacesOk ? count(i.hw_drops.rx_crc_errors) : 'unavailable', !interfacesOk ? 'muted' : (i.hw_drops.rx_crc_errors ? 'bad' : '')],
+      ['tx_dropped', interfacesOk ? count(i.hw_drops.tx_dropped) : 'unavailable', !interfacesOk ? 'muted' : (i.hw_drops.tx_dropped ? 'bad' : '')],
     );
   }
   kv($('if-detail-kv'), pairs);
@@ -394,6 +502,8 @@ function renderSessionsAndNAT(sess, pools, exporters) {
       pairs.push(['table entries', count(sess.total_entries)]);
     }
     kv($('session-kv'), pairs);
+  } else {
+    kv($('session-kv'), [['status', 'session summary unavailable', 'bad']]);
   }
   const natRows = [];
   const poolsAvailable = Array.isArray(pools);
@@ -440,11 +550,26 @@ function renderSessionsAndNAT(sess, pools, exporters) {
   const collectors = (exportersAvailable && Array.isArray(exporters.collectors)) ? exporters.collectors : [];
   for (const c of collectors) {
     const tr = el('tr');
+    const idParts = [];
+    if (c.instance) idParts.push('instance ' + c.instance);
+    if (c.template) idParts.push('template ' + c.template);
+    if (c.family) idParts.push(c.family);
+    const collectorLabel = (c.address || '—')
+      + (c.source_address ? ' (src ' + c.source_address + ')' : '')
+      + (idParts.length ? ' [' + idParts.join(', ') + ']' : '');
     tr.appendChild(td(c.protocol || '—'));
-    tr.appendChild(td(c.address || '—', 'mono'));
-    tr.appendChild(td(c.healthy ? 'healthy' : 'failing', c.healthy ? 'good' : 'bad'));
-    tr.appendChild(td(count(c.write_attempts || 0), 'num'));
-    tr.appendChild(td(count(c.write_failures || 0), 'num' + ((c.write_failures || 0) > 0 ? ' bad' : '')));
+    tr.appendChild(td(collectorLabel, 'mono'));
+    if (c.build_failed) {
+      const statusText = 'build failed' + (c.last_error ? ': ' + c.last_error : '');
+      tr.appendChild(td(statusText, 'bad'));
+      tr.appendChild(td('unavailable', 'num muted'));
+      tr.appendChild(td('unavailable', 'num muted'));
+    } else {
+      const statusText = c.healthy ? 'healthy' : ('failing' + (c.last_error ? ': ' + c.last_error : ''));
+      tr.appendChild(td(statusText, c.healthy ? 'good' : 'bad'));
+      tr.appendChild(td(count(c.write_attempts || 0), 'num'));
+      tr.appendChild(td(count(c.write_failures || 0), 'num' + ((c.write_failures || 0) > 0 ? ' bad' : '')));
+    }
     expRows.push(tr);
   }
   fill(tbody('export-table'), expRows, exportersAvailable ? 'no flow exporters configured' : 'flow exporter data unavailable', 5);
@@ -475,16 +600,28 @@ async function pollFast() {
     apiGet('/api/v1/rates?window=' + encodeURIComponent(activeWindow)),
     apiGet('/api/v1/security/vrrp'),
   ]);
-  if (st.status === 'fulfilled') setConn('ok', 'live');
-  else setConn('bad', 'error');
+  const statusFulfilled = st.status === 'fulfilled' && Boolean(st.value);
+  const ifsFulfilled = ifs.status === 'fulfilled' && Array.isArray(ifs.value);
+  const ratesFulfilled = rates.status === 'fulfilled' && Boolean(rates.value);
+  if (!statusFulfilled) setConn('bad', 'error');
+  else if (!ifsFulfilled || !ratesFulfilled) setConn('warn', 'partial');
+  else setConn('ok', 'live');
 
   renderSystem(
-    st.status === 'fulfilled' ? st.value : null,
+    statusFulfilled ? st.value : null,
     health.status === 'fulfilled' ? health.value : { available: false, reason: 'request failed' },
     vrrp.status === 'fulfilled' ? vrrp.value : null,
   );
-  if (ifs.status === 'fulfilled' && Array.isArray(ifs.value)) interfaces = ifs.value;
-  if (rates.status === 'fulfilled' && rates.value) ratesData = rates.value;
+  interfacesOk = ifsFulfilled;
+  if (ifsFulfilled) {
+    interfaces = ifs.value;
+    interfacesLoaded = true;
+  }
+  ratesOk = ratesFulfilled;
+  if (ratesFulfilled) {
+    ratesData = rates.value;
+    ratesLastOkAtMs = Date.now();
+  }
   renderInterfaces();
 }
 

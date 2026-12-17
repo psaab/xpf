@@ -27,6 +27,7 @@ header nav { display: flex; gap: 14px; margin-left: auto; }
 header nav a { color: var(--fg); }
 .conn { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: var(--chip); color: var(--muted); }
 .conn.ok { color: var(--good); }
+.conn.warn { color: var(--warn); }
 .conn.bad { color: var(--bad); }
 
 main { max-width: 1400px; margin: 0 auto; padding: 8px 20px 40px; }

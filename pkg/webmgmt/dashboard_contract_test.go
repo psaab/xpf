@@ -59,7 +59,7 @@ func TestDashboardDOMBehavioralFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("missing committed DOM behavioral test %s: %v", scriptPath, err)
 	}
-	for _, issue := range []string{"#19765", "#19766", "#19767", "#19768", "#19769", "#19770", "#19772", "#19773", "#19775", "#19776", "#20135", "#20194", "#20360"} {
+	for _, issue := range []string{"#19765", "#19766", "#19767", "#19768", "#19769", "#19770", "#19772", "#19773", "#19775", "#19776", "#20135", "#20194", "#20360", "#20620", "#20627", "#20632", "#20704", "#20716", "#20851"} {
 		if !strings.Contains(string(raw), issue) {
 			t.Errorf("%s missing behavioral test coverage for %s", scriptPath, issue)
 		}
@@ -207,5 +207,36 @@ func TestDashboardRatesStalenessPartialAndUnavailableContract_19772_19776(t *tes
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js missing rate observability contract fragment %q", want)
 		}
+	}
+}
+
+func TestDashboardCorrectnessContracts_20620_20851(t *testing.T) {
+	appJS := readEmbeddedWebUI(t, "app.js")
+	featuresJS := readEmbeddedWebUI(t, "features.js")
+	html := readEmbeddedWebUI(t, "index.html")
+
+	for _, want := range []string{
+		"function effectiveRatesAsOf()",
+		"session summary unavailable",
+		"c.build_failed",
+		"Promise.race([r.json(), timeoutPromise])",
+		"function ratePlotGeometry(",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Errorf("app.js missing contract fragment %q", want)
+		}
+	}
+	for _, want := range []string{
+		"dataplane_stats_ok",
+		"b.stats_unavailable",
+		"stats unavailable",
+		"m.share_pct6",
+	} {
+		if !strings.Contains(featuresJS, want) {
+			t.Errorf("features.js missing contract fragment %q", want)
+		}
+	}
+	if !strings.Contains(html, "weight / share (v4 / v6)") {
+		t.Errorf("index.html missing explicit IPv4/IPv6 forwarding share column label (#20632)")
 	}
 }

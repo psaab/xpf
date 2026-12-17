@@ -131,6 +131,15 @@
     const vips = (state && Array.isArray(state.vips)) ? state.vips : [];
     const agentList = Array.isArray(agents) ? agents : [];
 
+    const dpStatsOK = Boolean(state && state.dataplane_stats_ok);
+    let anyBackendStatsUnavailable = false;
+    for (const v of vips) {
+      const backs = Array.isArray(v.backends) ? v.backends : [];
+      for (const b of backs) {
+        if (b && b.stats_unavailable) anyBackendStatsUnavailable = true;
+      }
+    }
+
     if (!stateOk) {
       renderKV('lb-kv', [
         ['status', 'unavailable (' + (stateRes ? stateRes.reason : 'request failed') + ')', 'bad'],
@@ -138,12 +147,14 @@
       ]);
     } else {
       const hasAgentsActive = state && state.agents_active !== undefined && state.agents_active !== null;
+      const dpStatsLabel = !dpStatsOK ? 'unavailable' : (anyBackendStatsUnavailable ? 'partial' : 'live');
+      const dpStatsCls = !dpStatsOK ? 'muted' : (anyBackendStatsUnavailable ? 'muted' : 'good');
       renderKV('lb-kv', [
         ['enabled', state && state.enabled ? 'yes' : 'no', state && state.enabled ? 'good' : ''],
         ['vips', fmtCount(vips.length)],
-        ['dnat sessions', fmtCount(state ? state.dnat_sessions_active : 0)],
+        ['dnat sessions', dpStatsOK ? fmtCount(state.dnat_sessions_active) : 'unavailable', dpStatsOK ? '' : 'muted'],
         ['health agents', hasAgentsActive ? fmtCount(state.agents_active) : (agentsOk ? fmtCount(agentList.length) : 'unavailable'), (!hasAgentsActive && !agentsOk) ? 'bad' : ''],
-        ['dp stats', state && state.dataplane_stats_ok ? 'live' : 'n/a'],
+        ['dp stats', dpStatsLabel, dpStatsCls],
       ]);
     }
 
@@ -155,7 +166,9 @@
       const backSummary = backs.length
         ? backs.map((b) => {
             const drain = b.drained ? ' [drain]' : '';
-            return (b.address || '?') + ' w=' + (b.weight || 0) + ' (' + fmtCount(b.packets || 0) + ' pkts)' + drain;
+            const statsOK = dpStatsOK && !b.stats_unavailable;
+            const pktsText = statsOK ? (fmtCount(b.packets || 0) + ' pkts') : 'stats unavailable';
+            return (b.address || '?') + ' w=' + (b.weight || 0) + ' (' + pktsText + ')' + drain;
           }).join(', ')
         : 'none';
       tr.appendChild(cell(v.name || '—', 'mono'));
@@ -219,7 +232,11 @@
       for (const m of members) {
         const tr = makeEl('tr');
         const nh = [m.next_hop, m.interface].filter(Boolean).join(' via ') || '—';
-        const weight = String(m.weight || 0) + ' (' + (m.share_pct || 0) + '%)';
+        const hasV4Share = m.share_pct !== undefined && m.share_pct !== null;
+        const hasV6Share = m.share_pct6 !== undefined && m.share_pct6 !== null;
+        const v4Share = hasV4Share ? (m.share_pct + '%') : 'n/a';
+        const v6Share = hasV6Share ? (m.share_pct6 + '%') : 'n/a';
+        const weight = String(m.weight || 0) + ' (v4 ' + v4Share + ' / v6 ' + v6Share + ')';
         const status = (m.admin || 'enabled') + ' / ' + (m.health || 'healthy');
         const healthCls = m.health === 'degraded' || m.admin === 'disabled' ? 'bad' : (m.state === 'active' ? 'good' : '');
         tr.appendChild(cell(g.name || '—', 'mono'));

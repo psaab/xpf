@@ -596,4 +596,332 @@ function okJSON(data) {
   assert.ok(spamDelta >= 1 && spamDelta <= 2, '10 rapid setWindow clicks must coalesce to <= 2 polls, got ' + spamDelta);
 }
 
-console.log('ALL WebUI DOM behavioral tests PASSED (#19765-#19770, #19772, #19773, #19775, #19776, #20135, #20194, #20360)');
+// #20620: Failed dashboard refreshes age cached rates past freshness horizon and clear stale session summary
+{
+  let nowMs = 1_730_000_000_000;
+  class FakeDate extends Date {
+    static now() { return nowMs; }
+  }
+  const byId = new Map(htmlIds.map((id) => [id, new FakeEl('div', id)]));
+  byId.get('degraded').hidden = true;
+  byId.get('if-detail').hidden = true;
+  let failIfs = false;
+  let failRates = false;
+  let failSess = false;
+  let zeroRecovery = false;
+  const doc = {
+    hidden: true,
+    getElementById: (id) => byId.get(id),
+    createElement: (tag) => new FakeEl(tag),
+    createElementNS: (_ns, tag) => new FakeEl(tag),
+    addEventListener: () => {},
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    fetch: async (url) => {
+      if (url === '/api/v1/status') return okJSON({ uptime: '1h', dataplane_loaded: true, config_loaded: true, zone_count: 1, session_count: 10 });
+      if (url === '/health') return okJSON({ status: 'ok' });
+      if (url === '/api/v1/interfaces') {
+        if (failIfs) return { ok: false, status: 503, json: async () => ({}) };
+        const hw = zeroRecovery
+          ? { supported: true, driver: 'mlx5_core', rx_out_of_buffer: 0, rx_discards_phy: 0, rx_missed_errors: 0, rx_crc_errors: 0, tx_dropped: 0 }
+          : { supported: true, driver: 'mlx5_core', rx_out_of_buffer: 3, rx_discards_phy: 1, rx_missed_errors: 0, rx_crc_errors: 0, tx_dropped: 2 };
+        return okJSON([{ name: 'ge-0/0/0', ifindex: 2, zone: 'trust', rx_packets: zeroRecovery ? 0 : 10, rx_bytes: zeroRecovery ? 0 : 1000, tx_packets: zeroRecovery ? 0 : 5, tx_bytes: zeroRecovery ? 0 : 500, hw_drops: hw }]);
+      }
+      if (url.startsWith('/api/v1/rates')) {
+        if (failRates) return { ok: false, status: 503, json: async () => ({}) };
+        const rx = zeroRecovery ? 0 : 8000;
+        const asOf = Math.floor(nowMs / 1000);
+        return okJSON({
+          sampled: true, as_of: asOf, step_sec: 1,
+          total: [{ t: asOf, rx_bps: rx, tx_bps: 0, rx_pps: zeroRecovery ? 0 : 10, tx_pps: 0, drop_pps: 0, active_sessions: zeroRecovery ? 0 : 10 }],
+          interfaces: { 'ge-0/0/0': [{ t: asOf, rx_bps: rx, tx_bps: 0, rx_pps: zeroRecovery ? 0 : 10, tx_pps: 0, drop_pps: 0 }] },
+        });
+      }
+      if (url === '/api/v1/security/vrrp') return okJSON({ instances: [{ interface: 'ge-0/0/0', group_id: 1, state: 'MASTER' }] });
+      if (url === '/api/v1/security/sessions/summary') {
+        if (failSess) return { ok: false, status: 503, json: async () => ({}) };
+        return okJSON({ forward_only: zeroRecovery ? 0 : 42, ipv4_sessions: zeroRecovery ? 0 : 42, ipv6_sessions: 0, established: zeroRecovery ? 0 : 42, snat_sessions: 0, dnat_sessions: 0, total_entries: zeroRecovery ? 0 : 84 });
+      }
+      if (url === '/api/v1/security/nat/pools') return okJSON([{ name: 'pool-ok', used_ports: 1, total_ports: 100, used_ports_known: true }]);
+      if (url === '/api/v1/services/flow-exporters') return okJSON({ collectors: [] });
+      if (url.startsWith('/api/v1/routing/') || url === '/api/v1/routes') return okJSON([]);
+      throw new Error('unexpected url: ' + url);
+    },
+    setInterval: () => 0, setTimeout, clearTimeout, AbortController, encodeURIComponent,
+    Number, String, Boolean, Array, Object, Math, Map, Set, Promise, Error, Date: FakeDate, console,
+  });
+  vm.runInContext(appJS, ctx, { filename: 'app.js' });
+
+  // Seed healthy data + open detail panel for ge-0/0/0.
+  await ctx.pollFast();
+  await ctx.pollSlow();
+  ctx.selectIface('ge-0/0/0');
+  assert.equal(byId.get('conn').textContent, 'live');
+  const seededRow = byId.get('if-table').querySelector('tbody').children[0];
+  assert.match(seededRow.children[2].textContent, /8\.0 kbps/);
+  assert.equal(seededRow.children[4].textContent, '3');
+  assert.equal(seededRow.children[5].textContent, '1');
+  assert.equal(seededRow.children[6].textContent, '2');
+  assert.match(byId.get('session-kv').allText(), /42/);
+
+  // Fail interfaces, rates, and session summary and advance wall clock past freshness horizon (10s > 3s).
+  failIfs = true;
+  failRates = true;
+  failSess = true;
+  nowMs += 10_000;
+  await ctx.pollFast();
+  await ctx.pollSlow();
+  assert.equal(byId.get('conn').textContent, 'partial', 'header must not claim live when fast polls fail');
+  const failedRow = byId.get('if-table').querySelector('tbody').children[0];
+  assert.equal(failedRow.children[2].textContent, 'stale', 'cached rates must age to stale on failed refresh');
+  assert.equal(failedRow.children[4].textContent, 'unavailable', 'cached hw_drops oob must not look current when /interfaces fails');
+  assert.equal(failedRow.children[5].textContent, 'unavailable', 'cached hw_drops phy/miss/crc must not look current when /interfaces fails');
+  assert.equal(failedRow.children[6].textContent, 'unavailable', 'cached hw_drops tx_dropped must not look current when /interfaces fails');
+  const failedDetailKV = Object.fromEntries(byId.get('if-detail-kv').children.map((d) => [d.children[0].textContent, d.children[1].textContent]));
+  assert.equal(failedDetailKV['rx packets'], 'unavailable');
+  assert.equal(failedDetailKV['rx_out_of_buffer'], 'unavailable');
+  assert.equal(failedDetailKV['rx_discards_phy'], 'unavailable');
+  assert.equal(failedDetailKV['rx_missed_errors'], 'unavailable');
+  assert.equal(failedDetailKV['rx_crc_errors'], 'unavailable');
+  assert.equal(failedDetailKV['tx_dropped'], 'unavailable');
+  assert.match(byId.get('totals').allText(), /\(stale\)/);
+  assert.match(byId.get('session-kv').allText(), /session summary unavailable/);
+  assert.doesNotMatch(byId.get('session-kv').allText(), /42/);
+  assert.match(byId.get('ha-table').allText(), /MASTER/, 'healthy sibling VRRP panel remains live');
+  assert.match(byId.get('nat-table').allText(), /pool-ok/, 'healthy sibling NAT pool panel remains live');
+
+  // Recover with measured zero and verify fresh zero renders numerically for rates, hw_drops, and sessions.
+  failIfs = false;
+  failRates = false;
+  failSess = false;
+  zeroRecovery = true;
+  nowMs += 2_000;
+  await ctx.pollFast();
+  await ctx.pollSlow();
+  assert.equal(byId.get('conn').textContent, 'live');
+  const recoveredRow = byId.get('if-table').querySelector('tbody').children[0];
+  assert.match(recoveredRow.children[2].textContent, /^0 bps/);
+  assert.equal(recoveredRow.children[4].textContent, '0');
+  assert.equal(recoveredRow.children[5].textContent, '0');
+  assert.equal(recoveredRow.children[6].textContent, '0');
+  const recoveredDetailKV = Object.fromEntries(byId.get('if-detail-kv').children.map((d) => [d.children[0].textContent, d.children[1].textContent]));
+  assert.equal(recoveredDetailKV['rx_out_of_buffer'], '0');
+  assert.equal(recoveredDetailKV['tx_dropped'], '0');
+  const sessKV = Object.fromEntries(byId.get('session-kv').children.map((d) => [d.children[0].textContent, d.children[1].textContent]));
+  assert.equal(sessKV['total active'], '0');
+}
+
+// #20627 & #20632: LB unavailable counters (never zero) and Forwarding IPv4/IPv6 share labeling
+{
+  async function runFeatures(fetchImpl) {
+    const fById = new Map(htmlIds.map((id) => [id, new FakeEl('div', id)]));
+    let visHandler = null;
+    const fDoc = {
+      hidden: true,
+      getElementById: (id) => fById.get(id),
+      createElement: (tag) => new FakeEl(tag),
+      addEventListener: (ev, fn) => { if (ev === 'visibilitychange') visHandler = fn; },
+    };
+    const fCtx = vm.createContext({
+      document: fDoc, fetch: fetchImpl, setInterval: () => 0, setTimeout, clearTimeout, AbortController,
+      Number, String, Boolean, Array, Object, Math, Map, Set, Promise, Error, Date, console,
+    });
+    vm.runInContext(featuresJS, fCtx, { filename: 'features.js' });
+    fDoc.hidden = false;
+    visHandler();
+    await new Promise((r) => setTimeout(r, 10));
+    return fById;
+  }
+
+  // #20627 partial (one measured zero, one missing backend) + #20632 v4-only, v6-only, dual-family, legacy absent share_pct6.
+  const fPartial = await runFeatures(async (url) => {
+    if (url === '/api/v1/state/lb') {
+      return okJSON({
+        enabled: true, dataplane_stats_ok: true, dnat_sessions_active: 5, agents_active: 1,
+        vips: [{
+          name: 'web', address: '203.0.113.10', port: 443, protocol: 'tcp', mode: 'dnat', source: 'static-seed',
+          backends: [
+            { address: '10.0.1.11', weight: 100, packets: 0, stats_unavailable: false },
+            { address: '10.0.1.12', weight: 50, packets: 0, stats_unavailable: true },
+          ],
+        }],
+      });
+    }
+    if (url === '/api/v1/state/forwarding') {
+      return okJSON({
+        enabled: true, policies: [],
+        groups: [{
+          name: 'g1',
+          members: [
+            { name: 'm-v4', next_hop: '192.0.2.1', weight: 100, share_pct: 100, share_pct6: 0, admin: 'enabled', health: 'healthy', state: 'active', packets: 10 },
+            { name: 'm-v6', next_hop: '2001:db8::1', weight: 100, share_pct: 0, share_pct6: 100, admin: 'enabled', health: 'healthy', state: 'active', packets: 20 },
+            { name: 'm-dual', next_hop: '192.0.2.2', weight: 50, share_pct: 50, share_pct6: 50, admin: 'enabled', health: 'healthy', state: 'active', packets: 30 },
+            { name: 'm-legacy', next_hop: '192.0.2.3', weight: 25, share_pct: 50, admin: 'enabled', health: 'healthy', state: 'active', packets: 0 },
+          ],
+        }],
+      });
+    }
+    if (url === '/api/v1/state/bmp') return okJSON({ configured: false, state: 'off', peers: [] });
+    return okJSON([]);
+  });
+  const lbKVPartial = Object.fromEntries(fPartial.get('lb-kv').children.map((d) => [d.children[0].textContent, d.children[1].textContent]));
+  assert.equal(lbKVPartial['dnat sessions'], '5');
+  assert.equal(lbKVPartial['dp stats'], 'partial');
+  const lbBackCell = fPartial.get('lb-vip-table').querySelector('tbody').children[0].children[4].textContent;
+  assert.match(lbBackCell, /10\.0\.1\.11 w=100 \(0 pkts\)/, 'measured zero backend must show 0 pkts');
+  assert.match(lbBackCell, /10\.0\.1\.12 w=50 \(stats unavailable\)/, 'missing backend must show stats unavailable');
+
+  const fwdRows = fPartial.get('fwd-group-table').querySelector('tbody').children;
+  assert.equal(fwdRows[0].children[3].textContent, '100 (v4 100% / v6 0%)');
+  assert.equal(fwdRows[1].children[3].textContent, '100 (v4 0% / v6 100%)');
+  assert.equal(fwdRows[2].children[3].textContent, '50 (v4 50% / v6 50%)');
+  assert.equal(fwdRows[3].children[3].textContent, '25 (v4 50% / v6 n/a)');
+
+  // #20627 globally invalid snapshot renders no numeric counter readings while preserving weights.
+  const fInvalid = await runFeatures(async (url) => {
+    if (url === '/api/v1/state/lb') {
+      return okJSON({
+        enabled: true, dataplane_stats_ok: false, dnat_sessions_active: 0, agents_active: 0,
+        vips: [{
+          name: 'web', address: '203.0.113.10', port: 443, protocol: 'tcp', mode: 'dnat', source: 'static-seed',
+          backends: [{ address: '10.0.1.11', weight: 100, packets: 0, stats_unavailable: false }],
+        }],
+      });
+    }
+    if (url === '/api/v1/state/forwarding') return okJSON({ enabled: false, groups: [], policies: [] });
+    if (url === '/api/v1/state/bmp') return okJSON({ configured: false, state: 'off', peers: [] });
+    return okJSON([]);
+  });
+  const lbKVInvalid = Object.fromEntries(fInvalid.get('lb-kv').children.map((d) => [d.children[0].textContent, d.children[1].textContent]));
+  assert.equal(lbKVInvalid['dnat sessions'], 'unavailable');
+  assert.equal(lbKVInvalid['dp stats'], 'unavailable');
+  const lbBackInvalid = fInvalid.get('lb-vip-table').querySelector('tbody').children[0].children[4].textContent;
+  assert.match(lbBackInvalid, /10\.0\.1\.11 w=100 \(stats unavailable\)/);
+  assert.doesNotMatch(lbBackInvalid, /0 pkts/);
+}
+
+// #20704: Flow exporter table identifies instance/template/family and separates build_failed from failing live writer
+{
+  const { ctx, byId } = loadApp(async () => okJSON({}));
+  const failedGroup = {
+    protocol: 'ipfix', instance: 'inst-a', template: 'tmpl-bad', family: 'inet',
+    address: '198.51.100.10:4739', build_failed: true, healthy: false,
+    last_error: 'source address not assigned', write_attempts: 0, write_failures: 0,
+  };
+  const healthyGroup = {
+    protocol: 'ipfix', instance: 'inst-a', template: 'tmpl-good', family: 'inet',
+    address: '198.51.100.10:4739', build_failed: false, healthy: true,
+    write_attempts: 42, write_failures: 0,
+  };
+  const liveUnhealthy = {
+    protocol: 'netflow-v9', instance: 'inst-b', template: 'tmpl-live', family: 'inet6',
+    address: '2001:db8::9:2055', build_failed: false, healthy: false,
+    last_error: 'udp write refused', write_attempts: 0, write_failures: 0,
+  };
+
+  for (const order of [[failedGroup, healthyGroup, liveUnhealthy], [healthyGroup, failedGroup, liveUnhealthy]]) {
+    ctx.renderSessionsAndNAT(null, [], { collectors: order });
+    const rows = byId.get('export-table').querySelector('tbody').children;
+    assert.equal(rows.length, 3);
+    const byCollector = Object.fromEntries(rows.map((r) => [r.children[1].textContent, r]));
+    const fKey = Object.keys(byCollector).find((k) => k.includes('tmpl-bad'));
+    const hKey = Object.keys(byCollector).find((k) => k.includes('tmpl-good'));
+    const uKey = Object.keys(byCollector).find((k) => k.includes('tmpl-live'));
+    assert.ok(fKey && hKey && uKey, 'each exporter row must include template/instance/family identity');
+    assert.match(byCollector[fKey].children[2].textContent, /build failed: source address not assigned/);
+    assert.equal(byCollector[fKey].children[3].textContent, 'unavailable');
+    assert.equal(byCollector[fKey].children[4].textContent, 'unavailable');
+    assert.equal(byCollector[hKey].children[2].textContent, 'healthy');
+    assert.equal(byCollector[hKey].children[3].textContent, '42');
+    assert.equal(byCollector[hKey].children[4].textContent, '0');
+    assert.match(byCollector[uKey].children[2].textContent, /^failing: udp write refused/);
+    assert.equal(byCollector[uKey].children[3].textContent, '0');
+    assert.equal(byCollector[uKey].children[4].textContent, '0');
+  }
+}
+
+// #20716: A stalled /health response body aborts on deadline so sibling rates render and next fast tick completes
+{
+  const byId = new Map(htmlIds.map((id) => [id, new FakeEl('div', id)]));
+  byId.get('degraded').hidden = true;
+  byId.get('if-detail').hidden = true;
+  const doc = {
+    hidden: true,
+    getElementById: (id) => byId.get(id),
+    createElement: (tag) => new FakeEl(tag),
+    createElementNS: (_ns, tag) => new FakeEl(tag),
+    addEventListener: () => {},
+  };
+  let healthMode = 'stall-body';
+  let fastTicks = 0;
+  const fastTimeout = (fn, ms) => setTimeout(fn, ms >= 4000 ? 15 : ms);
+  const ctx = vm.createContext({
+    document: doc,
+    fetch: async (url, opts) => {
+      if (url === '/health') {
+        assert.ok(opts && opts.signal, 'fetchHealth must pass AbortController signal');
+        if (healthMode === 'stall-body') {
+          return { ok: true, status: 200, json: () => new Promise(() => {}) }; // body never settles
+        }
+        return {
+          ok: false, status: 503,
+          json: async () => ({ success: false, data: { status: 'degraded' }, error: 'compile failed' }),
+        };
+      }
+      if (url === '/api/v1/status') { fastTicks += 1; return okJSON({ uptime: '2h', dataplane_loaded: true, config_loaded: true, zone_count: 1, session_count: 1 }); }
+      if (url === '/api/v1/interfaces') return okJSON([{ name: 'ge-0/0/0', ifindex: 2, zone: 'trust' }]);
+      if (url.startsWith('/api/v1/rates')) return okJSON({ sampled: true, as_of: 1000, step_sec: 1, total: [{ t: 1000, rx_bps: 16000, tx_bps: 0, rx_pps: 20, tx_pps: 0, drop_pps: 0 }], interfaces: { 'ge-0/0/0': [{ t: 1000, rx_bps: 16000, tx_bps: 0, rx_pps: 20, tx_pps: 0, drop_pps: 0 }] } });
+      if (url === '/api/v1/security/vrrp') return okJSON({ instances: [] });
+      throw new Error('unexpected url: ' + url);
+    },
+    setInterval: () => 0, setTimeout: fastTimeout, clearTimeout, AbortController, encodeURIComponent,
+    Number, String, Boolean, Array, Object, Math, Map, Set, Promise, Error, Date, console,
+  });
+  vm.runInContext(appJS, ctx, { filename: 'app.js' });
+
+  await ctx.runPollFast();
+  assert.equal(fastTicks, 1);
+  assert.match(byId.get('degraded').textContent, /Health status: unavailable \(timeout\)/);
+  assert.match(byId.get('if-table').querySelector('tbody').children[0].children[2].textContent, /16\.0 kbps/, 'completed sibling rates must render despite stalled /health');
+
+  // Subsequent fast tick recovers and renders structured timely 503 diagnostic.
+  healthMode = 'timely-503';
+  await ctx.runPollFast();
+  assert.equal(fastTicks, 2);
+  assert.match(byId.get('degraded').textContent, /Health status: degraded — compile failed/);
+}
+
+// #20851: Sparkline and detail chart scale by timestamps and split polylines across missing intervals
+{
+  const { ctx } = loadApp(async () => okJSON({}));
+  for (const cfg of [
+    { name: '1s/10m', stepSec: 1, windowSec: 600, even: [1000, 1001, 1002, 1003], gapped: [1000, 1001, 1300, 1301] },
+    { name: '60s/24h', stepSec: 60, windowSec: 86400, even: [100000, 100060, 100120, 100180], gapped: [100000, 100060, 140000, 140060] },
+  ]) {
+    const mk = (ts) => ts.map((t) => ({ t, rx_bps: 1000, tx_bps: 500 }));
+    const evenSS = mk(cfg.even);
+    const gapSS = mk(cfg.gapped);
+    const evenOpts = { stepSec: cfg.stepSec, windowSec: cfg.windowSec, asOf: cfg.even[cfg.even.length - 1] };
+    const gapOpts = { stepSec: cfg.stepSec, windowSec: cfg.windowSec, asOf: cfg.gapped[cfg.gapped.length - 1] };
+
+    const spEven = ctx.spark(evenSS, evenOpts);
+    const spGap = ctx.spark(gapSS, gapOpts);
+    const spEvenRx = spEven.children.filter((c) => c.tagName === 'POLYLINE' && c.attrs.class === 'rx');
+    const spGapRx = spGap.children.filter((c) => c.tagName === 'POLYLINE' && c.attrs.class === 'rx');
+    assert.equal(spEvenRx.length, 1, cfg.name + ' spark even series should emit 1 rx polyline');
+    assert.equal(spGapRx.length, 2, cfg.name + ' spark gapped series must split into 2 rx polylines');
+    assert.notEqual(spEvenRx[0].attrs.points, spGapRx.map((p) => p.attrs.points).join(' '), cfg.name + ' spark x-positions must differ for gapped vs even');
+
+    const chEven = new FakeEl('svg');
+    const chGap = new FakeEl('svg');
+    ctx.chart(chEven, evenSS, evenOpts);
+    ctx.chart(chGap, gapSS, gapOpts);
+    const chEvenRx = chEven.children.filter((c) => c.tagName === 'POLYLINE' && c.attrs.class === 'rx');
+    const chGapRx = chGap.children.filter((c) => c.tagName === 'POLYLINE' && c.attrs.class === 'rx');
+    assert.equal(chEvenRx.length, 1, cfg.name + ' chart even series should emit 1 rx polyline');
+    assert.equal(chGapRx.length, 2, cfg.name + ' chart gapped series must split into 2 rx polylines');
+  }
+}
+
+console.log('ALL WebUI DOM behavioral tests PASSED (#19765-#19770, #19772, #19773, #19775, #19776, #20135, #20194, #20360, #20620, #20627, #20632, #20704, #20716, #20851)');
