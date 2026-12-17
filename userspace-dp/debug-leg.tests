@@ -62,6 +62,7 @@ xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::stop_for_link
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::teardown_publish_never_writes_ctrl_gen_and_resets_last_stamped_18603
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::transient_write_error_increments_errors_and_retries_next_publish_18603
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::view_store_writes_ctrl_gen_unconditionally_without_grant_18603
+xpf-userspace-dp	afxdp::coordinator::dpi_status::tests::dpi_telemetry_lifecycle_retires_departed_workers_without_double_count_20744
 xpf-userspace-dp	afxdp::coordinator::fib_dump::tests::fib_dump_carries_cluster_terminal_15742
 xpf-userspace-dp	afxdp::coordinator::fib_dump::tests::fib_dump_carries_reject_distinct_from_discard_15742
 xpf-userspace-dp	afxdp::coordinator::fib_dump::tests::fib_dump_lists_a_peer_owned_connected_prefix_19171
@@ -4689,6 +4690,7 @@ xpf-userspace-dp	session::session_limit_fanout_18640_tests::synced_copies_still_
 xpf-userspace-dp	session::session_limit_fanout_18640_tests::zone_move_moves_one_charge_per_node_18640
 xpf-userspace-dp	session::shared_limit_20306_tests::convert_cluster_synced_to_worker_local_import_balances_limits_and_dst_gate_20306
 xpf-userspace-dp	session::shared_limit_20306_tests::idle_inherited_shared_sessions_count_without_double_charging_20306
+xpf-userspace-dp	session::shared_limit_20306_tests::multi_worker_non_share_rank_materialization_does_not_double_charge_20642
 xpf-userspace-dp	session::shared_limit_20306_tests::multi_worker_shared_inherited_limit_partitions_once_per_node_20306
 xpf-userspace-dp	session::split_handshake_16223_tests::backup_origin_row_publishes_to_shared_16217
 xpf-userspace-dp	session::split_handshake_16223_tests::cache_hit_restamp_gate_fires_only_on_stage_transition_16217

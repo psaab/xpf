@@ -327,3 +327,102 @@ fn convert_cluster_synced_to_worker_local_import_balances_limits_and_dst_gate_20
     assert_eq!(table.session_limit_src_map_len(), 0);
     assert_eq!(table.session_limit_dec_underflows(), 0);
 }
+
+#[test]
+fn multi_worker_non_share_rank_materialization_does_not_double_charge_20642() {
+    let shared = Arc::new(ShardedSharedSessions::new());
+    let zone = 9u32;
+    let src = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1));
+    let dst = IpAddr::V4(Ipv4Addr::new(10, 77, 1, 1));
+
+    let synced = make_synced_import_entry(52_000, zone, src, dst, SessionOrigin::SyncImport, false);
+    let key = synced.key.clone();
+    shared.insert(key.clone(), synced);
+
+    let mut rank0 = SessionTable::new();
+    rank0.set_session_limit_active(true);
+    rank0.set_session_limit_shard(0, 2);
+    rank0.set_shared_sync_import_limits(shared.sync_import_limits());
+
+    let mut rank1 = SessionTable::new();
+    rank1.set_session_limit_active(true);
+    rank1.set_session_limit_shard(1, 2);
+    rank1.set_shared_sync_import_limits(shared.sync_import_limits());
+
+    let sum_src = |r0: &SessionTable, r1: &SessionTable| {
+        r0.session_limit_src_count(zone, src) + r1.session_limit_src_count(zone, src)
+    };
+    let sum_dst = |r0: &SessionTable, r1: &SessionTable| {
+        r0.session_limit_dst_count(zone, dst) + r1.session_limit_dst_count(zone, dst)
+    };
+
+    // 1. Before materialization: partitioned shares are [1, 0] -> node sum = (1, 1).
+    assert_eq!(rank0.session_limit_src_count(zone, src), 1);
+    assert_eq!(rank1.session_limit_src_count(zone, src), 0);
+    assert_eq!(sum_src(&rank0, &rank1), 1);
+    assert_eq!(sum_dst(&rank0, &rank1), 1);
+
+    let make_install = |origin: SessionOrigin| SessionInstall {
+        key: key.clone(),
+        decision: SessionDecision {
+            resolution: test_resolution_20306(),
+            nat: NatDecision::default(),
+            install_table_domain: 0,
+            install_table_check: 0,
+        },
+        metadata: test_metadata_20306(zone, false),
+        origin,
+        now_ns: 2_000,
+        protocol: crate::ip_proto::PROTO_TCP,
+        tcp_flags: crate::tcp_flags::TCP_ACK,
+        generation: 0,
+        session_id: 52_000,
+        tcp_close_class: 0,
+        tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+        persistent_lease_hold: None,
+        source_nat_static: None,
+        fwd_packets: 1,
+        rev_packets: 1,
+    };
+
+    // 2. Materialize FIRST on non-share rank 1 -> node sum MUST stay (1, 1), never (2, 2).
+    assert!(rank1.upsert_synced_with_origin(make_install(SessionOrigin::SharedMaterialize), true));
+    assert_eq!(
+        sum_src(&rank0, &rank1),
+        1,
+        "#20642: materializing inherited session on rank 1 must not double-charge source"
+    );
+    assert_eq!(
+        sum_dst(&rank0, &rank1),
+        1,
+        "#20642: materializing inherited session on rank 1 must not double-charge destination"
+    );
+
+    // 3. Aligned control: materializing on rank 0 as well still keeps node sum at (1, 1).
+    assert!(rank0.upsert_synced_with_origin(make_install(SessionOrigin::SharedMaterialize), true));
+    assert_eq!(sum_src(&rank0, &rank1), 1);
+    assert_eq!(sum_dst(&rank0, &rank1), 1);
+
+    // 4. Promotion on rank 1 transfers the single charge cleanly: shared index
+    //    retires SyncImport while rank 1 becomes counted SharedPromote.
+    shared.with_entry_mut(&key, |entry| {
+        if let Some(e) = entry {
+            e.origin = SessionOrigin::SharedPromote;
+        }
+    });
+    assert!(rank1.upsert_synced_with_origin(make_install(SessionOrigin::SharedPromote), true));
+    assert!(rank0.convert_cluster_synced_to_worker_local_import(&key));
+    assert_eq!(rank0.session_limit_src_count(zone, src), 0);
+    assert_eq!(rank1.session_limit_src_count(zone, src), 1);
+    assert_eq!(sum_src(&rank0, &rank1), 1);
+    assert_eq!(sum_dst(&rank0, &rank1), 1);
+
+    // 5. Removal across shared + workers drops totals back to (0, 0) with zero underflows.
+    shared.remove(&key);
+    rank1.delete(&key);
+    rank0.delete(&key);
+    assert_eq!(sum_src(&rank0, &rank1), 0);
+    assert_eq!(sum_dst(&rank0, &rank1), 0);
+    assert_eq!(rank0.session_limit_dec_underflows(), 0);
+    assert_eq!(rank1.session_limit_dec_underflows(), 0);
+}

@@ -571,3 +571,66 @@ fn mpls_wcmp_excludes_link_down_egress_and_restores_on_up_19667() {
         "healthy alternate link 12 must receive all 64 flows"
     );
 }
+
+#[test]
+fn mpls_select_nexthop_overflow_resolves_once_without_stale_fallback_20732() {
+    use crate::mpls::lfib::{MplsLfib, MplsNexthop};
+
+    let make_paths = |n: usize| -> Vec<MplsNexthop> {
+        (0..n)
+            .map(|i| MplsNexthop {
+                out_labels: smallvec::smallvec![1000 + i as u32],
+                egress_ifindex: 100 + i as i32,
+                tx_ifindex: 100 + i as i32,
+                vlan_id: 0,
+                next_hop_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, (i / 256) as u8, (i % 256) as u8 + 1))),
+                src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+                dst_mac: [0x02, 0xaa, 0x00, 0x00, (i >> 8) as u8, (i & 0xff) as u8],
+                mtu: 1500,
+                weight: 1,
+                is_php: false,
+                redundancy_group: 0,
+            })
+            .collect()
+    };
+
+    // 1. Exactly 32 paths (inline cap) and 33 paths (overflow): counting callback
+    //    must see EXACTLY ONE call per path, and bucket 32 of 33 selects path 32
+    //    even if path 0 would fail on a hypothetical second call.
+    for path_count in [32usize, 33usize] {
+        let paths = make_paths(path_count);
+        let mut calls = vec![0usize; path_count];
+        let target_hash = (path_count - 1) as u32;
+        let selected = MplsLfib::select_nexthop_resolved(&paths, target_hash, |nh| {
+            let idx = (nh.egress_ifindex - 100) as usize;
+            calls[idx] += 1;
+            if idx == 0 && calls[idx] > 1 {
+                return None;
+            }
+            Some(nh.dst_mac)
+        })
+        .expect("selection must succeed");
+        assert_eq!(
+            calls,
+            vec![1usize; path_count],
+            "#20732: select_nexthop_resolved must resolve each of {path_count} paths exactly once"
+        );
+        assert_eq!(
+            selected.0.egress_ifindex,
+            100 + (path_count - 1) as i32,
+            "#20732: bucket {} of {path_count} must select path {} (never stale path 0 fallback)",
+            path_count - 1,
+            path_count - 1
+        );
+        assert_eq!(selected.1, paths[path_count - 1].dst_mac);
+    }
+
+    // 2. Controls: no-neighbor returns None; single-eligible path returns that path.
+    let paths33 = make_paths(33);
+    assert!(MplsLfib::select_nexthop_resolved(&paths33, 32, |_| None).is_none());
+    let single = MplsLfib::select_nexthop_resolved(&paths33, 32, |nh| {
+        (nh.egress_ifindex == 117).then_some(nh.dst_mac)
+    })
+    .expect("single eligible path");
+    assert_eq!(single.0.egress_ifindex, 117);
+}

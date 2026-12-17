@@ -3,7 +3,7 @@ mod bpf_maps;
 mod cos_leases;
 mod cos_state;
 mod ctrl_stamp;
-mod dpi_status;
+pub(in crate::afxdp) mod dpi_status;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use ctrl_stamp::{CtrlStamp, UserspaceCtrlGenValue};
@@ -1993,6 +1993,9 @@ impl Coordinator {
         let maps = self.bpf_maps.load();
         self.workers
             .stop_and_clear(maps.map_fd.as_ref(), maps.heartbeat_map_fd.as_ref());
+        // #20744: fold any remaining live worker DPI rows once into the retired
+        // process accumulator before a restarted worker generation can reuse IDs.
+        dpi_status::retire_all_worker_dpi_stats();
         if let Some(transport) = ipsec_inner_transport.as_ref() {
             for worker_id in &ipsec_inner_worker_ids {
                 let _ = transport.join_worker_after_termination(*worker_id);

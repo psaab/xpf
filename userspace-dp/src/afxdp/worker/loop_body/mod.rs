@@ -282,7 +282,10 @@ fn maybe_publish_worker_runtime_tick(
             }
         }
         runtime_atomics.publish(wr_counters, loop_now_ns);
-        crate::dpi::worker::publish_worker_stats(worker_id, &sessions.dpi.stats);
+        crate::afxdp::coordinator::dpi_status::publish_worker_dpi_stats(
+            worker_id,
+            &sessions.dpi.stats,
+        );
         reconcile::publish_worker_cold_path_counters(bindings, cold_path_atomics);
         *wr_last_publish_ns = loop_now_ns;
         return true;
@@ -1964,6 +1967,12 @@ pass). Logged once per worker.",
             }
         }
     }
+    // #20744: fold this worker's final DPI counters into the retired process
+    // accumulator before thread exit so restarts never mix reset and departed totals.
+    crate::afxdp::coordinator::dpi_status::retire_worker_dpi_stats(
+        worker_id,
+        &sessions.dpi.stats,
+    );
     finish_worker_loop(
         &mut bindings,
         forwarding.as_ref(),

@@ -189,6 +189,7 @@ impl super::SessionTable {
         limits: std::sync::Arc<SharedSyncImportLimitIndex>,
     ) {
         self.shared_sync_import_limits = Some(limits);
+        self.rebuild_session_limit_counts();
     }
 
     #[inline]

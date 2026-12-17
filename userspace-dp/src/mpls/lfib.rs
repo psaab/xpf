@@ -557,34 +557,55 @@ impl MplsLfib {
             }
             return Some((&paths[resolved_idx[0]], resolved_mac[0]));
         }
-        let mut eligible_weight = 0u32;
-        let mut first_eligible: Option<(&'a MplsNexthop, [u8; 6])> = None;
-        for path in paths {
-            if let Some(mac) = resolve(path) {
-                if first_eligible.is_none() {
-                    first_eligible = Some((path, mac));
+        // #20732: overflow (>32 paths) retains each resolved `(idx, mac, weight)`
+        // tuple ONCE in a thread-local reusable worker scratch buffer (falling back
+        // to a local Vec if reentrantly borrowed) so every candidate path is resolved
+        // at most once per packet with zero steady-state per-packet heap allocations
+        // and zero stale pass-1 fallback MACs.
+        thread_local! {
+            static OVERFLOW_NEXTHOP_SCRATCH: std::cell::RefCell<Vec<(usize, [u8; 6], u32)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut select_with_scratch =
+            |scratch: &mut Vec<(usize, [u8; 6], u32)>| -> Option<(&'a MplsNexthop, [u8; 6])> {
+                scratch.clear();
+                if scratch.capacity() < paths.len() {
+                    scratch.reserve(paths.len());
                 }
-                eligible_weight = eligible_weight.saturating_add(u32::from(path.weight.max(1)));
-            }
-        }
-        if eligible_weight == 0 {
-            return None;
-        }
-        if eligible_weight <= 1 {
-            return first_eligible;
-        }
-        let target = flow_hash % eligible_weight;
-        let mut acc = 0u32;
-        for path in paths {
-            let Some(mac) = resolve(path) else {
-                continue;
+                let mut eligible_weight = 0u32;
+                for (idx, path) in paths.iter().enumerate() {
+                    if let Some(mac) = resolve(path) {
+                        let w = u32::from(path.weight.max(1));
+                        scratch.push((idx, mac, w));
+                        eligible_weight = eligible_weight.saturating_add(w);
+                    }
+                }
+                if scratch.is_empty() || eligible_weight == 0 {
+                    return None;
+                }
+                if scratch.len() == 1 || eligible_weight <= 1 {
+                    let (idx, mac, _) = scratch[0];
+                    return Some((&paths[idx], mac));
+                }
+                let target = flow_hash % eligible_weight;
+                let mut acc = 0u32;
+                for &(idx, mac, w) in scratch.iter() {
+                    acc = acc.saturating_add(w);
+                    if target < acc {
+                        return Some((&paths[idx], mac));
+                    }
+                }
+                let (idx, mac, _) = scratch[0];
+                Some((&paths[idx], mac))
             };
-            acc = acc.saturating_add(u32::from(path.weight.max(1)));
-            if target < acc {
-                return Some((path, mac));
+        OVERFLOW_NEXTHOP_SCRATCH.with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                select_with_scratch(&mut scratch)
+            } else {
+                let mut fallback = Vec::with_capacity(paths.len());
+                select_with_scratch(&mut fallback)
             }
-        }
-        first_eligible
+        })
     }
 }
 

@@ -5273,6 +5273,15 @@ impl SessionTable {
         if is_reverse || !install::session_limit_origin_counted(origin) {
             return false;
         }
+        // #20642: when the authoritative `SharedSyncImportLimitIndex` is attached,
+        // `SharedMaterialize` rows stay charged once node-wide by the shared index
+        // until promoted (`SharedPromote`) or removed, so materializing on a rank
+        // whose partitioned share is 0 never adds a second node-wide charge.
+        if self.shared_sync_import_limits.is_some()
+            && matches!(origin, SessionOrigin::SharedMaterialize)
+        {
+            return false;
+        }
         if matches!(origin, SessionOrigin::SyncImport | SessionOrigin::SyncLiveness) {
             return self.session_limit_charges_fanout_copy(key);
         }
