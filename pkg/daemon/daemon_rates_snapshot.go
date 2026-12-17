@@ -22,82 +22,39 @@ func (d *Daemon) liveAPIRatesSnapshot(window time.Duration, iface string) (api.R
 	return srv.RatesSnapshot(window, iface), true
 }
 
+// ratesSnapshotFromResponse transfers an already-detached api.RatesResponse
+// into the shared RatesSnapshot representation without copying per-interface
+// sample history slices (#20791).
+func ratesSnapshotFromResponse(r api.RatesResponse) grpcapi.RatesSnapshot {
+	return grpcapi.RatesSnapshot{
+		Sampled:               r.Sampled,
+		AsOf:                  r.AsOf,
+		Window:                r.Window,
+		StepSec:               r.StepSec,
+		Total:                 r.Total,
+		Interfaces:            r.Interfaces,
+		UnavailableInterfaces: r.UnavailableInterfaces,
+		PartialTotal:          r.PartialTotal,
+		OmittedInterfaces:     r.OmittedInterfaces,
+	}
+}
+
 // cliRatesSnapshot adapts the live API server's rolling rate history ring for
-// local CLI `show interfaces rates [1s|1m]` (#19588, #19772-#19776).
+// local CLI `show interfaces rates [1s|1m]` (#19588, #19772-#19776, #20791).
 func (d *Daemon) cliRatesSnapshot(window time.Duration, iface string) cli.RatesSnapshot {
 	r, ok := d.liveAPIRatesSnapshot(window, iface)
 	if !ok {
 		return cli.RatesSnapshot{Window: window.String(), StepSec: 1}
 	}
-	convert := func(in []api.RateSample) []cli.RateSample {
-		out := make([]cli.RateSample, len(in))
-		for i, s := range in {
-			out[i] = cli.RateSample{
-				Time:                      s.Time,
-				RxBps:                     s.RxBps,
-				TxBps:                     s.TxBps,
-				RxPps:                     s.RxPps,
-				TxPps:                     s.TxPps,
-				DropPps:                   s.DropPps,
-				ActiveSessions:            s.ActiveSessions,
-				ActiveSessionsUnavailable: s.ActiveSessionsUnavailable,
-			}
-		}
-		return out
-	}
-	out := cli.RatesSnapshot{
-		Sampled:               r.Sampled,
-		AsOf:                  r.AsOf,
-		Window:                r.Window,
-		StepSec:               r.StepSec,
-		Total:                 convert(r.Total),
-		Interfaces:            make(map[string][]cli.RateSample, len(r.Interfaces)),
-		UnavailableInterfaces: append([]string(nil), r.UnavailableInterfaces...),
-		PartialTotal:          r.PartialTotal,
-		OmittedInterfaces:     r.OmittedInterfaces,
-	}
-	for k, v := range r.Interfaces {
-		out.Interfaces[k] = convert(v)
-	}
-	return out
+	return ratesSnapshotFromResponse(r)
 }
 
 // grpcRatesSnapshot adapts the live API server's rolling rate history ring for
-// remote CLI `show interfaces rates [1s|1m]` over gRPC ShowText (#19588, #19772-#19776).
+// remote CLI `show interfaces rates [1s|1m]` over gRPC ShowText (#19588, #19772-#19776, #20791).
 func (d *Daemon) grpcRatesSnapshot(window time.Duration, iface string) grpcapi.RatesSnapshot {
 	r, ok := d.liveAPIRatesSnapshot(window, iface)
 	if !ok {
 		return grpcapi.RatesSnapshot{Window: window.String(), StepSec: 1}
 	}
-	convert := func(in []api.RateSample) []grpcapi.RateSample {
-		out := make([]grpcapi.RateSample, len(in))
-		for i, s := range in {
-			out[i] = grpcapi.RateSample{
-				Time:                      s.Time,
-				RxBps:                     s.RxBps,
-				TxBps:                     s.TxBps,
-				RxPps:                     s.RxPps,
-				TxPps:                     s.TxPps,
-				DropPps:                   s.DropPps,
-				ActiveSessions:            s.ActiveSessions,
-				ActiveSessionsUnavailable: s.ActiveSessionsUnavailable,
-			}
-		}
-		return out
-	}
-	out := grpcapi.RatesSnapshot{
-		Sampled:               r.Sampled,
-		AsOf:                  r.AsOf,
-		Window:                r.Window,
-		StepSec:               r.StepSec,
-		Total:                 convert(r.Total),
-		Interfaces:            make(map[string][]grpcapi.RateSample, len(r.Interfaces)),
-		UnavailableInterfaces: append([]string(nil), r.UnavailableInterfaces...),
-		PartialTotal:          r.PartialTotal,
-		OmittedInterfaces:     r.OmittedInterfaces,
-	}
-	for k, v := range r.Interfaces {
-		out.Interfaces[k] = convert(v)
-	}
-	return out
+	return ratesSnapshotFromResponse(r)
 }

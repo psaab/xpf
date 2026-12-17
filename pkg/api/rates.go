@@ -17,6 +17,7 @@ import (
 	"github.com/psaab/xpf/pkg/dataplane"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/flowexport"
+	"github.com/psaab/xpf/pkg/grpcapi"
 	"github.com/vishvananda/netlink"
 )
 
@@ -81,16 +82,9 @@ const (
 )
 
 // RateSample is a single point-in-time traffic rate and active session sample.
-type RateSample struct {
-	Time                      int64   `json:"t"`
-	RxBps                     float64 `json:"rx_bps"`
-	TxBps                     float64 `json:"tx_bps"`
-	RxPps                     float64 `json:"rx_pps"`
-	TxPps                     float64 `json:"tx_pps"`
-	DropPps                   float64 `json:"drop_pps"`
-	ActiveSessions            int     `json:"active_sessions,omitempty"`
-	ActiveSessionsUnavailable bool    `json:"active_sessions_unavailable,omitempty"`
-}
+// Aliased to grpcapi.RateSample so detached ring snapshots are reused directly
+// by CLI and gRPC renderers without copying per-interface history (#20791).
+type RateSample = grpcapi.RateSample
 
 // RatesResponse is the JSON payload returned by GET /api/v1/rates.
 type RatesResponse struct {

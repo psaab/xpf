@@ -6,32 +6,15 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/cliterm"
+	"github.com/psaab/xpf/pkg/grpcapi"
 )
 
-// RateSample mirrors api.RateSample so pkg/cli stays decoupled from pkg/api (#19588).
-type RateSample struct {
-	Time                      int64
-	RxBps                     float64
-	TxBps                     float64
-	RxPps                     float64
-	TxPps                     float64
-	DropPps                   float64
-	ActiveSessions            int
-	ActiveSessionsUnavailable bool
-}
+// RateSample aliases grpcapi.RateSample so local CLI, gRPC, and REST share
+// detached rate history slices without duplicating sample arrays (#19588, #20791).
+type RateSample = grpcapi.RateSample
 
-// RatesSnapshot mirrors api.RatesResponse for `show interfaces rates` (#19588).
-type RatesSnapshot struct {
-	Sampled               bool
-	AsOf                  int64
-	Window                string
-	StepSec               int
-	Total                 []RateSample
-	Interfaces            map[string][]RateSample
-	UnavailableInterfaces []string
-	PartialTotal          bool
-	OmittedInterfaces     int
-}
+// RatesSnapshot aliases grpcapi.RatesSnapshot for local `show interfaces rates` (#19588, #20791).
+type RatesSnapshot = grpcapi.RatesSnapshot
 
 func (c *CLI) showInterfacesRates(arg string) error {
 	window := 10 * time.Minute
@@ -166,14 +149,43 @@ func formatHumanRate(v float64, unit string) string {
 }
 
 // renderRateSparkline compresses the full sample window into a fixed-width
-// ASCII sparkline using max-per-bucket aggregation (#19777).
+// ASCII sparkline using max-per-bucket aggregation without allocating an
+// intermediate full-history scalar slice (#19777, #20791).
 func renderRateSparkline(samples []RateSample, width int) string {
-	if len(samples) == 0 || width <= 0 {
+	n := len(samples)
+	if n == 0 || width <= 0 {
 		return ""
 	}
-	totals := make([]float64, len(samples))
-	for i, s := range samples {
-		totals[i] = s.RxBps + s.TxBps
+	var stackBuf [32]float64
+	outLen := n
+	if n > width {
+		outLen = width
 	}
-	return cliterm.RenderRateSparkline(totals, width)
+	var buckets []float64
+	if outLen <= len(stackBuf) {
+		buckets = stackBuf[:outLen]
+	} else {
+		buckets = make([]float64, outLen)
+	}
+	if n <= width {
+		for i, s := range samples {
+			buckets[i] = s.RxBps + s.TxBps
+		}
+	} else {
+		for i := range width {
+			start := (i * n) / width
+			end := ((i + 1) * n) / width
+			if end <= start {
+				end = start + 1
+			}
+			var bMax float64
+			for j := start; j < end && j < n; j++ {
+				if v := samples[j].RxBps + samples[j].TxBps; v > bMax {
+					bMax = v
+				}
+			}
+			buckets[i] = bMax
+		}
+	}
+	return cliterm.RenderRateSparkline(buckets, width)
 }
