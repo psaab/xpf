@@ -433,17 +433,20 @@ func (c *CLI) showFirewallFilter(name, requestedFamily string) error {
 // generation, and otherwise prints a prominent compiled-desired / drift banner
 // so the operator is not misled.
 func (c *CLI) showEffectiveFirewallFilters(family string) error {
-	cfg := c.store.ActiveConfig()
+	family = strings.TrimSpace(family)
+	if family != "" && family != "inet" && family != "inet6" {
+		if c.store.ActiveConfig() == nil {
+			fmt.Println("No active configuration")
+			return nil
+		}
+		fmt.Printf("invalid family: %s\n", family)
+		return nil
+	}
+	cfg, snaps, liveness := c.captureEffectiveFirewallSnapshots()
 	if cfg == nil {
 		fmt.Println("No active configuration")
 		return nil
 	}
-	family = strings.TrimSpace(family)
-	if family != "" && family != "inet" && family != "inet6" {
-		fmt.Printf("invalid family: %s\n", family)
-		return nil
-	}
-	snaps := dpuserspace.BuildFirewallFilterSnapshots(cfg)
 	matched := make([]int, 0, len(snaps))
 	for i := range snaps {
 		if family != "" && snaps[i].Family != family {
@@ -459,28 +462,65 @@ func (c *CLI) showEffectiveFirewallFilters(family string) error {
 		}
 		return nil
 	}
-	c.printFirewallEffectiveBanner()
+	c.printFirewallEffectiveBannerFor(liveness)
 	for _, i := range matched {
 		renderEffectiveFilterSnapshot(&snaps[i])
 	}
 	return nil
 }
 
+// captureEffectiveFirewallSnapshots captures the compiled active configuration
+// together with its store publication generation via ActiveConfigAndText,
+// builds the effective snapshots, acquires runtime liveness, and re-verifies
+// the publication generation (#20735). If a concurrent commit promotes a newer
+// configuration between snapshot build and liveness acquisition, it retries so
+// old filter terms are never certified beneath a newer acknowledged generation.
+// Under continuous churn it declines certification and marks the output
+// unverified.
+func (c *CLI) captureEffectiveFirewallSnapshots() (*config.Config, []dpuserspace.FirewallFilterSnapshot, firewallEffectiveLiveness) {
+	const maxAttempts = 3
+	var (
+		cfg   *config.Config
+		snaps []dpuserspace.FirewallFilterSnapshot
+		v     firewallEffectiveLiveness
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var pubGen uint64
+		cfg, _, pubGen = c.store.ActiveConfigAndText()
+		if cfg == nil {
+			return nil, nil, firewallEffectiveLiveness{}
+		}
+		snaps = dpuserspace.BuildFirewallFilterSnapshots(cfg)
+		v = c.firewallEffectiveLiveness()
+		_, _, postGen := c.store.ActiveConfigAndText()
+		if postGen == pubGen {
+			return cfg, snaps, v
+		}
+	}
+	v.determined = true
+	v.live = false
+	v.reason = "active configuration changed concurrently during snapshot capture (unverified)"
+	return cfg, snaps, v
+}
+
 // showEffectiveFirewallFilter renders the effective (compiled) snapshot for a
 // single named filter (#4422). Family "" auto-selects whichever family defines
 // the name (inet then inet6), matching showFirewallFilter.
 func (c *CLI) showEffectiveFirewallFilter(name, family string) error {
-	cfg := c.store.ActiveConfig()
+	family = strings.TrimSpace(family)
+	if family != "" && family != "inet" && family != "inet6" {
+		if c.store.ActiveConfig() == nil {
+			fmt.Println("No active configuration")
+			return nil
+		}
+		fmt.Printf("invalid family: %s\n", family)
+		return nil
+	}
+	cfg, snaps, liveness := c.captureEffectiveFirewallSnapshots()
 	if cfg == nil {
 		fmt.Println("No active configuration")
 		return nil
 	}
-	family = strings.TrimSpace(family)
-	if family != "" && family != "inet" && family != "inet6" {
-		fmt.Printf("invalid family: %s\n", family)
-		return nil
-	}
-	snaps := dpuserspace.BuildFirewallFilterSnapshots(cfg)
 	matched := make([]int, 0, len(snaps))
 	for i := range snaps {
 		if snaps[i].Name != name {
@@ -499,8 +539,8 @@ func (c *CLI) showEffectiveFirewallFilter(name, family string) error {
 		}
 		return nil
 	}
-	// #5067: same generation-liveness caveat as the all-filters view.
-	c.printFirewallEffectiveBanner()
+	// #5067/#20735: same generation-liveness caveat bound to the captured publication.
+	c.printFirewallEffectiveBannerFor(liveness)
 	for _, i := range matched {
 		renderEffectiveFilterSnapshot(&snaps[i])
 	}
@@ -652,7 +692,10 @@ func (c *CLI) printFirewallRawCounterWarning() {
 // operator is never misled into reading a compiled-desired-but-unapplied config
 // as what the dataplane is enforcing.
 func (c *CLI) printFirewallEffectiveBanner() {
-	v := c.firewallEffectiveLiveness()
+	c.printFirewallEffectiveBannerFor(c.firewallEffectiveLiveness())
+}
+
+func (c *CLI) printFirewallEffectiveBannerFor(v firewallEffectiveLiveness) {
 	switch {
 	case !v.determined:
 		fmt.Println("Note: dataplane status unavailable — the firewall filters below are")

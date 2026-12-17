@@ -73,6 +73,12 @@ type Snapshot struct {
 	Error   string // safe detail for a boot load, import, or initial credential-apply failure
 	UnixSec int64  // when the outcome was last updated
 	Failed  bool   // true for a fail-closed DB load, text-import, or initial credential-apply failure
+	// CurrentBootstrapKnown reports whether InBootstrap reflects live daemon
+	// runtime bootstrap mode (#20687). When true and InBootstrap is false,
+	// Render preserves the historical boot outcome/cause/timestamp in past
+	// tense and omits present-tense "is in bootstrap" recovery instructions.
+	CurrentBootstrapKnown bool
+	InBootstrap           bool
 }
 
 // explain returns the operator-facing meaning of a status. An UNKNOWN status
@@ -140,11 +146,26 @@ func Render(w io.Writer, s Snapshot) {
 	if s.Error != "" {
 		fmt.Fprintf(w, "  Error:    %s\n", s.Error)
 	}
+	if s.CurrentBootstrapKnown {
+		if s.InBootstrap {
+			fmt.Fprintln(w, "  Current:  bootstrap mode")
+		} else {
+			fmt.Fprintln(w, "  Current:  normal operation (exited bootstrap mode)")
+		}
+	}
 	// The remediation hint is gated on Failed, not on Error being non-empty:
 	// a failure whose detail was lost still needs to tell the operator what to
 	// do next, and a non-failure that somehow carries detail must not be
-	// dressed up as one.
+	// dressed up as one. When the caller reports live runtime mode and the box
+	// has already exited bootstrap (#20687), describe the failure as boot
+	// history rather than claiming the box is currently in bootstrap.
 	if s.Failed {
+		if s.CurrentBootstrapKnown && !s.InBootstrap && s.Status != StatusCredentialFailed {
+			fmt.Fprintln(w, "")
+			fmt.Fprintln(w, "  Boot-time import failed, but a subsequent configuration commit")
+			fmt.Fprintln(w, "  exited bootstrap mode; the box is no longer in bootstrap state.")
+			return
+		}
 		fmt.Fprintln(w, "")
 		switch s.Status {
 		case StatusCredentialFailed:

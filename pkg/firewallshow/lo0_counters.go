@@ -76,20 +76,47 @@ func WriteLo0KernelCounters(buf *strings.Builder, filter *config.FirewallFilter,
 	if filter == nil || len(counts) == 0 {
 		return
 	}
-	wanted := map[string]bool{}
+	// #20731: index authored `then count` names through the producer's own
+	// nftables encoder/parser so sanitized names (e.g. `colon:c` -> `colon_c`)
+	// join cleanly with ReadLo0Counters rows. Distinct authored names that
+	// normalize to the same kernel object are recorded together so the shared
+	// object renders once with an explicit label.
+	wanted := make(map[string][]string)
+	seenAuthored := make(map[string]map[string]bool)
 	for _, term := range filter.Terms {
-		if term != nil && term.Count != "" {
-			wanted[term.Count] = true
+		if term == nil || term.Count == "" {
+			continue
+		}
+		norm, ok := xnft.ParseLo0CounterName(xnft.Lo0CounterName(term.Count))
+		if !ok {
+			continue
+		}
+		if seenAuthored[norm] == nil {
+			seenAuthored[norm] = make(map[string]bool)
+		}
+		if !seenAuthored[norm][term.Count] {
+			seenAuthored[norm][term.Count] = true
+			wanted[norm] = append(wanted[norm], term.Count)
 		}
 	}
 	if len(wanted) == 0 {
 		return
 	}
+	emitted := make(map[string]bool, len(wanted))
 	for _, ctr := range counts {
-		if !wanted[ctr.Counter] {
+		authored := wanted[ctr.Counter]
+		if len(authored) == 0 || emitted[ctr.Counter] {
 			continue
 		}
-		fmt.Fprintf(buf, "    Kernel lo0 counter %s: %d packets, %d bytes (inet xpf_lo0 chain; includes host-stack traffic such as fxp0 that bypasses the helper)\n", ctr.Counter, ctr.Packets, ctr.Bytes)
+		emitted[ctr.Counter] = true
+		label := ctr.Counter
+		switch {
+		case len(authored) > 1:
+			label = fmt.Sprintf("%s (shared by %s)", ctr.Counter, strings.Join(authored, ", "))
+		case authored[0] != ctr.Counter:
+			label = fmt.Sprintf("%s (nft object %s)", authored[0], ctr.Counter)
+		}
+		fmt.Fprintf(buf, "    Kernel lo0 counter %s: %d packets, %d bytes (inet xpf_lo0 chain; includes host-stack traffic such as fxp0 that bypasses the helper)\n", label, ctr.Packets, ctr.Bytes)
 	}
 }
 
