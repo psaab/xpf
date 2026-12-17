@@ -707,3 +707,124 @@ fn trace_preserves_full_u32_zone_ids_across_filter_record_and_stages_19862() {
     .expect("dept5146 packet must match dept5146 filter");
     assert_eq!(b5146.record().ingress_zone_id, DEPT5146);
 }
+
+#[test]
+fn trace_stop_rejects_late_commit_from_outstanding_builder_20707() {
+    let hub = TraceHub::new();
+    let start_ns = 1_000_000_000u64;
+    let sid1 = hub.arm(
+        TraceSessionConfig {
+            max_packets: 16,
+            timeout_secs: 60,
+            ..Default::default()
+        },
+        start_ns,
+    );
+
+    // 1. Control: commit before stop succeeds.
+    let mut before_stop = hub
+        .maybe_start_packet(
+            start_ns + 100,
+            0,
+            10,
+            0,
+            0,
+            1,
+            6,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            12345,
+            443,
+            128,
+        )
+        .expect("before-stop builder");
+    before_stop.record_egress(TraceVerdict::Forward, 20, 0);
+    assert!(before_stop.commit(&hub, start_ns + 150));
+
+    // 2. Acquire a second builder BEFORE explicit stop.
+    let mut late_builder = hub
+        .maybe_start_packet(
+            start_ns + 200,
+            0,
+            10,
+            0,
+            0,
+            1,
+            6,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4)),
+            12346,
+            443,
+            128,
+        )
+        .expect("outstanding builder before stop");
+    late_builder.record_egress(TraceVerdict::Forward, 20, 0);
+    let mut rec_late = late_builder.record().clone();
+
+    // 3. Explicit stop + snapshot.
+    hub.disarm_with_mask(None);
+    let snap_at_stop = hub.snapshot(start_ns + 300);
+    assert!(!snap_at_stop.armed);
+    assert_eq!(snap_at_stop.session_id, sid1);
+    assert_eq!(snap_at_stop.records.len(), 1);
+
+    // 4. Late commit from the pre-stop same-session builder MUST be rejected,
+    //    and subsequent snapshots MUST remain identical to `snap_at_stop`.
+    assert!(
+        !late_builder.commit(&hub, start_ns + 350),
+        "#20707: outstanding builder from stopped session must be rejected after disarm"
+    );
+    let snap_after = hub.snapshot(start_ns + 400);
+    assert!(!snap_after.armed);
+    assert_eq!(snap_after.session_id, sid1);
+    assert_eq!(
+        snap_after.records.len(),
+        snap_at_stop.records.len(),
+        "#20707: stopped trace snapshot must remain immutable"
+    );
+    assert_eq!(snap_after.captured_packets, 1);
+
+    // 5. Replacement-session control: re-arming session 2 still rejects session 1 record,
+    //    and deadline expiry via non-blocking `check_expiry_with_mask` + `snapshot_with_mask`
+    //    quiesces & rejects pre-expiry builders without spinning on workers (#20707).
+    let sid2 = hub.arm(
+        TraceSessionConfig {
+            max_packets: 16,
+            timeout_secs: 1,
+            ..Default::default()
+        },
+        start_ns + 500,
+    );
+    assert_ne!(sid1, sid2);
+    assert!(!hub.commit_record_with_mask(sid1, &mut rec_late, start_ns + 550, None));
+    assert_eq!(hub.snapshot(start_ns + 600).records.len(), 0);
+
+    let mut pre_expiry_builder = hub
+        .maybe_start_packet(
+            start_ns + 700,
+            0,
+            10,
+            0,
+            0,
+            1,
+            6,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6)),
+            12347,
+            443,
+            128,
+        )
+        .expect("pre-expiry builder");
+    pre_expiry_builder.record_egress(TraceVerdict::Forward, 20, 0);
+    // Worker-side non-blocking expiry check past the 1s deadline closes admissions.
+    let expired_ns = start_ns + 2_000_000_000;
+    assert!(!hub.check_expiry_with_mask(expired_ns, None));
+    // Even if commit is attempted with a stale pre-expiry timestamp, closed bit rejects it.
+    assert!(
+        !pre_expiry_builder.commit(&hub, start_ns + 800),
+        "#20707: pre-expiry builder must be rejected after check_expiry closes admissions"
+    );
+    let snap_expired = hub.snapshot(expired_ns);
+    assert!(!snap_expired.armed);
+    assert_eq!(snap_expired.records.len(), 0);
+}

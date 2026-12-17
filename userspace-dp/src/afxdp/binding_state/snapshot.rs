@@ -12,11 +12,23 @@
 use super::*;
 
 impl BindingLiveState {
+    #[cfg(test)]
     pub(in crate::afxdp) fn snapshot(&self) -> BindingLiveSnapshot {
+        self.snapshot_with_flow_map().0
+    }
+
+    /// #20602 / #20822: take one coherent `BindingLiveSnapshot` alongside the
+    /// exact `Arc<FlowWorkerMapSnapshot>` that populated `flow_worker_map_truncated`
+    /// so `refresh_bindings` and `flow_worker_map` derive both the per-binding
+    /// completeness bit and exported flow rows from a single publication.
+    pub(in crate::afxdp) fn snapshot_with_flow_map(
+        &self,
+    ) -> (BindingLiveSnapshot, Arc<FlowWorkerMapSnapshot>) {
         let now_wall = Utc::now();
         let now_mono = monotonic_nanos();
         let session_delta_pending = crate::sync_util::lock_tolerant(&self.pending_session_deltas).len() as u64;
         let shared_umem_status = crate::sync_util::lock_tolerant(&self.shared_umem_status).clone();
+        let flow_map = self.flow_worker_map.load_full();
         // #6898 (A1-b5-F1): ONE load, both fields derived from it. These two
         // fields are two spellings of the same value -- the mode's name and
         // whether that mode is zero-copy -- so reading the atomic twice lets a
@@ -30,14 +42,14 @@ impl BindingLiveState {
         // not a release/acquire handshake -- but they must come from a single
         // observation of the atomic, not two.
         let bind_mode = XskBindMode::from_u8(self.bind_mode.load(Ordering::Relaxed));
-        BindingLiveSnapshot {
+        let snap = BindingLiveSnapshot {
             bound: self.bound.load(Ordering::Relaxed),
             xsk_registered: self.xsk_registered.load(Ordering::Relaxed),
             xsk_bind_mode: bind_mode.as_str().to_string(),
             zero_copy: bind_mode.is_zerocopy(),
             socket_fd: self.socket_fd.load(Ordering::Relaxed),
             hugepage_backed: self.hugepage_backed.load(Ordering::Relaxed),
-            flow_worker_map_truncated: self.flow_worker_map.load().truncated,
+            flow_worker_map_truncated: flow_map.truncated,
             umem_fallback_bytes_total: super::super::umem::umem_fallback_bytes_total(),
             socket_ifindex: self.socket_ifindex.load(Ordering::Relaxed),
             socket_queue_id: self.socket_queue_id.load(Ordering::Relaxed),
@@ -512,7 +524,8 @@ impl BindingLiveState {
                 .owner_profile_owner
                 .tx_kick_batch_descriptors
                 .load(Ordering::Relaxed),
-        }
+        };
+        (snap, flow_map)
     }
 
     /// #709: copy a histogram bucket array under `Relaxed`. Inline to

@@ -476,6 +476,12 @@ pub struct Coordinator {
     /// #20100: Control-plane RFC 2890 GRE sequence cache retained across
     /// reconciles, link flaps, and HA takeovers.
     pub(in crate::afxdp) gre_seq_cache: crate::afxdp::types::GreSeqCache,
+    /// #20602 / #20822: flow-worker map projection pinned during `refresh_bindings`
+    /// from the exact same per-binding `FlowWorkerMapSnapshot` `Arc`s that
+    /// populated `BindingStatus.flow_worker_map_truncated`, consumed by the
+    /// immediately following `flow_worker_map()` call during status assembly.
+    pub(in crate::afxdp) pinned_flow_worker_map:
+        Mutex<Option<(Vec<crate::protocol::FlowWorkerStatus>, bool)>>,
     /// #7209: shared behind one `Arc` so a session-domain handle can hold the
     /// SAME manager the coordinator mutates through, rather than a snapshot of
     /// it. Every `SessionManager` method already takes `&self` — its maps are
@@ -870,6 +876,7 @@ impl Coordinator {
             lb,
             pktio,
             gre_seq_cache: crate::afxdp::types::GreSeqCache::new(),
+            pinned_flow_worker_map: Mutex::new(None),
             sessions,
             forwarding,
             fabric_plan_replan_required: false,

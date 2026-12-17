@@ -1495,26 +1495,56 @@ impl super::Coordinator {
     }
 
     pub fn flow_worker_map(&self) -> (Vec<crate::protocol::FlowWorkerStatus>, bool) {
-        const FLOW_WORKER_MAP_MAX_ROWS: usize = 4096;
-        let mut out = Vec::new();
-        let mut truncated = false;
-        for live in self.workers.live.values() {
-            if out.len() >= FLOW_WORKER_MAP_MAX_ROWS {
-                truncated = true;
-                break;
-            }
-            let (rows, binding_truncated) = live.flow_worker_map_snapshot();
-            truncated |= binding_truncated;
-            for row in rows {
-                if out.len() >= FLOW_WORKER_MAP_MAX_ROWS {
-                    truncated = true;
-                    break;
-                }
-                out.push(row);
-            }
+        // #20602 / #20822: consume the exact pinned projection computed during
+        // the paired `refresh_bindings` pass so rows and per-binding truncation
+        // flags always reflect the same worker snapshot publication.
+        if let Some(pinned) = self
+            .pinned_flow_worker_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return pinned;
         }
+        let mut pinned_maps: std::collections::BTreeMap<u32, Arc<FlowWorkerMapSnapshot>> =
+            std::collections::BTreeMap::new();
+        for (&slot, live) in &self.workers.live {
+            pinned_maps.insert(slot, live.snapshot_with_flow_map().1);
+        }
+        let (out, truncated, _omitted) = assemble_flow_worker_map_from_pinned(&pinned_maps);
         (out, truncated)
     }
+}
+
+/// #20602 / #20822: assemble the bounded process-wide `flow_worker_map` from
+/// one pinned `FlowWorkerMapSnapshot` per slot in ascending slot order, and
+/// return the exact set of slots whose rows were partially or completely
+/// omitted by the 4096-row global cap so `refresh_bindings` marks each of
+/// those bindings `flow_worker_map_truncated = true` independently of whether
+/// any earlier binding also hit its local 256-row cap.
+pub(super) fn assemble_flow_worker_map_from_pinned(
+    pinned_maps: &std::collections::BTreeMap<u32, Arc<FlowWorkerMapSnapshot>>,
+) -> (Vec<crate::protocol::FlowWorkerStatus>, bool, FastSet<u32>) {
+    const FLOW_WORKER_MAP_MAX_ROWS: usize = 4096;
+    let mut out = Vec::new();
+    let mut global_truncated = false;
+    let mut globally_omitted_slots: FastSet<u32> = FastSet::default();
+    for (&slot, map_arc) in pinned_maps {
+        global_truncated |= map_arc.truncated;
+        let remaining = FLOW_WORKER_MAP_MAX_ROWS.saturating_sub(out.len());
+        let take = map_arc.rows.len().min(remaining);
+        if take > 0 {
+            out.extend(map_arc.rows[..take].iter().cloned());
+        }
+        if map_arc.rows.len() > take {
+            global_truncated = true;
+            globally_omitted_slots.insert(slot);
+        }
+    }
+    (out, global_truncated, globally_omitted_slots)
+}
+
+impl Coordinator {
 
     pub fn drain_session_deltas(&self, max: usize) -> Vec<SessionDeltaInfo> {
         self.drain_session_deltas_attributed(max).0

@@ -36,10 +36,18 @@ use super::*;
 
 impl Coordinator {
     pub fn refresh_bindings(&mut self, bindings: &mut [BindingStatus]) {
+        // #20602 / #20822: pin ONE `FlowWorkerMapSnapshot` Arc per live binding
+        // during `refresh_bindings` so `BindingStatus.flow_worker_map_truncated`
+        // and the subsequent `flow_worker_map()` rows are guaranteed coherent
+        // from the exact same worker publication, and any binding whose rows
+        // are omitted by the 4096-row process cap is explicitly flagged truncated.
+        let mut pinned_maps: std::collections::BTreeMap<u32, Arc<FlowWorkerMapSnapshot>> =
+            std::collections::BTreeMap::new();
         for binding in bindings.iter_mut() {
             if let Some(live) = self.workers.live.get(&binding.slot) {
-                let snap = live.snapshot();
+                let (snap, flow_map) = live.snapshot_with_flow_map();
                 copy_live_snapshot(binding, snap);
+                pinned_maps.insert(binding.slot, flow_map);
             } else {
                 zero_unbound_slot(binding);
                 // #8558: re-publish the TERMINAL bind-failure cause for this
@@ -66,6 +74,26 @@ impl Coordinator {
                 }
             }
         }
+        // Include any live slot absent from `bindings` so the pinned map
+        // matches `self.workers.live` slot ordering completely.
+        for (&slot, live) in &self.workers.live {
+            pinned_maps
+                .entry(slot)
+                .or_insert_with(|| live.snapshot_with_flow_map().1);
+        }
+        let (rows, global_truncated, globally_omitted_slots) =
+            super::status::assemble_flow_worker_map_from_pinned(&pinned_maps);
+        if !globally_omitted_slots.is_empty() {
+            for binding in bindings.iter_mut() {
+                if globally_omitted_slots.contains(&binding.slot) {
+                    binding.flow_worker_map_truncated = true;
+                }
+            }
+        }
+        *self
+            .pinned_flow_worker_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((rows, global_truncated));
         self.refresh_cos_owner_worker_map_from_binding_statuses(bindings);
     }
 }

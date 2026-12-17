@@ -119,12 +119,14 @@ xpf-userspace-dp	afxdp::coordinator::reconcile::teardown::tests::stop_inner_join
 xpf-userspace-dp	afxdp::coordinator::reconcile::teardown::tests::tear_down_drops_slow_path_when_adjudicated_or_delegated_inactive_19238
 xpf-userspace-dp	afxdp::coordinator::reconcile::teardown::tests::tear_down_no_rebind_joins_slowpath_even_with_held_arc_19323
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::fabric_trust_boundary_counters_round_trip_to_status_11061
+xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::flow_worker_map_marks_globally_omitted_bindings_truncated_despite_local_cap_20602
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::flow_worker_map_truncated_round_trips_live_to_status_to_zero_20058
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::hugepage_backing_round_trips_live_to_status_to_zero_10729
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::kernel_rx_ring_full_round_trip_to_status_15285
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::named_pre_l3_counters_round_trip_and_reset_10498
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::named_pre_l3_wire_keys_are_exact_10498
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::nat_fence_counters_round_trip_to_status_11066
+xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::refresh_bindings_and_flow_worker_map_pin_single_publication_20822
 xpf-userspace-dp	afxdp::coordinator::refresh_bindings::refresh_bindings_9956_tests::transit_drop_counters_round_trip_batch_to_status_to_reset_15941
 xpf-userspace-dp	afxdp::coordinator::snapshot_refresh::slow_path_mtu_refresh_tests::runtime_snapshot_refresh_reconciles_preserved_slow_path_mtu_13528
 xpf-userspace-dp	afxdp::coordinator::status::tests::drain_bulk_no_residue_does_not_arm_16630

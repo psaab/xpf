@@ -1603,6 +1603,9 @@ pub(super) struct FlowCache {
     /// Pre-mixed per-process keyed hash state cached inside the worker-owned
     /// `FlowCache` to eliminate per-packet `OnceLock` + key-schedule overhead.
     hash_state: crate::hot_hash_seed::HotPathSeededState,
+    /// #20893: reusable bounded top-`limit` candidate heap scratch so periodic
+    /// `active_flow_debug_entries` sweeps never allocate/grow up to `FLOW_CACHE_SIZE`.
+    debug_candidates_scratch: Vec<(usize, u64, u16, Option<u8>)>,
 }
 
 /// Saved metadata read by armed packet stage tracing on flow-cache hits (#19682).
@@ -1636,6 +1639,7 @@ impl FlowCache {
             scheduler_expired: false,
             held_compare_only: false,
             hash_state: crate::hot_hash_seed::HotPathSeededState::default(),
+            debug_candidates_scratch: Vec::new(),
         }
     }
 
@@ -1720,16 +1724,53 @@ impl FlowCache {
         &mut self,
         limit: usize,
     ) -> (u32, Vec<FlowCacheDebugEntry>, Vec<CoSActiveFlowCount>, bool) {
+        /// Candidate A is strictly BETTER than B iff A has more observed bytes,
+        /// or equal observed bytes with a smaller cache slot index (deterministic
+        /// tie-breaker matching the full-sort oracle).
+        #[inline]
+        fn is_better(a: &(usize, u64, u16, Option<u8>), b: &(usize, u64, u16, Option<u8>)) -> bool {
+            a.1 > b.1 || (a.1 == b.1 && a.0 < b.0)
+        }
+
+        /// Sift element at `idx` down in a min-heap where the root (`heap[0]`) is
+        /// the WORST element in the retained top-`limit` set (smallest bytes, then
+        /// largest slot index).
+        #[inline]
+        fn sift_down_worst(heap: &mut [(usize, u64, u16, Option<u8>)], mut idx: usize) {
+            let len = heap.len();
+            loop {
+                let left = idx * 2 + 1;
+                if left >= len {
+                    break;
+                }
+                let right = left + 1;
+                let worst_child = if right < len && is_better(&heap[left], &heap[right]) {
+                    right
+                } else {
+                    left
+                };
+                if is_better(&heap[idx], &heap[worst_child]) {
+                    heap.swap(idx, worst_child);
+                    idx = worst_child;
+                } else {
+                    break;
+                }
+            }
+        }
+
         let limit = limit.min(FLOW_CACHE_SIZE);
         let mut active = 0u32;
         let mut truncated = false;
         let mut cos_counts = BTreeMap::<(i32, u8), u32>::new();
-        // Lightweight candidate list so when `active > limit` we select the
-        // top-`limit` flows by `observed_bytes` (so elephant flows are never
-        // hidden behind mice in `flow_worker_map`) and only build
-        // `FlowCacheDebugEntry` for the winning `<= limit` rows.
-        let mut candidates: Vec<(usize, u64, u16, Option<u8>)> =
-            Vec::with_capacity(limit.min(64));
+        // #20893: reuse per-binding scratch bounded to `<= limit` (at most 256
+        // entries) instead of allocating a fresh Vec that grows to 4096 every
+        // 65 ms telemetry tick.
+        let candidates = &mut self.debug_candidates_scratch;
+        candidates.clear();
+        if limit > 0 && candidates.capacity() < limit {
+            candidates.reserve_exact(limit - candidates.len());
+        }
+        let mut heapified = false;
         // Copy the epoch to a local: the age math must run inside the
         // `iter_mut` borrow below, where `self.active_entry_age` (a
         // `&self` method) is not callable.
@@ -1769,18 +1810,29 @@ impl FlowCache {
                 truncated = true;
                 continue;
             }
-            candidates.push((slot_idx, entry.observed_bytes, age_epochs, effective_queue_id));
+            let cand = (slot_idx, entry.observed_bytes, age_epochs, effective_queue_id);
+            if candidates.len() < limit {
+                candidates.push(cand);
+            } else {
+                truncated = true;
+                if !heapified {
+                    // Build min-heap in O(limit) on the first overflow entry.
+                    for i in (0..candidates.len() / 2).rev() {
+                        sift_down_worst(candidates, i);
+                    }
+                    heapified = true;
+                }
+                if is_better(&cand, &candidates[0]) {
+                    candidates[0] = cand;
+                    sift_down_worst(candidates, 0);
+                }
+            }
         }
-        if limit > 0 && candidates.len() > limit {
-            truncated = true;
-            candidates.select_nth_unstable_by(limit - 1, |a, b| {
-                b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-            });
-            candidates.truncate(limit);
+        if truncated {
             candidates.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         }
         let mut rows = Vec::with_capacity(candidates.len());
-        for (slot_idx, _observed_bytes, age_epochs, effective_queue_id) in candidates {
+        for &(slot_idx, _observed_bytes, age_epochs, effective_queue_id) in candidates.iter() {
             let Some(entry) = self.entries[slot_idx].as_ref() else {
                 continue;
             };

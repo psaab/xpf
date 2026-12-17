@@ -85,8 +85,8 @@ pub(in crate::afxdp) use tx_inbox::{
 /// Atomically published flow-worker diagnostic payload.
 #[derive(Default)]
 pub(super) struct FlowWorkerMapSnapshot {
-    rows: Vec<crate::protocol::FlowWorkerStatus>,
-    truncated: bool,
+    pub(in crate::afxdp) rows: Vec<crate::protocol::FlowWorkerStatus>,
+    pub(in crate::afxdp) truncated: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1463,6 +1463,7 @@ impl BindingLiveState {
             .store(Arc::new(FlowWorkerMapSnapshot { rows, truncated }));
     }
 
+    #[cfg(test)]
     pub(in crate::afxdp) fn flow_worker_map_snapshot(
         &self,
     ) -> (Vec<crate::protocol::FlowWorkerStatus>, bool) {

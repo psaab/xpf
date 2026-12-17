@@ -3121,3 +3121,71 @@ fn conntrack_refresh_update_classifier_and_bounded_slice_errors_19861() {
     assert_eq!(e2big_cursors, ok_cursors);
     assert_eq!(e2big_errors, 3);
 }
+
+#[test]
+fn count_bpf_entries_distinguishes_exact_capped_and_error_20858() {
+    use crate::afxdp::bpf_map::{
+        BPF_SESSION_COUNT_CAP, BpfEntryCountStop, count_bpf_entries_with_next,
+    };
+
+    // 1. Exact exhaustion at 0, 2, and exact cap (10_000).
+    for total in [0u32, 2, BPF_SESSION_COUNT_CAP] {
+        let mut seen = 0u32;
+        let mut calls = 0u32;
+        let res = count_bpf_entries_with_next(
+            |first| {
+                calls += 1;
+                assert_eq!(first, seen == 0);
+                if seen < total {
+                    seen += 1;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            },
+            BPF_SESSION_COUNT_CAP,
+        );
+        assert_eq!(res.count, total);
+        assert_eq!(res.stop, BpfEntryCountStop::Exhausted);
+        assert_eq!(res.to_string(), total.to_string());
+        assert_eq!(calls, total + 1);
+    }
+
+    // 2. Large stable map (20_000 keys) -> stops at cap+1 probe, renders explicit lower bound.
+    let mut seen_large = 0u32;
+    let mut calls_large = 0u32;
+    let capped = count_bpf_entries_with_next(
+        |_first| {
+            calls_large += 1;
+            if seen_large < 20_000 {
+                seen_large += 1;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        },
+        BPF_SESSION_COUNT_CAP,
+    );
+    assert_eq!(capped.count, BPF_SESSION_COUNT_CAP);
+    assert_eq!(capped.stop, BpfEntryCountStop::Capped);
+    assert_eq!(calls_large, BPF_SESSION_COUNT_CAP + 1);
+    assert_eq!(capped.to_string(), ">=10000(capped)");
+    assert_ne!(capped.to_string(), BPF_SESSION_COUNT_CAP.to_string());
+
+    // 3. Early iterator error after 3 entries -> partial count + error indicator.
+    let mut seen_err = 0u32;
+    let errored = count_bpf_entries_with_next(
+        |_first| {
+            if seen_err < 3 {
+                seen_err += 1;
+                Ok(true)
+            } else {
+                Err(libc::EIO)
+            }
+        },
+        BPF_SESSION_COUNT_CAP,
+    );
+    assert_eq!(errored.count, 3);
+    assert_eq!(errored.stop, BpfEntryCountStop::Error(libc::EIO));
+    assert_eq!(errored.to_string(), format!(">=3(err={})", libc::EIO));
+}

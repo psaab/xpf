@@ -247,7 +247,7 @@ pub(super) fn emit_periodic_report(
         if let Some(b) = bindings.first() {
             count_bpf_session_entries(b.bpf_maps.session_map.fd)
         } else {
-            0
+            crate::afxdp::bpf_map::BpfEntryCount::exact(0)
         },
         binding_summary,
     );

@@ -318,6 +318,20 @@ impl AtomicTraceSlot {
     }
 }
 
+/// Bit 63 of `ActiveTrace::commit_state`: session closed — reject late builders (#20707).
+const TRACE_COMMIT_CLOSED_BIT: u64 = 1u64 << 63;
+const TRACE_COMMIT_COUNT_MASK: u64 = !TRACE_COMMIT_CLOSED_BIT;
+
+/// RAII guard for an in-flight `TraceRecord` slot write (#20707).
+struct TraceCommitGuard<'a>(&'a ActiveTrace);
+
+impl Drop for TraceCommitGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.commit_state.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Active bounded trace session shared across workers and control thread.
 pub(crate) struct ActiveTrace {
     pub session_id: u64,
@@ -325,7 +339,46 @@ pub(crate) struct ActiveTrace {
     pub max_packets: usize,
     pub deadline_ns: u64,
     pub next_slot: AtomicU64,
+    /// #20707: packed `(closed_bit << 63) | in_flight_committer_count`.
+    commit_state: AtomicU64,
     slots: Box<[AtomicTraceSlot]>,
+}
+
+impl ActiveTrace {
+    /// Non-blocking close of commit admissions (safe on AF_XDP worker threads, #20707).
+    #[inline]
+    fn close_admissions(&self) {
+        self.commit_state
+            .fetch_or(TRACE_COMMIT_CLOSED_BIT, Ordering::SeqCst);
+    }
+
+    /// Close commit admissions and wait for any already-admitted slot write to finish
+    /// so a stopped trace snapshot is strictly immutable (control thread only, #20707).
+    fn close_and_quiesce(&self) {
+        self.close_admissions();
+        while (self.commit_state.load(Ordering::Acquire) & TRACE_COMMIT_COUNT_MASK) != 0 {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn try_enter_commit(&self) -> Option<TraceCommitGuard<'_>> {
+        let mut cur = self.commit_state.load(Ordering::Acquire);
+        loop {
+            if (cur & TRACE_COMMIT_CLOSED_BIT) != 0 {
+                return None;
+            }
+            match self.commit_state.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(TraceCommitGuard(self)),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
 }
 
 /// Snapshot returned to the control socket / REST / CLI layer.
@@ -946,6 +999,7 @@ impl TraceHub {
             max_packets,
             deadline_ns: now_ns.saturating_add(timeout_secs.saturating_mul(1_000_000_000)),
             next_slot: AtomicU64::new(0),
+            commit_state: AtomicU64::new(0),
             slots: slots.into_boxed_slice(),
         });
         self.active.store(Some(active));
@@ -964,14 +1018,29 @@ impl TraceHub {
     }
 
     /// Disarm tracing while retaining captured records for subsequent `show`.
+    /// Closes commit admission on the retained trace generation and quiesces
+    /// in-flight slot writers so post-stop snapshots remain stable (#20707).
     pub(crate) fn disarm_with_mask(&self, shared_mask: Option<&AtomicU8>) {
         let cur = self.armed_session.load(Ordering::Acquire);
+        let active = self.active.load_full();
+        if let Some(ref active) = active
+            && (cur == 0 || active.session_id == cur)
+        {
+            active.close_admissions();
+        }
         if cur != 0 {
             self.disarm_if_session(cur, shared_mask);
+        }
+        if let Some(active) = active
+            && (cur == 0 || active.session_id == cur)
+        {
+            active.close_and_quiesce();
         }
     }
 
     /// Check wall-clock timeout or budget exhaustion and auto-disarm if expired.
+    /// Non-blocking so it is safe to call from AF_XDP worker threads (#20707);
+    /// control-thread `disarm_with_mask` / `snapshot_with_mask` quiesce in-flight commits.
     #[inline]
     pub(crate) fn check_expiry_with_mask(
         &self,
@@ -992,6 +1061,7 @@ impl TraceHub {
         if now_ns >= active.deadline_ns
             || active.next_slot.load(Ordering::Acquire) >= active.max_packets as u64
         {
+            active.close_admissions();
             self.disarm_if_session(sid, shared_mask);
             return false;
         }
@@ -1034,10 +1104,12 @@ impl TraceHub {
             return None;
         }
         if now_ns >= active.deadline_ns {
+            active.close_admissions();
             self.disarm_if_session(sid, shared_mask);
             return None;
         }
         if active.next_slot.load(Ordering::Relaxed) >= active.max_packets as u64 {
+            active.close_admissions();
             self.disarm_if_session(sid, shared_mask);
             return None;
         }
@@ -1106,8 +1178,9 @@ impl TraceHub {
     }
 
     /// Commit a completed `TraceRecord` into the bounded pre-allocated ring,
-    /// verifying `active.session_id == expected_session_id` so stale session N
-    /// packets can never contaminate session N+1's ring.
+    /// verifying both `active.session_id == expected_session_id` and that the
+    /// session has not been closed/stopped (#20707) so neither replaced-session
+    /// nor post-stop same-session builders can mutate a stopped snapshot.
     #[inline]
     pub(crate) fn commit_record_with_mask(
         &self,
@@ -1116,6 +1189,9 @@ impl TraceHub {
         now_ns: u64,
         shared_mask: Option<&AtomicU8>,
     ) -> bool {
+        if self.armed_session.load(Ordering::Acquire) != expected_session_id {
+            return false;
+        }
         let guard = self.active.load();
         let Some(active) = guard.as_ref() else {
             self.disarm_if_session(expected_session_id, shared_mask);
@@ -1125,17 +1201,23 @@ impl TraceHub {
             return false;
         }
         if now_ns >= active.deadline_ns {
+            active.close_admissions();
             self.disarm_if_session(expected_session_id, shared_mask);
             return false;
         }
+        let Some(_commit_guard) = active.try_enter_commit() else {
+            return false;
+        };
         let idx = active.next_slot.fetch_add(1, Ordering::AcqRel);
         if idx >= active.max_packets as u64 {
+            active.close_admissions();
             self.disarm_if_session(expected_session_id, shared_mask);
             return false;
         }
         rec.seq = idx + 1;
         active.slots[idx as usize].write_record(rec);
         if idx + 1 >= active.max_packets as u64 {
+            active.close_admissions();
             self.disarm_if_session(expected_session_id, shared_mask);
         }
         true
@@ -1151,6 +1233,11 @@ impl TraceHub {
             return TraceSnapshot::default();
         };
         let armed = self.check_expiry_with_mask(now_ns, shared_mask);
+        // #20707: quiesce any in-flight slot commits before reading a stopped
+        // session so post-expiry / post-stop snapshots are complete and immutable.
+        if !armed || self.armed_session.load(Ordering::Acquire) != active.session_id {
+            active.close_and_quiesce();
+        }
         let claimed = (active.next_slot.load(Ordering::Acquire) as usize).min(active.max_packets);
         let mut records = Vec::with_capacity(claimed);
         for slot in &active.slots[..claimed] {

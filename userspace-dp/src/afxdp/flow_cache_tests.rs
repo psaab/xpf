@@ -4916,3 +4916,91 @@ fn neighbor_learn_memo_invalidates_on_unpublished_snapshot_mac_refresh_and_shard
         "FlowCache::insert must reset dest_owner_memo"
     );
 }
+
+#[test]
+fn flow_cache_bounded_debug_selection_matches_oracle_without_growth_20893() {
+    let limit = FLOW_WORKER_MAP_MAX_PER_BINDING;
+    for total_active in [64usize, 256, FLOW_CACHE_SIZE] {
+        let mut cache = FlowCache::new();
+        let mut expected_cos = 0u32;
+        let mut oracle: Vec<(usize, u64)> = Vec::with_capacity(total_active);
+        let stamp = FlowCacheStamp {
+            config_generation: 1,
+            fib_generation: 1,
+            owner_rg_id: 0,
+            owner_rg_epoch: 0,
+            owner_rg_lease_until: u64::MAX,
+        };
+        for idx in 0..total_active {
+            // Mix unique values and intentional ties (every 7th shares bytes).
+            let observed_bytes = ((idx * 37) % 500) as u64 * 100 + if idx % 7 == 0 { 50_000 } else { 0 };
+            let key = SessionKey {
+                addr_family: libc::AF_INET as u8,
+                protocol: PROTO_TCP,
+                src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, (idx >> 8) as u8, (idx & 0xff) as u8)),
+                dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                src_port: 10000 + (idx as u16),
+                dst_port: 443,
+                routing_domain: 0,
+                discriminator: Default::default(),
+            };
+            let mut entry = make_entry(key, stamp, 0);
+            entry.last_used_epoch = cache.current_epoch;
+            entry.observed_bytes = observed_bytes;
+            entry.descriptor.egress_ifindex = 20;
+            entry.descriptor.last_queue_id = Some((idx % 4) as u8);
+            cache.entries[idx] = Some(entry);
+            expected_cos += 1;
+            oracle.push((idx, observed_bytes));
+        }
+
+        // First sweep (warmup).
+        let (active1, rows1, cos1, trunc1) = cache.active_flow_debug_entries(limit);
+        assert_eq!(active1 as usize, total_active);
+        assert_eq!(trunc1, total_active > limit);
+        assert_eq!(
+            cos1.iter().map(|c| c.active_flow_count).sum::<u32>(),
+            expected_cos,
+            "full CoS active counts must cover all {total_active} entries"
+        );
+        assert!(
+            cache.debug_candidates_scratch.capacity() <= limit,
+            "#20893: candidate scratch capacity {} must stay bounded to limit {limit}",
+            cache.debug_candidates_scratch.capacity()
+        );
+
+        // Compare against full-sort oracle (only sorted when truncated, or verify exact set).
+        if total_active > limit {
+            oracle.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            oracle.truncate(limit);
+            let got: Vec<(usize, u64)> = rows1
+                .iter()
+                .map(|r| {
+                    let idx = (r.session_key.src_port - 10000) as usize;
+                    (idx, r.observed_bytes)
+                })
+                .collect();
+            assert_eq!(
+                got, oracle,
+                "#20893: bounded top-{limit} selection must match full-sort oracle including ties (N={total_active})"
+            );
+        } else {
+            assert_eq!(rows1.len(), total_active);
+        }
+
+        // Subsequent identical sweeps must NOT grow candidate-buffer capacity.
+        let warm_cap = cache.debug_candidates_scratch.capacity();
+        for _ in 0..5 {
+            let (active_n, rows_n, cos_n, trunc_n) = cache.active_flow_debug_entries(limit);
+            assert_eq!(active_n, active1);
+            assert_eq!(rows_n.len(), rows1.len());
+            assert_eq!(cos_n.len(), cos1.len());
+            assert_eq!(trunc_n, trunc1);
+            assert_eq!(
+                cache.debug_candidates_scratch.capacity(),
+                warm_cap,
+                "#20893: repeated sweeps must not reallocate candidate scratch after warmup"
+            );
+        }
+    }
+}

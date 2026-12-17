@@ -90,44 +90,139 @@ pub(in crate::afxdp) fn diagnose_raw_ring_state(
     ))
 }
 
-/// Count total entries in the BPF USERSPACE_SESSIONS map.
-#[cfg(feature = "debug-log")]
-pub(in crate::afxdp) fn count_bpf_session_entries(map_fd: c_int) -> u32 {
+/// Upper bound on keys inspected by debug-only BPF session census (#20858).
+#[cfg(any(feature = "debug-log", test))]
+pub(in crate::afxdp) const BPF_SESSION_COUNT_CAP: u32 = 10_000;
+
+/// Stop reason for bounded BPF session map enumeration (#20858).
+#[cfg(any(feature = "debug-log", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::afxdp) enum BpfEntryCountStop {
+    /// Iterator reached `ENOENT`; `count` is the exact map population.
+    Exhausted,
+    /// Map contains strictly more than `count` entries; walk stopped at cap.
+    Capped,
+    /// Iterator returned a non-`ENOENT` errno after observing `count` entries.
+    Error(i32),
+}
+
+/// Bounded BPF session map count paired with completeness status (#20858).
+#[cfg(any(feature = "debug-log", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::afxdp) struct BpfEntryCount {
+    pub(in crate::afxdp) count: u32,
+    pub(in crate::afxdp) stop: BpfEntryCountStop,
+}
+
+#[cfg(any(feature = "debug-log", test))]
+impl BpfEntryCount {
+    #[inline]
+    pub(in crate::afxdp) const fn exact(count: u32) -> Self {
+        Self {
+            count,
+            stop: BpfEntryCountStop::Exhausted,
+        }
+    }
+}
+
+#[cfg(any(feature = "debug-log", test))]
+impl core::fmt::Display for BpfEntryCount {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.stop {
+            BpfEntryCountStop::Exhausted => write!(f, "{}", self.count),
+            BpfEntryCountStop::Capped => write!(f, ">={}(capped)", self.count),
+            BpfEntryCountStop::Error(errno) => write!(f, ">={}(err={})", self.count, errno),
+        }
+    }
+}
+
+/// Pure bounded census seam over a key-iterator callback (`first: bool -> Result<bool, errno>`)
+/// so unit tests can exercise exact exhaustion, capping, and iterator errors (#20858).
+#[cfg(any(feature = "debug-log", test))]
+pub(in crate::afxdp) fn count_bpf_entries_with_next<F>(
+    mut next_key: F,
+    cap: u32,
+) -> BpfEntryCount
+where
+    F: FnMut(bool) -> Result<bool, i32>,
+{
     let mut count = 0u32;
+    let mut first = true;
+    loop {
+        match next_key(first) {
+            Ok(false) => {
+                return BpfEntryCount::exact(count);
+            }
+            Err(errno) => {
+                return BpfEntryCount {
+                    count,
+                    stop: BpfEntryCountStop::Error(errno),
+                };
+            }
+            Ok(true) => {
+                first = false;
+                if count >= cap {
+                    return BpfEntryCount {
+                        count,
+                        stop: BpfEntryCountStop::Capped,
+                    };
+                }
+                count += 1;
+            }
+        }
+    }
+}
+
+/// Count entries in the BPF USERSPACE_SESSIONS map up to `BPF_SESSION_COUNT_CAP`,
+/// preserving whether enumeration exhausted, hit the cap, or encountered an error (#20858).
+#[cfg(feature = "debug-log")]
+pub(in crate::afxdp) fn count_bpf_session_entries(map_fd: c_int) -> BpfEntryCount {
     let key_size = core::mem::size_of::<UserspaceSessionMapKey>();
     let mut key = vec![0u8; key_size];
     let mut next_key = vec![0u8; key_size];
-    // First key
-    let rc = unsafe {
-        libbpf_sys::bpf_map_get_next_key(
-            map_fd,
-            core::ptr::null(),
-            next_key.as_mut_ptr().cast::<c_void>(),
-        )
-    };
-    if rc != 0 {
-        return 0;
-    }
-    count += 1;
-    key.copy_from_slice(&next_key);
-    loop {
-        let rc = unsafe {
-            libbpf_sys::bpf_map_get_next_key(
-                map_fd,
-                key.as_ptr().cast::<c_void>(),
-                next_key.as_mut_ptr().cast::<c_void>(),
-            )
-        };
-        if rc != 0 {
-            break;
-        }
-        count += 1;
-        key.copy_from_slice(&next_key);
-        if count > 10000 {
-            break; // safety limit
-        }
-    }
-    count
+    count_bpf_entries_with_next(
+        |first| {
+            let rc = if first {
+                unsafe {
+                    libbpf_sys::bpf_map_get_next_key(
+                        map_fd,
+                        core::ptr::null(),
+                        next_key.as_mut_ptr().cast::<c_void>(),
+                    )
+                }
+            } else {
+                unsafe {
+                    libbpf_sys::bpf_map_get_next_key(
+                        map_fd,
+                        key.as_ptr().cast::<c_void>(),
+                        next_key.as_mut_ptr().cast::<c_void>(),
+                    )
+                }
+            };
+            if rc == 0 {
+                key.copy_from_slice(&next_key);
+                Ok(true)
+            } else {
+                let errno = if rc < 0 {
+                    // libbpf_sys returns -errno on error (e.g. -ENOENT); fall back to OS errno.
+                    let raw = -rc;
+                    if raw > 0 && raw != 1 {
+                        raw
+                    } else {
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(raw)
+                    }
+                } else {
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(rc)
+                };
+                if errno == libc::ENOENT {
+                    Ok(false)
+                } else {
+                    Err(errno)
+                }
+            }
+        },
+        BPF_SESSION_COUNT_CAP,
+    )
 }
 
 /// Decode a `UserspaceSessionMapKey` from a raw BPF key buffer produced by

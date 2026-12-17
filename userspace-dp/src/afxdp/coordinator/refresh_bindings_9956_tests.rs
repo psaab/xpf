@@ -421,3 +421,130 @@ fn transit_drop_counters_round_trip_batch_to_status_to_reset_15941() {
         "#15941 unbound slot must clear transit drops"
     );
 }
+
+#[test]
+fn flow_worker_map_marks_globally_omitted_bindings_truncated_despite_local_cap_20602() {
+    let mut coord = Coordinator::new();
+    let mut bindings = Vec::new();
+    let make_row = |slot: u32, idx: u16| crate::protocol::FlowWorkerStatus {
+        slot,
+        queue_id: 0,
+        worker_id: slot % 4,
+        interface: Arc::<str>::from(format!("eth{slot}")),
+        ifindex: 100 + slot as i32,
+        ingress_ifindex: 100 + slot as i32,
+        egress_ifindex: 200,
+        tx_ifindex: 200,
+        session_key: crate::protocol::FlowTupleStatus {
+            addr_family: libc::AF_INET as u8,
+            protocol: 6,
+            src_ip: "10.0.0.1".into(),
+            dst_ip: "10.0.0.2".into(),
+            src_port: 10000 + idx,
+            dst_port: 443,
+            ..Default::default()
+        },
+        age_epochs: 1,
+        observed_bytes: 1000,
+        ..Default::default()
+    };
+
+    // 17 ordered bindings: slots 0..16 each publish 256 rows (4096 total),
+    // with slot 0 ALSO locally truncated; slot 16 publishes 3 active rows
+    // (not locally truncated) that are omitted by the 4096-row global cap.
+    for slot in 0u32..17 {
+        let live = Arc::new(BindingLiveState::new());
+        let row_count = if slot < 16 { 256u16 } else { 3u16 };
+        let rows: Vec<_> = (0..row_count).map(|i| make_row(slot, i)).collect();
+        let local_trunc = slot == 0;
+        live.publish_flow_worker_map(rows, local_trunc);
+        coord.workers.live.insert(slot, live);
+        bindings.push(crate::protocol::BindingStatus {
+            slot,
+            interface: format!("eth{slot}"),
+            ifindex: 100 + slot as i32,
+            ..Default::default()
+        });
+    }
+    // Control slot 17: zero rows, not locally truncated -> must stay false.
+    let live17 = Arc::new(BindingLiveState::new());
+    live17.publish_flow_worker_map(Vec::new(), false);
+    coord.workers.live.insert(17, live17);
+    bindings.push(crate::protocol::BindingStatus {
+        slot: 17,
+        interface: "eth17".into(),
+        ifindex: 117,
+        ..Default::default()
+    });
+
+    coord.refresh_bindings(&mut bindings);
+    let (rows, global_truncated) = coord.flow_worker_map();
+    assert_eq!(rows.len(), 4096);
+    assert!(global_truncated);
+    assert!(bindings[0].flow_worker_map_truncated, "slot 0 locally truncated");
+    for (slot, b) in bindings.iter().enumerate().take(16).skip(1) {
+        assert!(
+            !b.flow_worker_map_truncated,
+            "slot {slot} contributed all 256 rows without local or global omission"
+        );
+    }
+    assert!(
+        bindings[16].flow_worker_map_truncated,
+        "#20602: slot 16 omitted by global 4096 cap must be marked flow_worker_map_truncated even when slot 0 is also locally truncated"
+    );
+    assert!(
+        !bindings[17].flow_worker_map_truncated,
+        "genuinely empty slot 17 lost zero rows and must stay untruncated"
+    );
+}
+
+#[test]
+fn refresh_bindings_and_flow_worker_map_pin_single_publication_20822() {
+    let mut coord = Coordinator::new();
+    let live = Arc::new(BindingLiveState::new());
+    let make_rows = |n: u16| -> Vec<crate::protocol::FlowWorkerStatus> {
+        (0..n)
+            .map(|i| crate::protocol::FlowWorkerStatus {
+                slot: 0,
+                interface: "eth0".into(),
+                ifindex: 10,
+                observed_bytes: u64::from(i) + 1,
+                ..Default::default()
+            })
+            .collect()
+    };
+    coord.workers.live.insert(0, Arc::clone(&live));
+    let mut bindings = vec![crate::protocol::BindingStatus {
+        slot: 0,
+        interface: "eth0".into(),
+        ifindex: 10,
+        ..Default::default()
+    }];
+
+    // Transition 1: complete (4 rows, truncated=false) -> truncated (256 rows, truncated=true)
+    // published BETWEEN refresh_bindings and flow_worker_map.
+    live.publish_flow_worker_map(make_rows(4), false);
+    coord.refresh_bindings(&mut bindings);
+    live.publish_flow_worker_map(make_rows(256), true);
+    let (rows1, global_trunc1) = coord.flow_worker_map();
+    assert!(!bindings[0].flow_worker_map_truncated);
+    assert!(!global_trunc1);
+    assert_eq!(
+        rows1.len(),
+        4,
+        "#20822: flow_worker_map must return the exact pinned pre-swap publication coherent with refresh_bindings"
+    );
+
+    // Transition 2 (reverse direction): truncated (256, true) -> complete (2, false)
+    // published BETWEEN refresh_bindings and flow_worker_map.
+    coord.refresh_bindings(&mut bindings);
+    live.publish_flow_worker_map(make_rows(2), false);
+    let (rows2, global_trunc2) = coord.flow_worker_map();
+    assert!(bindings[0].flow_worker_map_truncated);
+    assert!(global_trunc2);
+    assert_eq!(
+        rows2.len(),
+        256,
+        "#20822: reverse transition must also stay wholly old across refresh_bindings + flow_worker_map"
+    );
+}

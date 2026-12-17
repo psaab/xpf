@@ -1339,3 +1339,372 @@ fn outbound_tunnel_inner_capture_xlate64_gre_19679() {
     assert_eq!(u16::from_be_bytes([cap.data[20], cap.data[21]]), 51007);
     assert_eq!(u16::from_be_bytes([cap.data[22], cap.data[23]]), 5353);
 }
+
+#[test]
+fn capture_defers_completed_until_in_flight_writer_publishes_20698() {
+    use std::sync::{Arc, Barrier};
+
+    let hub = Arc::new(CaptureHub::new());
+    let start_ns = 1_000_000_000u64;
+    let sid = hub
+        .arm(
+            CaptureSessionConfig {
+                timeout_secs: 2,
+                lease_timeout_ns: 60_000_000_000,
+                max_packets: 0,
+                ..Default::default()
+            },
+            2,
+            start_ns,
+        )
+        .expect("arm capture");
+    let pkt = build_eth_ipv4_udp(None, [10, 0, 0, 1], [10, 0, 0, 2], 40000, 5353, b"final-pkt");
+
+    let entered_push = Arc::new(Barrier::new(2));
+    let release_push = Arc::new(Barrier::new(2));
+    let hub_w = Arc::clone(&hub);
+    let entered_w = Arc::clone(&entered_push);
+    let release_w = Arc::clone(&release_push);
+    let pkt_w = pkt.clone();
+
+    let writer = std::thread::spawn(move || {
+        hub_w.capture_packet_with_hooks(
+            0,
+            10,
+            0,
+            CAP_DIR_RX,
+            LINKTYPE_ETHERNET,
+            &pkt_w,
+            start_ns + 500_000_000,
+            None,
+            || {},
+            || {
+                // Pause immediately BEFORE ring head Release store.
+                entered_w.wait();
+                release_w.wait();
+            },
+        )
+    });
+
+    entered_push.wait();
+
+    // Expire and drain while writer is paused mid-copy before head publication.
+    let expire_ns = start_ns + 3_000_000_000;
+    let d1 = hub
+        .drain_with_mask(Some(sid), 64, expire_ns, None)
+        .expect("drain 1 while writer in flight");
+    assert!(!d1.armed, "session must be disarmed after deadline expiry");
+    assert_eq!(d1.packets.len(), 0);
+    assert!(
+        d1.pending_packets >= 1,
+        "#20698: drain must report pending_packets >= 1 while an admitted writer is in flight"
+    );
+
+    // Release writer so it publishes its head and finishes.
+    release_push.wait();
+    assert!(
+        writer.join().expect("writer join"),
+        "admitted writer must complete publication"
+    );
+
+    // Second scoped drain must retrieve the exact final packet and then transition Completed.
+    let d2 = hub
+        .drain_with_mask(Some(sid), 64, expire_ns + 1_000_000, None)
+        .expect("drain 2 after writer finishes");
+    assert!(!d2.armed);
+    assert_eq!(
+        d2.packets.len(),
+        1,
+        "#20698: final accepted packet must be delivered by scoped drain, never lost on retired ring"
+    );
+    assert_eq!(d2.captured_total, 1);
+    assert_eq!(d2.pending_packets, 0);
+
+    // Third scoped drain sees terminal Completed tombstone with matching total.
+    let d3 = hub
+        .drain_with_mask(Some(sid), 64, expire_ns + 2_000_000, None)
+        .expect("drain 3 completed summary");
+    assert!(!d3.armed);
+    assert!(d3.packets.is_empty());
+    assert_eq!(d3.captured_total, 1);
+    assert_eq!(d3.pending_packets, 0);
+}
+
+#[test]
+fn capture_max_packets_one_atomic_reservation_allows_single_winner_20829() {
+    use std::sync::{Arc, Barrier};
+
+    // 1. Two producers synchronized immediately before budget reservation on max_packets=1.
+    let hub = Arc::new(CaptureHub::new());
+    let start_ns = 1_000_000_000u64;
+    let sid = hub
+        .arm(
+            CaptureSessionConfig {
+                max_packets: 1,
+                timeout_secs: 60,
+                lease_timeout_ns: 60_000_000_000,
+                ..Default::default()
+            },
+            2,
+            start_ns,
+        )
+        .expect("arm max_packets=1");
+    let pkt = build_eth_ipv4_udp(None, [10, 0, 0, 1], [10, 0, 0, 2], 40001, 5353, b"one-slot");
+    let barrier = Arc::new(Barrier::new(2));
+
+    let mut handles = Vec::new();
+    for worker_id in 0u32..2 {
+        let h = Arc::clone(&hub);
+        let b = Arc::clone(&barrier);
+        let p = pkt.clone();
+        handles.push(std::thread::spawn(move || {
+            h.capture_packet_with_hooks(
+                worker_id,
+                10,
+                worker_id,
+                CAP_DIR_RX,
+                LINKTYPE_ETHERNET,
+                &p,
+                start_ns + 1_000,
+                None,
+                || {
+                    b.wait();
+                },
+                || {},
+            )
+        }));
+    }
+    let wins: usize = handles
+        .into_iter()
+        .map(|h| usize::from(h.join().expect("join")))
+        .sum();
+    assert_eq!(
+        wins, 1,
+        "#20829: exactly one worker may claim the single max_packets=1 budget credit"
+    );
+    let drained = hub
+        .drain_with_mask(Some(sid), 16, start_ns + 2_000, None)
+        .expect("drain");
+    assert_eq!(drained.packets.len(), 1);
+    assert_eq!(drained.captured_total, 1);
+    assert!(!drained.armed);
+
+    // 2. Control: full worker ring releases its failed reservation so another worker can still claim it.
+    // CaptureWorkerRing enforces a minimum capacity of 8 slots.
+    let hub_full = CaptureHub::new();
+    let sid_full = hub_full
+        .arm(
+            CaptureSessionConfig {
+                max_packets: 9,
+                ring_capacity: 8,
+                timeout_secs: 60,
+                lease_timeout_ns: 60_000_000_000,
+                ..Default::default()
+            },
+            2,
+            start_ns,
+        )
+        .expect("arm full ring control");
+    for i in 0..8u64 {
+        assert!(hub_full.capture_packet(
+            0,
+            10,
+            0,
+            CAP_DIR_RX,
+            LINKTYPE_ETHERNET,
+            &pkt,
+            start_ns + 10 + i,
+        ));
+    }
+    // Worker 0's ring (capacity 8) is now full -> push fails and MUST return reserved credit.
+    assert!(!hub_full.capture_packet(0, 10, 0, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, start_ns + 20));
+    // Worker 1 can still claim the remaining 9th credit.
+    assert!(hub_full.capture_packet(1, 10, 1, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, start_ns + 30));
+    let d_full = hub_full
+        .drain_with_mask(Some(sid_full), 16, start_ns + 40, None)
+        .expect("drain full control");
+    assert_eq!(d_full.packets.len(), 9);
+    assert_eq!(d_full.captured_total, 9);
+    assert_eq!(d_full.dropped_total, 1);
+
+    // 2b. Concurrent 2-worker ring-full credit release (#20829 review P1):
+    // Worker 0 (full 8-slot ring) reserves the final 9th credit and pauses
+    // BEFORE its push fails; Worker 1 concurrently hits `reserved_total >= max_packets`
+    // and returns `false` WITHOUT prematurely closing/disarming the session.
+    // Once Worker 0's push fails and returns the credit, Worker 1 retries and succeeds.
+    let hub_race = Arc::new(CaptureHub::new());
+    let sid_race = hub_race
+        .arm(
+            CaptureSessionConfig {
+                max_packets: 9,
+                ring_capacity: 8,
+                timeout_secs: 60,
+                lease_timeout_ns: 60_000_000_000,
+                ..Default::default()
+            },
+            2,
+            start_ns,
+        )
+        .expect("arm concurrent ring-full race");
+    for i in 0..8u64 {
+        assert!(hub_race.capture_packet(
+            0,
+            10,
+            0,
+            CAP_DIR_RX,
+            LINKTYPE_ETHERNET,
+            &pkt,
+            start_ns + 10 + i,
+        ));
+    }
+    // Wait until worker 0 has reserved slot 9? Worker 0's ring is full, so
+    // `before_head_publish` won't fire on worker 0; instead synchronize via
+    // `before_reserve` + ordering: worker 0 reserves first, then worker 1 observes
+    // `reserved_total == 9` while worker 0 is inside `push_with_pre_head_hook`,
+    // or deterministically run 64 parallel rounds with a barrier at `before_reserve`
+    // and assert the session ALWAYS captures 9 packets (never prematurely disarms at 8).
+    let b_race = Arc::new(Barrier::new(2));
+    let h0 = Arc::clone(&hub_race);
+    let b0 = Arc::clone(&b_race);
+    let p0 = pkt.clone();
+    let t0 = std::thread::spawn(move || {
+        h0.capture_packet_with_hooks(
+            0,
+            10,
+            0,
+            CAP_DIR_RX,
+            LINKTYPE_ETHERNET,
+            &p0,
+            start_ns + 50,
+            None,
+            || {
+                b0.wait();
+            },
+            || {},
+        )
+    });
+    let h1 = Arc::clone(&hub_race);
+    let b1 = Arc::clone(&b_race);
+    let p1 = pkt.clone();
+    let t1 = std::thread::spawn(move || {
+        let first = h1.capture_packet_with_hooks(
+            1,
+            10,
+            1,
+            CAP_DIR_RX,
+            LINKTYPE_ETHERNET,
+            &p1,
+            start_ns + 50,
+            None,
+            || {
+                b1.wait();
+            },
+            || {},
+        );
+        first
+    });
+    let w0_ok = t0.join().expect("w0");
+    let w1_ok = t1.join().expect("w1");
+    assert!(!w0_ok, "worker 0 full ring push must fail");
+    if !w1_ok {
+        // Worker 0 held the 9th reservation while worker 1 saw `reserved_total == 9`.
+        // Because worker 1 did NOT prematurely close/disarm the session, retrying
+        // after worker 0 released its credit MUST succeed!
+        assert!(
+            hub_race.is_armed(),
+            "#20829: seeing reserved_total >= max_packets must not disarm while credit may be released"
+        );
+        assert!(
+            hub_race.capture_packet(1, 10, 1, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, start_ns + 60),
+            "#20829: retry on worker 1 must succeed after worker 0 releases failed ring-full credit"
+        );
+    }
+    let d_race = hub_race
+        .drain_with_mask(Some(sid_race), 16, start_ns + 70, None)
+        .expect("drain race");
+    assert_eq!(d_race.packets.len(), 9);
+    assert_eq!(d_race.captured_total, 9);
+    assert!(!d_race.armed);
+
+    // 3. Control: unlimited mode (max_packets = 0) admits packets across both workers freely.
+    let hub_unlim = CaptureHub::new();
+    let sid_unlim = hub_unlim
+        .arm(
+            CaptureSessionConfig {
+                max_packets: 0,
+                timeout_secs: 60,
+                lease_timeout_ns: 60_000_000_000,
+                ..Default::default()
+            },
+            2,
+            start_ns,
+        )
+        .expect("arm unlimited");
+    assert!(hub_unlim.capture_packet(0, 10, 0, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, start_ns + 10));
+    assert!(hub_unlim.capture_packet(1, 10, 1, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, start_ns + 20));
+    let d_unlim = hub_unlim
+        .drain_with_mask(Some(sid_unlim), 16, start_ns + 30, None)
+        .expect("drain unlimited");
+    assert_eq!(d_unlim.packets.len(), 2);
+    assert!(d_unlim.armed);
+}
+
+#[test]
+fn capture_late_drain_expires_elapsed_lease_before_renewal_20836() {
+    let start_ns = 10_000_000_000u64;
+    let lease_ns = 2_000_000_000u64; // 2 s lease
+    let pkt = build_eth_ipv4_udp(None, [10, 0, 0, 1], [10, 0, 0, 2], 40002, 5353, b"lease-pkt");
+
+    // 1. Drain at EXACTLY lease expiry (2s) with 60s hard deadline and NO intervening worker tick:
+    //    must disarm while still draining already-published packets.
+    let hub = CaptureHub::new();
+    let sid = hub
+        .arm(
+            CaptureSessionConfig {
+                timeout_secs: 60,
+                lease_timeout_ns: lease_ns,
+                max_packets: 0,
+                ..Default::default()
+            },
+            1,
+            start_ns,
+        )
+        .expect("arm lease expiry");
+    assert!(hub.capture_packet(0, 10, 0, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, start_ns + 100));
+    let res = hub
+        .drain_with_mask(Some(sid), 16, start_ns + lease_ns, None)
+        .expect("late drain");
+    assert!(
+        !res.armed,
+        "#20836: drain at exact lease boundary must expire and disarm rather than renew"
+    );
+    assert_eq!(
+        res.packets.len(),
+        1,
+        "#20836: already-published packets must still drain on lease-expiry poll"
+    );
+
+    // 2. Control: poll 1 ns BEFORE lease expiry renews the lease and keeps capture armed.
+    let hub_ok = CaptureHub::new();
+    let sid_ok = hub_ok
+        .arm(
+            CaptureSessionConfig {
+                timeout_secs: 60,
+                lease_timeout_ns: lease_ns,
+                max_packets: 0,
+                ..Default::default()
+            },
+            1,
+            start_ns,
+        )
+        .expect("arm lease renewal control");
+    let before_expiry = start_ns + lease_ns - 1;
+    let r1 = hub_ok
+        .drain_with_mask(Some(sid_ok), 16, before_expiry, None)
+        .expect("timely drain");
+    assert!(r1.armed, "poll just before lease boundary must renew and keep armed");
+    let r2 = hub_ok
+        .drain_with_mask(Some(sid_ok), 16, before_expiry + lease_ns - 1, None)
+        .expect("second timely drain");
+    assert!(r2.armed, "renewed lease must stay armed for another full lease window");
+}
