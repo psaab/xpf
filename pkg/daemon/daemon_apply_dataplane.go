@@ -277,6 +277,7 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 			result.DataplaneRearmBlocked = true
 		} else {
 			d.recordCompileSuccess()
+			_ = d.syncPktIOBonds(cfg)
 			if applyResult != nil {
 				d.rssKeyReapplier().SyncFromApplyResult(applyResult)
 			}

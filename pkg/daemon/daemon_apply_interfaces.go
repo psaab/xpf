@@ -576,6 +576,7 @@ func (d *Daemon) applyInterfaceReconcile(cfg *config.Config) error {
 			bondIfaces = append(bondIfaces, ifc)
 		}
 	}
+	bondIfaces = append(bondIfaces, routing.AEBondConfigsForApply(cfg)...)
 	inCluster := cfg.Chassis.Cluster != nil
 	nodeID := 0
 	if inCluster {
@@ -585,6 +586,12 @@ func (d *Daemon) applyInterfaceReconcile(cfg *config.Config) error {
 	if err := d.routing.ApplyClusterBonds(bondIfaces, inCluster, nodeID, reapGhosts); err != nil {
 		slog.Warn("failed to apply bonds", "err", err)
 		errs = append(errs, fmt.Errorf("apply bonds: %w", err))
+	}
+	if len(cfg.AEBondSpecsForLocalNode()) > 0 {
+		// Newly created ae* kernel bonds did not exist during step 1.6's
+		// bindRoutingInstanceMembers pass; re-run so VRF-bound ae* bonds are
+		// enslaved to their routing-instance VRF before dataplane apply (#20932).
+		d.bindRoutingInstanceMembers(cfg)
 	}
 
 	// 1.8. Clean up legacy RETH bond devices from previous binary versions.

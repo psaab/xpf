@@ -95,6 +95,19 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 		return s.showClassOfService(req, cfg, &buf)
 	}
 
+	if req.Topic == "lacp-interfaces" {
+		return s.showLACPInterfaces(strings.TrimSpace(req.Filter), cfg, &buf)
+	}
+	if strings.HasPrefix(req.Topic, "lacp-interfaces:") {
+		return s.showLACPInterfaces(strings.TrimSpace(strings.TrimPrefix(req.Topic, "lacp-interfaces:")), cfg, &buf)
+	}
+	if req.Topic == "lacp-statistics" {
+		return s.showLACPStatistics(strings.TrimSpace(req.Filter), cfg, &buf)
+	}
+	if strings.HasPrefix(req.Topic, "lacp-statistics:") {
+		return s.showLACPStatistics(strings.TrimSpace(strings.TrimPrefix(req.Topic, "lacp-statistics:")), cfg, &buf)
+	}
+
 	if req.Topic == "bridge-domains" {
 		return s.showBridgeDomains(strings.TrimSpace(req.Filter), cfg, &buf)
 	}

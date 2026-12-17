@@ -28,6 +28,7 @@ import (
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	dpformat "github.com/psaab/xpf/pkg/dataplane/userspace/format"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"github.com/psaab/xpf/pkg/lacpshow"
 	"github.com/psaab/xpf/pkg/nicstats"
 	"github.com/psaab/xpf/pkg/ra"
 	"github.com/psaab/xpf/pkg/termsafe"
@@ -167,6 +168,11 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 			}
 		}
 	}
+	var aeStatus *dpuserspace.PktIOStatusWire
+	if cfg != nil && len(cfg.AEBondSpecs()) > 0 {
+		aeStatus = lacpshow.QueryPktIOStatus(s.dp)
+	}
+	renderedAE := make(map[string]bool)
 	found := false
 	for _, link := range linksList {
 		attrs := link.Attrs()
@@ -219,6 +225,10 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 				fmt.Fprintf(buf, "  Logical interface %s.%d --> aenet %s.%d\n",
 					dispName, ru.Unit, rethName, ru.Unit)
 			}
+		}
+		if cfg != nil && lacpshow.RenderAEDetailForInterface(buf, cfg, aeStatus, dispName) {
+			renderedAE[dispName] = true
+			renderedAE[attrs.Name] = true
 		}
 		// Speed/duplex from sysfs (#10843, #20550)
 		var linkExtras []string
@@ -273,6 +283,9 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 		if writeRethDetail(buf, cfg, rethMaps, filter, found) {
 			found = true
 		}
+		if lacpshow.RenderSyntheticAEDetailBlocks(buf, cfg, aeStatus, filter, renderedAE) {
+			found = true
+		}
 	}
 	if filter != "" && !found {
 		fmt.Fprintf(buf, "Interface %s not found\n", termsafe.SanitizeForDisplay(filter))
@@ -324,6 +337,11 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 			}
 		})
 	}
+	var aeStatus *dpuserspace.PktIOStatusWire
+	if cfg != nil && len(cfg.AEBondSpecs()) > 0 {
+		aeStatus = lacpshow.QueryPktIOStatus(s.dp)
+	}
+	renderedAE := make(map[string]bool)
 	found := false
 	for _, link := range linksList {
 		attrs := link.Attrs()
@@ -382,6 +400,10 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 				fmt.Fprintf(buf, "  Security zone: %s%s\n", zone, qualifier)
 			}
 		}
+		if cfg != nil && lacpshow.RenderAEDetailForInterface(buf, cfg, aeStatus, dispName) {
+			renderedAE[dispName] = true
+			renderedAE[attrs.Name] = true
+		}
 		fmt.Fprintf(buf, "  Logical interface %s.0\n", dispName)
 		// #4328: annotate a physical reth member with its aenet aggregation.
 		if rethName, ok := rethMaps.LookupMember(dispName); ok && cfg != nil {
@@ -415,6 +437,9 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 	// #4328: bondless reth aggregates + absent-device members.
 	if cfg != nil {
 		if writeRethDetail(buf, cfg, rethMaps, filter, found) {
+			found = true
+		}
+		if lacpshow.RenderSyntheticAEDetailBlocks(buf, cfg, aeStatus, filter, renderedAE) {
 			found = true
 		}
 	}

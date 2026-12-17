@@ -3,10 +3,12 @@ package cli
 import (
 	"fmt"
 	"net"
+	"os"
 	"sort"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/lacpshow"
 	"github.com/vishvananda/netlink"
 )
 
@@ -61,6 +63,8 @@ func (c *CLI) showInterfacesDetail(filterName string) error {
 		}
 	}
 
+	aeStatus := c.queryAEStatus(cfg)
+	renderedAE := make(map[string]bool)
 	found := false
 	for _, link := range links {
 		attrs := link.Attrs()
@@ -123,6 +127,11 @@ func (c *CLI) showInterfacesDetail(filterName string) error {
 			}
 		}
 
+		if cfg != nil && lacpshow.RenderAEDetailForInterface(os.Stdout, cfg, aeStatus, dispName) {
+			renderedAE[dispName] = true
+			renderedAE[attrs.Name] = true
+		}
+
 		// Logical interface with flags and addresses
 		var flags []string
 		if adminUp {
@@ -179,6 +188,9 @@ func (c *CLI) showInterfacesDetail(filterName string) error {
 	// `show interfaces detail` lists reths alongside the physical members.
 	if cfg != nil {
 		if c.showInterfacesRethDetail(cfg, rethMaps, filterName, found) {
+			found = true
+		}
+		if lacpshow.RenderSyntheticAEDetailBlocks(os.Stdout, cfg, aeStatus, filterName, renderedAE) {
 			found = true
 		}
 	}

@@ -458,6 +458,9 @@ func (c *ctl) handleShow(args []string) error {
 	case "bridge":
 		return c.handleShowBridge(args[1:])
 
+	case "lacp":
+		return c.handleShowLACP(args[1:])
+
 	case "ethernet-switching":
 		return c.handleShowEthernetSwitching(args[1:])
 

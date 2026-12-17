@@ -1102,6 +1102,7 @@ var OperationalTree = map[string]*Node{
 			"domain":    {Desc: "Show bridge domain summaries", DynamicFn: bridgeDomainNames},
 			"mac-table": {Desc: "Show bridge MAC address table", DynamicFn: bridgeDomainNames},
 		}},
+		"lacp": lacpShowNode(),
 		"ethernet-switching": {Desc: "Show Ethernet switching information", Children: map[string]*Node{
 			"table": {Desc: "Show Ethernet switching MAC table", Children: map[string]*Node{
 				"bridge-domain": {Desc: "Filter by bridge domain name", RequiresValue: true, DynamicFn: bridgeDomainNames},

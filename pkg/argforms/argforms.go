@@ -293,6 +293,8 @@ var showTextFilterDecoders = map[string]func(base, filter string) ([]string, boo
 	"interfaces-detail":        decodeOptionalCanonicalFilter,
 	"interfaces-extensive":     decodeOptionalCanonicalFilter,
 	"interfaces-queue":         decodeOptionalCanonicalFilter,
+	"lacp-interfaces":          decodeOptionalCanonicalFilter,
+	"lacp-statistics":          decodeOptionalCanonicalFilter,
 	"interfaces-statistics": func(base, filter string) ([]string, bool) {
 		// #20366: server_show_interfaces_text.go filters kernel interfaces by
 		// exact name match. Reject whitespace-bearing filters (fail closed for
@@ -426,6 +428,15 @@ func showTextForms(base, topic, filter string) ([]string, bool) {
 			return ChargeForms(base), true
 		}
 		if !isSingleBridgeDomainToken19575(name) {
+			return nil, false
+		}
+		return CanonicalForms(base+" "+name, base)
+	case "lacp-interfaces", "lacp-statistics":
+		name := strings.TrimSpace(strings.TrimPrefix(topic, prefix+":"))
+		if name == "" {
+			return ChargeForms(base), true
+		}
+		if strings.IndexFunc(name, unicode.IsSpace) >= 0 {
 			return nil, false
 		}
 		return CanonicalForms(base+" "+name, base)

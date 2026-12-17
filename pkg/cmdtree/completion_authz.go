@@ -96,6 +96,9 @@ var dynamicNodePathSpecs = []dynamicNodePathSpec{
 	// show interfaces
 	{[]string{"show", "interfaces"}, dynKindInterface},
 	{[]string{"show", "interfaces", "queue"}, dynKindInterface},
+	// show lacp (#20932)
+	{[]string{"show", "lacp", "interfaces"}, dynKindInterface},
+	{[]string{"show", "lacp", "statistics"}, dynKindInterface},
 	// show bridge / ethernet-switching / evpn
 	{[]string{"show", "bridge", "domain"}, dynKindBridgeDomain},
 	{[]string{"show", "bridge", "mac-table"}, dynKindBridgeDomain},

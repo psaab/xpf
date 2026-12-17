@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sort"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	"github.com/psaab/xpf/pkg/lacpshow"
 	"github.com/psaab/xpf/pkg/nicstats"
 	"github.com/vishvananda/netlink"
 )
@@ -75,6 +77,8 @@ func (c *CLI) showInterfacesExtensiveFiltered(filterName string) error {
 		}
 	}
 
+	aeStatus := c.queryAEStatus(cfg)
+	renderedAE := make(map[string]bool)
 	found := false
 	for _, link := range links {
 		attrs := link.Attrs()
@@ -131,6 +135,11 @@ func (c *CLI) showInterfacesExtensiveFiltered(filterName string) error {
 			if ifCfg.Duplex != "" {
 				fmt.Printf("  Configured duplex: %s\n", ifCfg.Duplex)
 			}
+		}
+
+		if cfg != nil && lacpshow.RenderAEDetailForInterface(os.Stdout, cfg, aeStatus, dispName) {
+			renderedAE[dispName] = true
+			renderedAE[attrs.Name] = true
 		}
 
 		// Type + speed + MTU
@@ -205,6 +214,9 @@ func (c *CLI) showInterfacesExtensiveFiltered(filterName string) error {
 	// path). The extensive view reuses the same synthesized block.
 	if cfg != nil {
 		if c.showInterfacesRethDetail(cfg, rethMaps, filterName, found) {
+			found = true
+		}
+		if lacpshow.RenderSyntheticAEDetailBlocks(os.Stdout, cfg, aeStatus, filterName, renderedAE) {
 			found = true
 		}
 	}

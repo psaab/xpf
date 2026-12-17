@@ -247,6 +247,11 @@ func (d *Daemon) refreshInterfaceRowsForLink(ctx context.Context, linuxName stri
 	if mgr := d.fwdMgr.Load(); mgr != nil {
 		mgr.RepushProgram()
 	}
+	if len(cfg.AEBondSpecsForLocalNode()) > 0 {
+		// Propagate live ae* member carrier transitions to userspace-dp LACP
+		// state machine without requiring a config commit (#20932).
+		_ = d.syncPktIOBonds(cfg)
+	}
 	if published {
 		d.pendingFIBBump = true
 	}

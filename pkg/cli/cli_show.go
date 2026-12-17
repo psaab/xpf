@@ -346,6 +346,9 @@ func (c *CLI) handleShow(args []string) error {
 	case "interfaces":
 		return c.showInterfaces(args[1:])
 
+	case "lacp":
+		return c.showLACP(args[1:])
+
 	case "protocols":
 		return c.handleShowProtocols(args[1:])
 
