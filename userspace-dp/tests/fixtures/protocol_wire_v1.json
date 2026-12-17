@@ -1721,6 +1721,9 @@
     "standby_neighbor_rg_ids": [
       1
     ],
+    "standby_neighbor_rg_ttl_ms": [
+      1000
+    ],
     "standby_neighbors": [
       {
         "family": "inet",

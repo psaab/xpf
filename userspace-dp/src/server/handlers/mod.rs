@@ -817,6 +817,7 @@ pub(crate) fn handle_stream(
             "sync_standby_neighbors" => neighbors::sync_standby(
                 &mut guard,
                 &request.standby_neighbor_rg_ids,
+                &request.standby_neighbor_rg_ttl_ms,
                 &request.standby_neighbors,
             ),
             "bump_fib_generation" => snapshot::bump_fib(

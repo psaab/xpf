@@ -1575,27 +1575,62 @@ impl ShardedNeighborMap {
     ///   aggregate `MAX_STANDBY_NEIGHBORS` (4096) and per-shard caps.
     /// - Bumps `insert_generation` when any new entry is installed or MAC
     ///   changes.
+    #[cfg(test)]
     pub(crate) fn bulk_sync_standby_neighbors(
         &self,
         target_ifindexes: &FastSet<i32>,
         entries: &[(i32, IpAddr, NeighborEntry)],
         now_ns: u64,
     ) -> usize {
+        self.bulk_sync_standby_neighbors_with_ttls(target_ifindexes, entries, now_ns, None)
+    }
+
+    /// #18621 / #20857: atomically reconcile peer-synced standby neighbor hints
+    /// with optional per-ifindex remaining replay TTLs.
+    ///
+    /// When `replay_ttl_ns_by_ifindex` is `None` (fresh peer observation),
+    /// entries receive `now_ns + PEER_SYNCED_NEIGHBOR_MAX_AGE_NS` (90 s).
+    /// When `Some(ttls)` (cache replay), each entry is bounded by
+    /// `now_ns + ttls[ifindex].min(PEER_SYNCED_NEIGHBOR_MAX_AGE_NS)`, entries
+    /// with 0 remaining TTL are pruned rather than installed, and an existing
+    /// same-MAC `PEER_SYNCED` record's deadline is clamped via `min` so replay
+    /// can never extend an earlier deadline.
+    pub(crate) fn bulk_sync_standby_neighbors_with_ttls(
+        &self,
+        target_ifindexes: &FastSet<i32>,
+        entries: &[(i32, IpAddr, NeighborEntry)],
+        now_ns: u64,
+        replay_ttl_ns_by_ifindex: Option<&FastMap<i32, u64>>,
+    ) -> usize {
         if target_ifindexes.is_empty() {
             return 0;
         }
-        let mut incoming: FastMap<(i32, IpAddr), NeighborEntry> = FastMap::default();
+        let mut incoming: FastMap<(i32, IpAddr), (NeighborEntry, u64, bool)> = FastMap::default();
         incoming.reserve(entries.len().min(MAX_STANDBY_NEIGHBORS));
+        let fresh_expires_at_ns = now_ns.saturating_add(PEER_SYNCED_NEIGHBOR_MAX_AGE_NS);
         for &(ifindex, ip, entry) in entries {
             if !target_ifindexes.contains(&ifindex) {
                 continue;
             }
+            let (expires_at_ns, clamp_existing) = match replay_ttl_ns_by_ifindex {
+                Some(ttls) => {
+                    let ttl_ns = ttls
+                        .get(&ifindex)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(PEER_SYNCED_NEIGHBOR_MAX_AGE_NS);
+                    if ttl_ns == 0 {
+                        continue;
+                    }
+                    (now_ns.saturating_add(ttl_ns), true)
+                }
+                None => (fresh_expires_at_ns, false),
+            };
             if incoming.len() >= MAX_STANDBY_NEIGHBORS && !incoming.contains_key(&(ifindex, ip)) {
                 break;
             }
-            incoming.insert((ifindex, ip), entry);
+            incoming.insert((ifindex, ip), (entry, expires_at_ns, clamp_existing));
         }
-        let expires_at_ns = now_ns.saturating_add(PEER_SYNCED_NEIGHBOR_MAX_AGE_NS);
 
         let (applied, inserted_any) = self.with_all_shards(|bulk| {
             let mut changed_shards = [false; NUM_SHARDS];
@@ -1624,7 +1659,7 @@ impl ShardedNeighborMap {
             // overwriting a locally confirmed record.
             let mut applied = 0usize;
             let mut inserted_any = false;
-            for (key, entry) in incoming {
+            for (key, (entry, expires_at_ns, clamp_existing)) in incoming {
                 let idx = shard_idx(&key);
                 let shard = &mut bulk.guards[idx];
                 if let Some(existing) = shard.get_mut(&key) {
@@ -1632,13 +1667,18 @@ impl ShardedNeighborMap {
                         // Locally confirmed entry always wins.
                         continue;
                     }
-                    if existing.entry.mac != entry.mac {
+                    let mac_changed = existing.entry.mac != entry.mac;
+                    if mac_changed {
                         changed_shards[idx] = true;
                         inserted_any = true;
                     }
                     existing.entry = entry;
                     existing.last_rx_learned_ns = None;
-                    existing.last_seen_ns = expires_at_ns;
+                    existing.last_seen_ns = if clamp_existing && !mac_changed {
+                        existing.last_seen_ns.min(expires_at_ns)
+                    } else {
+                        expires_at_ns
+                    };
                     existing.flags = NEIGH_FLAG_PEER_SYNCED;
                     applied += 1;
                 } else {

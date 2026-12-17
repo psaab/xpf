@@ -27,6 +27,30 @@ type standbyNeighborRGCache struct {
 	sent       bool
 	sentGen    uint64
 	sentAt     time.Time
+	// #20857: helper-side expiry deadline corresponding to the last send
+	// (receivedAt + 90s for replay, sentAt + 90s for fresh peer sync).
+	// Prevents an aged replay from suppressing a genuinely new identical peer
+	// snapshot that arrives within standbyNeighborsRefreshInterval.
+	sentExpiry time.Time
+}
+
+// remainingStandbyNeighborTTLMS returns the remaining validity in whole
+// milliseconds for an entry observed at receivedAt, truncated downward so
+// elapsed + remaining never exceeds standbyNeighborsMaxAge (90s) (#20857).
+// Returns 0 when already expired (or < 1ms remaining).
+func remainingStandbyNeighborTTLMS(now, receivedAt time.Time) uint64 {
+	if receivedAt.IsZero() {
+		return 0
+	}
+	elapsed := now.Sub(receivedAt)
+	if elapsed >= standbyNeighborsMaxAge {
+		return 0
+	}
+	remaining := standbyNeighborsMaxAge - elapsed
+	if remaining > standbyNeighborsMaxAge {
+		remaining = standbyNeighborsMaxAge
+	}
+	return uint64(remaining / time.Millisecond)
 }
 
 func (m *Manager) standbyNow() time.Time {
@@ -93,7 +117,7 @@ func (m *Manager) rebuildFlatStandbyNeighborsLocked(now time.Time) {
 	var neighbors []NeighborSnapshot
 	var newest time.Time
 	for rg, entry := range m.standbyNeighborsByRG {
-		if entry.receivedAt.IsZero() || now.Sub(entry.receivedAt) >= standbyNeighborsMaxAge {
+		if remainingStandbyNeighborTTLMS(now, entry.receivedAt) == 0 {
 			delete(m.standbyNeighborsByRG, rg)
 			continue
 		}
@@ -165,7 +189,7 @@ func (m *Manager) SyncStandbyNeighborsByRG(byRG map[int][]NeighborSnapshot) erro
 	}
 	// Evict any already-expired RGs before evaluating dedup / bounds.
 	for rg, entry := range m.standbyNeighborsByRG {
-		if entry.receivedAt.IsZero() || now.Sub(entry.receivedAt) >= standbyNeighborsMaxAge {
+		if remainingStandbyNeighborTTLMS(now, entry.receivedAt) == 0 {
 			delete(m.standbyNeighborsByRG, rg)
 		}
 	}
@@ -174,11 +198,14 @@ func (m *Manager) SyncStandbyNeighborsByRG(byRG map[int][]NeighborSnapshot) erro
 	for _, rg := range normRGs {
 		prev, exists := m.standbyNeighborsByRG[rg]
 		sameContent := exists && standbyNeighborsEqual(prev.neighbors, cleanByRG[rg])
+		helperStillFresh := !prev.sentExpiry.IsZero() &&
+			prev.sentExpiry.Sub(now) > standbyNeighborsMaxAge-standbyNeighborsRefreshInterval
 		if !sameContent ||
 			!prev.sent ||
 			prev.sentGen != m.procGen ||
 			prev.sentAt.IsZero() ||
-			now.Sub(prev.sentAt) >= standbyNeighborsRefreshInterval {
+			now.Sub(prev.sentAt) >= standbyNeighborsRefreshInterval ||
+			!helperStillFresh {
 			allUnchangedAndFresh = false
 		}
 		if !exists && len(m.standbyNeighborsByRG) >= maxStandbyNeighborCachedRGs {
@@ -192,6 +219,7 @@ func (m *Manager) SyncStandbyNeighborsByRG(byRG map[int][]NeighborSnapshot) erro
 			next.sent = prev.sent
 			next.sentGen = prev.sentGen
 			next.sentAt = prev.sentAt
+			next.sentExpiry = prev.sentExpiry
 		}
 		m.standbyNeighborsByRG[rg] = next
 	}
@@ -246,6 +274,7 @@ func (m *Manager) SyncStandbyNeighborsByRG(byRG map[int][]NeighborSnapshot) erro
 				entry.sent = true
 				entry.sentGen = procGen
 				entry.sentAt = sentAt
+				entry.sentExpiry = sentAt.Add(standbyNeighborsMaxAge)
 				m.standbyNeighborsByRG[rg] = entry
 			}
 		}
@@ -278,14 +307,26 @@ func (m *Manager) replayStandbyNeighborsLocked() {
 		return
 	}
 	now := m.standbyNow()
+	var rgTTLMS []uint64
 	if len(m.standbyNeighborsByRG) > 0 {
 		m.rebuildFlatStandbyNeighborsLocked(now)
 		if !m.standbyNeighborsValid {
 			return
 		}
-	} else if m.standbyNeighborsReceivedAt.IsZero() || now.Sub(m.standbyNeighborsReceivedAt) >= standbyNeighborsMaxAge {
-		m.clearStandbyNeighborsCacheLocked()
-		return
+		rgTTLMS = make([]uint64, len(m.standbyNeighborRGIDs))
+		for i, rg := range m.standbyNeighborRGIDs {
+			rgTTLMS[i] = remainingStandbyNeighborTTLMS(now, m.standbyNeighborsByRG[rg].receivedAt)
+		}
+	} else {
+		ttlMS := remainingStandbyNeighborTTLMS(now, m.standbyNeighborsReceivedAt)
+		if ttlMS == 0 {
+			m.clearStandbyNeighborsCacheLocked()
+			return
+		}
+		rgTTLMS = make([]uint64, len(m.standbyNeighborRGIDs))
+		for i := range rgTTLMS {
+			rgTTLMS[i] = ttlMS
+		}
 	}
 	if m.controlRequestHook == nil && (m.proc == nil || m.proc.Process == nil) {
 		return
@@ -295,10 +336,11 @@ func (m *Manager) replayStandbyNeighborsLocked() {
 	}
 	m.standbyNeighborsSent = false
 	req := ControlRequest{
-		Type:                 "sync_standby_neighbors",
-		SuppressStatus:       true,
-		StandbyNeighbors:     append([]NeighborSnapshot(nil), m.standbyNeighbors...),
-		StandbyNeighborRGIDs: append([]int(nil), m.standbyNeighborRGIDs...),
+		Type:                   "sync_standby_neighbors",
+		SuppressStatus:         true,
+		StandbyNeighbors:       append([]NeighborSnapshot(nil), m.standbyNeighbors...),
+		StandbyNeighborRGIDs:   append([]int(nil), m.standbyNeighborRGIDs...),
+		StandbyNeighborRGTTLMS: rgTTLMS,
 	}
 	if err := m.sendStandbyNeighborsOffLock(req, m.cfg.ControlSocket, m.controlRequestHook); err != nil {
 		if strings.Contains(err.Error(), unknownVerbPrefix) {
@@ -316,6 +358,9 @@ func (m *Manager) replayStandbyNeighborsLocked() {
 		entry.sent = true
 		entry.sentGen = m.procGen
 		entry.sentAt = sentAt
+		// #20857: preserve the original deadline on replay so a genuinely new
+		// identical peer snapshot arriving soon after is NOT deduplicated.
+		entry.sentExpiry = entry.receivedAt.Add(standbyNeighborsMaxAge)
 		m.standbyNeighborsByRG[rg] = entry
 	}
 	m.standbyNeighborsSent = true

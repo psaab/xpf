@@ -140,12 +140,16 @@ pub(super) fn update(
     project_status(guard);
 }
 
-/// #18621: install peer-synced unicast neighbors for standby RETH prefixes into
-/// `dynamic_neighbors` as bounded `PEER_SYNCED` hints. Deliberately does NOT
-/// mutate `guard.snapshot.neighbors` and does NOT set `persist_state = true`.
+/// #18621 / #20857: install peer-synced unicast neighbors for standby RETH
+/// prefixes into `dynamic_neighbors` as bounded `PEER_SYNCED` hints. When
+/// `rg_ttl_ms` is non-empty (cache replay), each RG's remaining freshness is
+/// bounded by its positional millisecond TTL instead of granting a second 90 s
+/// window. Deliberately does NOT mutate `guard.snapshot.neighbors` and does
+/// NOT set `persist_state = true`.
 pub(super) fn sync_standby(
     guard: &mut ServerState,
     rg_ids: &[i32],
+    rg_ttl_ms: &[u64],
     neighbors: &[NeighborSnapshot],
 ) {
     let mut resolved = Vec::with_capacity(neighbors.len());
@@ -167,7 +171,9 @@ pub(super) fn sync_standby(
         }
         resolved.push((neigh.ifindex, ip, afxdp::NeighborEntry { mac }));
     }
-    let _ = guard.afxdp.apply_standby_neighbors(rg_ids, &resolved);
+    let _ = guard
+        .afxdp
+        .apply_standby_neighbors_with_ttls(rg_ids, rg_ttl_ms, &resolved);
 }
 
 #[cfg(test)]
@@ -237,7 +243,7 @@ mod standby_18621_tests {
             router: false,
             link_local: false,
         }];
-        sync_standby(&mut state, &[1], &incoming);
+        sync_standby(&mut state, &[1], &[], &incoming);
 
         // Must NOT mutate stored snapshot.neighbors.
         assert!(
@@ -250,6 +256,13 @@ mod standby_18621_tests {
         assert_eq!(
             state.afxdp.dynamic_neighbors_ref().get(&key).map(|e| e.mac),
             Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee])
+        );
+
+        // #20857: replay with 0ms remaining validity must prune and not reinstall as fresh.
+        sync_standby(&mut state, &[1], &[0], &incoming);
+        assert!(
+            state.afxdp.dynamic_neighbors_ref().get(&key).is_none(),
+            "#20857: replay with 0ms remaining TTL must not install expired hint"
         );
     }
 }

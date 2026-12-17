@@ -954,3 +954,169 @@ fn nud_incomplete_preserves_peer_synced_while_failed_and_noarp_remove_18621() {
     assert!(coord.neighbors.dynamic.mac_change_epoch_for(&k_noarp) > ep_noarp);
     assert!(coord.neighbors.dynamic.epoch_version() > ver_noarp);
 }
+
+/// #20857: Replaying a cached standby neighbor at age 89 s (1 s remaining) must
+/// preserve the original 90 s expiry deadline on BOTH the same helper and a
+/// freshly restarted helper on an independent monotonic clock, while a
+/// genuinely new identical peer observation restores the full 90 s window.
+#[test]
+fn standby_neighbor_replay_preserves_remaining_ttl_and_fresh_snapshot_extends_20857() {
+    let (coord_same, _rx1) = standby_test_coordinator();
+    coord_same
+        .update_ha_state(&[
+            HAGroupStatus {
+                rg_id: 1,
+                active: false,
+                ..HAGroupStatus::default()
+            },
+            HAGroupStatus {
+                rg_id: 2,
+                active: false,
+                ..HAGroupStatus::default()
+            },
+        ])
+        .expect("seed RG1+RG2 standby");
+
+    let ip_rg1 = IpAddr::V4(Ipv4Addr::new(10, 0, 61, 150));
+    let ip_rg2 = IpAddr::V4(Ipv4Addr::new(10, 0, 62, 150));
+    let k1 = (IFINDEX_RG1, ip_rg1);
+    let k2 = (IFINDEX_RG2, ip_rg2);
+    let t0 = 10_000_000_000_000u64;
+    let sec = 1_000_000_000u64;
+
+    // 1. Fresh peer observation at t0 installs both entries with 90 s deadline (t0 + 90 s).
+    assert_eq!(
+        coord_same.apply_standby_neighbors_with_ttls_at(
+            &[1, 2],
+            &[],
+            &[
+                (IFINDEX_RG1, ip_rg1, NeighborEntry { mac: PEER_MAC }),
+                (IFINDEX_RG2, ip_rg2, NeighborEntry { mac: PEER_MAC }),
+            ],
+            t0,
+        ),
+        2
+    );
+
+    // 2. At t0 + 89 s, cache replay carries RG1=1000 ms remaining and RG2=60000 ms remaining.
+    //    On the SAME helper, existing deadlines must NOT be extended (RG1 stays at t0 + 90 s).
+    assert_eq!(
+        coord_same.apply_standby_neighbors_with_ttls_at(
+            &[1, 2],
+            &[1_000, 60_000],
+            &[
+                (IFINDEX_RG1, ip_rg1, NeighborEntry { mac: PEER_MAC }),
+                (IFINDEX_RG2, ip_rg2, NeighborEntry { mac: PEER_MAC }),
+            ],
+            t0 + 89 * sec,
+        ),
+        2
+    );
+    // Still live at t0 + 89.5 s.
+    assert_eq!(
+        coord_same
+            .neighbors
+            .dynamic
+            .age_expired_peer_synced_neighbors(t0 + 89 * sec + 500_000_000),
+        0
+    );
+    assert!(coord_same.neighbors.dynamic.get(&k1).is_some());
+    // Expires at original t0 + 90 s deadline (does NOT get a second 90 s period).
+    assert_eq!(
+        coord_same
+            .neighbors
+            .dynamic
+            .age_expired_peer_synced_neighbors(t0 + 90 * sec),
+        2,
+        "#20857: same-helper replay must not extend original 90 s deadline"
+    );
+    assert!(coord_same.neighbors.dynamic.get(&k1).is_none());
+
+    // 3. Freshly restarted helper on an INDEPENDENT monotonic clock r1 receives
+    //    replay at RG1 age 89 s (1000 ms remaining) and RG2 age 30 s (60000 ms remaining).
+    let (coord_restarted, _rx2) = standby_test_coordinator();
+    coord_restarted
+        .update_ha_state(&[
+            HAGroupStatus {
+                rg_id: 1,
+                active: false,
+                ..HAGroupStatus::default()
+            },
+            HAGroupStatus {
+                rg_id: 2,
+                active: false,
+                ..HAGroupStatus::default()
+            },
+        ])
+        .expect("seed RG1+RG2 on restarted helper");
+    let r1 = 500_000_000_000u64;
+    assert_eq!(
+        coord_restarted.apply_standby_neighbors_with_ttls_at(
+            &[1, 2],
+            &[1_000, 60_000],
+            &[
+                (IFINDEX_RG1, ip_rg1, NeighborEntry { mac: PEER_MAC }),
+                (IFINDEX_RG2, ip_rg2, NeighborEntry { mac: PEER_MAC }),
+            ],
+            r1,
+        ),
+        2
+    );
+    // At r1 + 1 s, RG1 expires cleanly while RG2 (60 s remaining) survives.
+    assert_eq!(
+        coord_restarted
+            .neighbors
+            .dynamic
+            .age_expired_peer_synced_neighbors(r1 + sec),
+        1
+    );
+    assert!(
+        coord_restarted.neighbors.dynamic.get(&k1).is_none(),
+        "#20857: RG1 replayed with 1000 ms remaining must expire at r1 + 1 s"
+    );
+    assert!(
+        coord_restarted.neighbors.dynamic.get(&k2).is_some(),
+        "#20857: RG2 replayed with 60000 ms remaining must stay live at r1 + 1 s"
+    );
+
+    // 4. Genuinely new identical peer observation (empty rg_ttl_ms) for RG2 at
+    //    r1 + 59 s restores a full 90 s freshness window (r1 + 149 s).
+    assert_eq!(
+        coord_restarted.apply_standby_neighbors_with_ttls_at(
+            &[2],
+            &[],
+            &[(IFINDEX_RG2, ip_rg2, NeighborEntry { mac: PEER_MAC })],
+            r1 + 59 * sec,
+        ),
+        1
+    );
+    assert_eq!(
+        coord_restarted
+            .neighbors
+            .dynamic
+            .age_expired_peer_synced_neighbors(r1 + 148 * sec),
+        0,
+        "#20857: fresh peer snapshot must restore full 90 s window"
+    );
+    assert!(coord_restarted.neighbors.dynamic.get(&k2).is_some());
+    assert_eq!(
+        coord_restarted
+            .neighbors
+            .dynamic
+            .age_expired_peer_synced_neighbors(r1 + 149 * sec),
+        1
+    );
+    assert!(coord_restarted.neighbors.dynamic.get(&k2).is_none());
+
+    // 5. Replay with 0 ms remaining validity must not install expired entry.
+    assert_eq!(
+        coord_restarted.apply_standby_neighbors_with_ttls_at(
+            &[1],
+            &[0],
+            &[(IFINDEX_RG1, ip_rg1, NeighborEntry { mac: PEER_MAC })],
+            r1 + 150 * sec,
+        ),
+        0
+    );
+    assert!(coord_restarted.neighbors.dynamic.get(&k1).is_none());
+}

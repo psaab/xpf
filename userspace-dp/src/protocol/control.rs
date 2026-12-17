@@ -643,6 +643,19 @@ pub(crate) struct ControlRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub standby_neighbor_rg_ids: Vec<i32>,
+    /// #20857: optional per-RG remaining freshness budget in milliseconds for
+    /// `sync_standby_neighbors` cache replays, positional with
+    /// `standby_neighbor_rg_ids`. Empty/omitted denotes a fresh peer
+    /// observation (full `PEER_SYNCED_NEIGHBOR_MAX_AGE_NS` = 90 s); non-empty
+    /// clamps each RG's expiry to its remaining validity so replay never
+    /// grants a second 90 s window.
+    #[serde(
+        rename = "standby_neighbor_rg_ttl_ms",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protocol::null_tolerant_vec"
+    )]
+    pub standby_neighbor_rg_ttl_ms: Vec<u64>,
     #[serde(default)]
     pub fabrics: Option<Vec<FabricSnapshot>>,
     /// #19582: RFC 6887 PCP dataplane pinning control requests (additive).

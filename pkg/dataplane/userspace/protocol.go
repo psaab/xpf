@@ -901,7 +901,12 @@ type ControlRequest struct {
 	// requests are byte-identical and pre-#18621 helpers ignore the fields.
 	StandbyNeighbors     []NeighborSnapshot `json:"standby_neighbors,omitempty"`
 	StandbyNeighborRGIDs []int              `json:"standby_neighbor_rg_ids,omitempty"`
-	Fabrics              []FabricSnapshot   `json:"fabrics,omitempty"`
+	// #20857: optional per-RG remaining freshness budget in milliseconds for
+	// standby neighbor cache replays, positional with StandbyNeighborRGIDs.
+	// Omitted on fresh peer observations (full 90s TTL); set on replay so
+	// replaying a cached entry never grants a second 90s freshness window.
+	StandbyNeighborRGTTLMS []uint64         `json:"standby_neighbor_rg_ttl_ms,omitempty"`
+	Fabrics                []FabricSnapshot `json:"fabrics,omitempty"`
 	// #19582: RFC 6887 PCP dataplane pinning and HA lease sync verbs (additive).
 	PCPPin        *PCPPinControlRequest   `json:"pcp_pin,omitempty"`
 	PCPUnpin      *PCPUnpinControlRequest `json:"pcp_unpin,omitempty"`
@@ -1949,53 +1954,4 @@ type FabricSnapshot struct {
 	// link-authenticated (MACsec/802.1X). NOT omitempty mirrors Up: an
 	// unauthenticated link must serialize false, not drop the field.
 	LinkAuthenticated bool `json:"link_authenticated"`
-}
-
-// FlowExportSnapshot captures flow monitoring/export configuration for the
-// userspace dataplane.
-type FlowExportSnapshot struct {
-	CollectorAddress string `json:"collector_address"`
-	CollectorPort    int    `json:"collector_port"`
-	SamplingRate     int    `json:"sampling_rate"`
-	ActiveTimeout    int    `json:"active_timeout,omitempty"`   // seconds, 0=default 60
-	InactiveTimeout  int    `json:"inactive_timeout,omitempty"` // seconds, 0=default 15
-}
-
-// MirrorConfigSnapshot captures one ingress SPAN mapping for userspace-dp.
-// It is snapshot/admission state only until the userspace runtime clone path is
-// wired. Runtime delivery must use full-L2 cross-binding inject; the L3 TUN
-// slow-path is not a valid mirror sink because it strips Ethernet framing.
-type MirrorConfigSnapshot struct {
-	IngressIfindex int    `json:"ingress_ifindex"`
-	OutputIfindex  int    `json:"output_ifindex"`
-	Rate           uint32 `json:"rate"`
-	// IngressVLANID is the unit scope of the ingress (#15113): the
-	// configured VLAN id of the named unit (0 for an untagged unit 0 or
-	// a bare physical input). UnitScoped distinguishes the two: a
-	// unit-scoped row matches only its own VID (or the native VID
-	// resolved for VID 0), while a bare physical row matches every
-	// unit on the bind port. Without the distinction, a unit-0 row
-	// keyed by the shared base ifindex mirrored every tagged sibling.
-	IngressVLANID int  `json:"ingress_vlan_id"`
-	UnitScoped    bool `json:"unit_scoped"`
-	// IngressUnit is the logical unit number of the named unit (#16063):
-	// the VID cannot distinguish tunnel units that share one netdev
-	// (wg0.0 / wg0.1 both carry VID 0 on ifindex wg0), so a unit-scoped
-	// row also carries its unit number and the Rust resolver matches
-	// only packets whose resolved logical ingress IS that unit.
-	IngressUnit int `json:"ingress_unit"`
-}
-
-type InterfaceAddressSnapshot struct {
-	Family  string `json:"family"`
-	Address string `json:"address"`
-	Scope   int    `json:"scope,omitempty"`
-	// Primary marks the address the operator designated `primary` on
-	// the owning unit (#15155). The builders sort addresses for a
-	// deterministic wire, so without this marker the first-in-order
-	// pick in pickInterfaceSnapshotV4/V6 (and Rust pick_interface_v4/v6)
-	// used whichever address sorted first as a string, not the
-	// designated one. Omitted when false: an unmarked snapshot decodes
-	// exactly as before and every pick keeps the order-based rule.
-	Primary bool `json:"primary,omitempty"`
 }

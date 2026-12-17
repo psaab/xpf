@@ -1453,23 +1453,41 @@ impl Coordinator {
     /// synchronous single control socket does not itself reorder). A
     /// generation of 0 means an unversioned (pre-#6034) sender and is always
     /// applied without advancing the fence, for backward compatibility.
-    /// #18621: install peer-synced standby RETH neighbor hints into
+    /// #18621 / #20857: install peer-synced standby RETH neighbor hints into
     /// `dynamic_neighbors` for standby RGs only. Refuses standalone mode
     /// (`ha_state.is_empty()`), `rg <= 0`, any locally active RG, directed
     /// broadcasts, non-unicast IPs/MACs, and ifindexes outside the accepted
     /// standby RGs. Never touches `self.forwarding.neighbors` or locally
     /// confirmed entries.
-    pub fn apply_standby_neighbors(
+    ///
+    /// When `rg_ttl_ms` is empty (fresh peer observation), entries receive the
+    /// full `PEER_SYNCED_NEIGHBOR_MAX_AGE_NS` (90 s) lifetime. When `rg_ttl_ms`
+    /// is non-empty (cache replay), each `rg_ids[i]` is bounded by its
+    /// positional remaining TTL in milliseconds (clamped to `<= 90 s`, never
+    /// extending an existing entry's deadline; `0` prunes without reinstalling).
+    pub fn apply_standby_neighbors_with_ttls(
         &self,
         rg_ids: &[i32],
+        rg_ttl_ms: &[u64],
         neighbors: &[(i32, IpAddr, NeighborEntry)],
     ) -> usize {
-        self.apply_standby_neighbors_at(rg_ids, neighbors, monotonic_nanos())
+        self.apply_standby_neighbors_with_ttls_at(rg_ids, rg_ttl_ms, neighbors, monotonic_nanos())
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_standby_neighbors_at(
         &self,
         rg_ids: &[i32],
+        neighbors: &[(i32, IpAddr, NeighborEntry)],
+        now_ns: u64,
+    ) -> usize {
+        self.apply_standby_neighbors_with_ttls_at(rg_ids, &[], neighbors, now_ns)
+    }
+
+    pub(crate) fn apply_standby_neighbors_with_ttls_at(
+        &self,
+        rg_ids: &[i32],
+        rg_ttl_ms: &[u64],
         neighbors: &[(i32, IpAddr, NeighborEntry)],
         now_ns: u64,
     ) -> usize {
@@ -1478,8 +1496,10 @@ impl Coordinator {
             return 0;
         }
         let now_secs = now_ns / 1_000_000_000;
+        let is_replay = !rg_ttl_ms.is_empty();
         let mut allowed_rgs: FastSet<i32> = FastSet::default();
-        for &rg_id in rg_ids {
+        let mut replay_ttl_by_rg: FastMap<i32, u64> = FastMap::default();
+        for (idx, &rg_id) in rg_ids.iter().enumerate() {
             if rg_id <= 0 {
                 continue;
             }
@@ -1490,14 +1510,34 @@ impl Coordinator {
                 continue;
             }
             allowed_rgs.insert(rg_id);
+            if is_replay {
+                let ttl_ns = rg_ttl_ms
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_mul(1_000_000)
+                    .min(crate::afxdp::sharded_neighbor::PEER_SYNCED_NEIGHBOR_MAX_AGE_NS);
+                replay_ttl_by_rg
+                    .entry(rg_id)
+                    .and_modify(|cur| *cur = (*cur).min(ttl_ns))
+                    .or_insert(ttl_ns);
+            }
         }
         if allowed_rgs.is_empty() {
             return 0;
         }
         let mut target_ifindexes: FastSet<i32> = FastSet::default();
+        let mut replay_ttl_by_ifindex: FastMap<i32, u64> = FastMap::default();
         for (&ifindex, iface) in &self.forwarding.egress {
             if ifindex > 0 && allowed_rgs.contains(&iface.redundancy_group) {
                 target_ifindexes.insert(ifindex);
+                if is_replay {
+                    let ttl_ns = replay_ttl_by_rg
+                        .get(&iface.redundancy_group)
+                        .copied()
+                        .unwrap_or(0);
+                    replay_ttl_by_ifindex.insert(ifindex, ttl_ns);
+                }
             }
         }
         if target_ifindexes.is_empty() {
@@ -1506,6 +1546,9 @@ impl Coordinator {
         let mut filtered: Vec<(i32, IpAddr, NeighborEntry)> = Vec::with_capacity(neighbors.len());
         for &(ifindex, ip, entry) in neighbors {
             if ifindex <= 0 || !target_ifindexes.contains(&ifindex) {
+                continue;
+            }
+            if is_replay && replay_ttl_by_ifindex.get(&ifindex).copied().unwrap_or(0) == 0 {
                 continue;
             }
             if !crate::afxdp::frame::neighbor_mac_is_learnable(entry.mac)
@@ -1530,9 +1573,14 @@ impl Coordinator {
             }
             filtered.push((ifindex, ip, entry));
         }
+        let replay_opt = if is_replay {
+            Some(&replay_ttl_by_ifindex)
+        } else {
+            None
+        };
         self.neighbors
             .dynamic
-            .bulk_sync_standby_neighbors(&target_ifindexes, &filtered, now_ns)
+            .bulk_sync_standby_neighbors_with_ttls(&target_ifindexes, &filtered, now_ns, replay_opt)
     }
 
     pub fn apply_manager_neighbors(

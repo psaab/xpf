@@ -4221,6 +4221,7 @@ fn wire_invariant_default_specimens() {
                 link_local: false,
             }],
             standby_neighbor_rg_ids: vec![1],
+            standby_neighbor_rg_ttl_ms: vec![1000],
             pcp_pin: Some(PcpPinControlRequest {
                 pool_name: "pool1".into(),
                 rule_name: "rs1/r1".into(),
