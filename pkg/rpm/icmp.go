@@ -46,6 +46,7 @@ const (
 type probeResolveSnapshot struct {
 	rethMap map[string]string
 	cfg     *config.Config
+	tunMap  map[string]string
 }
 
 // probeSockOpts carries the per-test socket options shared by all three

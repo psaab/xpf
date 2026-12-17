@@ -41,13 +41,16 @@ func (m *Manager) resolveLinkLocalZoneWithSnapshot(kind string, dst net.IP, zone
 	}
 	var rethMap map[string]string
 	var fullCfg *config.Config
+	var tunMap map[string]string
 	if snap != nil {
 		rethMap = snap.rethMap
 		fullCfg = snap.cfg
+		tunMap = snap.tunMap
 	} else {
 		m.mu.RLock()
 		rethMap = m.rethMap
 		fullCfg = m.cfg
+		tunMap = m.tunMap
 		m.mu.RUnlock()
 	}
 	// #12907/#19339: an explicit %zone names the same egress a
@@ -66,9 +69,9 @@ func (m *Manager) resolveLinkLocalZoneWithSnapshot(kind string, dst net.IP, zone
 	// same #7173 fail-closed doctrine the destination-interface path
 	// follows — ENODEV holds the probe rather than probing unpinned.
 	if zone != "" {
-		return routing.ResolveProbeInterface(zone, rethMap, fullCfg), nil
+		return routing.ResolveProbeInterfaceWith(zone, rethMap, fullCfg, tunMap), nil
 	}
-	resolved := routing.ResolveProbeInterface(destinationInterface, rethMap, fullCfg)
+	resolved := routing.ResolveProbeInterfaceWith(destinationInterface, rethMap, fullCfg, tunMap)
 	if resolved == "" {
 		return "", fmt.Errorf("%w: %s link-local target %s needs a zone "+
 			"(%%zone or destination-interface; a routing-instance VRF is not an egress link)",

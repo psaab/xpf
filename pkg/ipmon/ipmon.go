@@ -249,6 +249,13 @@ type Engine struct {
 	// and a Start after Stop is a no-op.
 	started bool
 	stopped bool
+
+	// actuatedOverlay captures the exact immutable overlay snapshot taken for
+	// the in-flight actuation so recordConvergedActuation records what that
+	// actuation actually accepted rather than re-reading a newer desired
+	// overlay mutated after coalesce's convergence check (#20668).
+	actuatedOverlay       []config.RouteOverlayEntry
+	beforeRecordConverged func() // test seam; nil in production
 }
 
 // New creates an engine. actuate is the daemon's routes-only actuator;
@@ -299,26 +306,43 @@ func New(actuate func(ctx context.Context) bool) *Engine {
 func (e *Engine) actuateForLoop(ctx context.Context) bool {
 	e.mu.Lock()
 	actuate := e.actuate
+	snap := append([]config.RouteOverlayEntry(nil), e.activeOverlayLocked()...)
+	e.actuatedOverlay = snap
 	e.mu.Unlock()
 	if actuate == nil {
 		return true
 	}
-	// Outside the lock; the actuator reads ActiveOverlay() itself, so it
-	// publishes the freshest state (last-writer-wins under flap storms).
-	return actuate(ctx)
+	if !actuate(ctx) {
+		return false
+	}
+	// If dynamic next-hop resolution (e.g. an unnotified DHCP gateway change)
+	// or a late state mutation changed the effective overlay while actuate ran,
+	// bump dirtyGen so coalesce skips OnConverged and re-actuates the fresh
+	// overlay instead of recording snap as converged (#20668).
+	e.mu.Lock()
+	cur := e.activeOverlayLocked()
+	if !slices.Equal(snap, cur) {
+		e.markDirtyLocked(true)
+	}
+	e.mu.Unlock()
+	return true
 }
 
 // recordConvergedActuation runs after an actuation that CONVERGED -- the
 // actuator returned true AND no change landed while it ran.
 //
-// #3761 H8: the applied overlay is recorded under exactly that condition,
-// because "the actuator published what it read" is only true when no newer
-// change arrived mid-actuation. Widening this to plain `ok` would record a
-// DESIRED state as an APPLIED one, which is what status and metrics report.
+// #3761 H8, #20668: record the exact immutable overlay snapshot that this
+// converged actuation actually accepted (e.actuatedOverlay) rather than
+// re-reading e.activeOverlayLocked(), because a concurrent transition arriving
+// in the unlocked window between coalesce's dirtyGen check and this callback
+// may already have updated the desired state and armed a fresh retry mark.
 func (e *Engine) recordConvergedActuation() {
+	if e.beforeRecordConverged != nil {
+		e.beforeRecordConverged()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.appliedOverlay = e.activeOverlayLocked()
+	e.appliedOverlay = append([]config.RouteOverlayEntry(nil), e.actuatedOverlay...)
 }
 
 // recordFailedActuation counts a non-convergence caused by the ACTUATOR

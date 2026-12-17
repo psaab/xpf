@@ -132,6 +132,7 @@ type ProbeResult struct {
 	TotalSent            int64
 	TotalRecv            int64
 	LastProbeAt          time.Time
+	LastSuccessAt        time.Time // timestamp of LastRTT sample (#20824)
 
 	// identity is the RESOLVED measurement this result is a verdict about
 	// (#6561): probe type, target, effective TCP port (tcp-ping only), source,
@@ -236,6 +237,10 @@ type Manager struct {
 	// (#19339). Set by the daemon alongside SetRethMap before Apply; nil
 	// falls back to legacy rethMap-only resolution in unit tests.
 	cfg *config.Config
+	// tunMap is precomputed once per config generation in SetConfig /
+	// SetConfigAndRethMap so destination-bound probe attempts never rebuild
+	// cfg.TunnelNameMap() per attempt (#20892).
+	tunMap map[string]string
 
 	// marks maps routing.ProbeTestKey(probe, test) to the probe fwmark for
 	// next-hop-pinned tests, derived in Apply from the same deterministic
@@ -340,30 +345,56 @@ func (m *Manager) SetRethMap(rethMap map[string]string) {
 // SetConfig supplies the compiled config used when resolving
 // destination-interface logical units to kernel device names (#19339).
 // Call before Apply.
+// rpmBuildTunnelMapFn builds the hoisted TunnelNameMap for a config generation
+// (#20892). Replaced in tests to count builds per generation.
+var rpmBuildTunnelMapFn = func(cfg *config.Config) map[string]string {
+	m := cfg.TunnelNameMap()
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
+}
+
+func precomputeRPMTunnelMap(cfg *config.Config) map[string]string {
+	if cfg == nil {
+		return nil
+	}
+	m := rpmBuildTunnelMapFn(cfg)
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
+}
+
 func (m *Manager) SetConfig(cfg *config.Config) {
+	tunMap := precomputeRPMTunnelMap(cfg)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cfg = cfg
+	m.tunMap = tunMap
 }
 
 // SetConfigAndRethMap atomically updates both the compiled config and the
 // RETH → physical member translation under one lock so concurrent probes
-// never observe a mismatched (cfg, rethMap) pair (#19339).
+// never observe a mismatched (cfg, rethMap) pair (#19339, #20892).
 func (m *Manager) SetConfigAndRethMap(cfg *config.Config, rethMap map[string]string) {
+	tunMap := precomputeRPMTunnelMap(cfg)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cfg = cfg
 	m.rethMap = rethMap
+	m.tunMap = tunMap
 }
 
 // ResolveDestinationInterface resolves a Junos interface/unit reference using
-// the manager's currently installed (cfg, rethMap) snapshot (#19339).
+// the manager's currently installed (cfg, rethMap, tunMap) snapshot (#19339, #20892).
 func (m *Manager) ResolveDestinationInterface(ref string) string {
 	m.mu.RLock()
 	rethMap := m.rethMap
 	fullCfg := m.cfg
+	tunMap := m.tunMap
 	m.mu.RUnlock()
-	return routing.ResolveProbeInterface(ref, rethMap, fullCfg)
+	return routing.ResolveProbeInterfaceWith(ref, rethMap, fullCfg, tunMap)
 }
 
 func copyProbePinFailures(failed map[string]error) map[string]error {
@@ -572,11 +603,11 @@ func (m *Manager) apply(ctx context.Context, cfg *config.RPMConfig, burstProbeNa
 	m.mu.RLock()
 	rethMap := m.rethMap
 	fullCfg := m.cfg
+	tunMap := m.tunMap
 	m.mu.RUnlock()
 
-	var tunMap map[string]string
-	if fullCfg != nil {
-		tunMap = fullCfg.TunnelNameMap()
+	if tunMap == nil && fullCfg != nil {
+		tunMap = rpmBuildTunnelMapFn(fullCfg)
 	}
 	pins := routing.BuildProbePinsWith(cfg, rethMap, fullCfg, tunMap)
 
@@ -975,6 +1006,7 @@ func (m *Manager) runSingleTestWithOptions(ctx context.Context, probeName string
 				r.Jitter = r.Jitter + (diff-r.Jitter)/16
 			}
 			r.LastRTT = rtt
+			r.LastSuccessAt = r.LastProbeAt
 			r.SuccFail = 0
 			// A success clears the successive-loss run. The status is
 			// only PUBLISHED after the loop.
@@ -1018,16 +1050,17 @@ func (m *Manager) probeOpts(test *config.RPMTest, key string) probeSockOpts {
 	mark := m.marks[key]
 	rethMap := m.rethMap
 	fullCfg := m.cfg
+	tunMap := m.tunMap
 	m.mu.RUnlock()
 
-	bindDev := routing.ResolveProbeInterface(test.DestinationInterface, rethMap, fullCfg)
+	bindDev := routing.ResolveProbeInterfaceWith(test.DestinationInterface, rethMap, fullCfg, tunMap)
 	if bindDev == "" {
 		bindDev = vrfDeviceName(test.RoutingInstance)
 	}
 	return probeSockOpts{
 		BindDevice:  bindDev,
 		Mark:        mark,
-		resolveSnap: &probeResolveSnapshot{rethMap: rethMap, cfg: fullCfg},
+		resolveSnap: &probeResolveSnapshot{rethMap: rethMap, cfg: fullCfg, tunMap: tunMap},
 	}
 }
 
@@ -1220,6 +1253,7 @@ func carryProbeVerdict(res, prev *ProbeResult) {
 	res.TotalSent = prev.TotalSent
 	res.TotalRecv = prev.TotalRecv
 	res.LastProbeAt = prev.LastProbeAt
+	res.LastSuccessAt = prev.LastSuccessAt
 }
 
 // splitTargetZone9026 parses a probe target literal into its IP and %zone.

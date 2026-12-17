@@ -229,7 +229,8 @@ func LookupForward(view AppliedView, poolName, host string) (*ForwardResult, *Lo
 
 	var results []*ForwardResult
 	var matched []string
-	var lastNonMatch *LookupError
+	var sawCompatibleMiss bool
+	var firstMalformed *LookupError
 	for _, name := range sortedDeterministicPoolNames(cfg) {
 		p, perr := poolParamsWithRef(cfg.Security.NAT.SourcePools[name], refs[name])
 		if perr != nil {
@@ -237,7 +238,11 @@ func LookupForward(view AppliedView, poolName, host string) (*ForwardResult, *Lo
 		}
 		r, rerr := lookupForwardInPool(p, name, ip, fam, gen)
 		if rerr != nil {
-			lastNonMatch = rerr
+			if rerr.Code == ErrCodeOutOfRange {
+				sawCompatibleMiss = true
+			} else if rerr.Code == ErrCodeMalformedInput && firstMalformed == nil {
+				firstMalformed = rerr
+			}
 			continue
 		}
 		results = append(results, r)
@@ -247,8 +252,11 @@ func LookupForward(view AppliedView, poolName, host string) (*ForwardResult, *Lo
 	case 1:
 		return results[0], nil
 	case 0:
-		if lastNonMatch != nil && lastNonMatch.Code == ErrCodeMalformedInput {
-			return nil, lastNonMatch
+		if sawCompatibleMiss {
+			return nil, lerrf(ErrCodeOutOfRange, "subscriber %s is not in the subscriber range of any deterministic pool", host)
+		}
+		if firstMalformed != nil {
+			return nil, firstMalformed
 		}
 		return nil, lerrf(ErrCodeOutOfRange, "subscriber %s is not in the subscriber range of any deterministic pool", host)
 	default:
@@ -583,12 +591,53 @@ func parseV4ExcludeRanges(excludeAddrs []string) ([]v4ExcludeRange, *LookupError
 			out = append(out, v4ExcludeRange{lo: v, hi: v})
 		}
 	}
-	return out, nil
+	return mergeV4ExcludeRanges(out), nil
 }
 
+// mergeV4ExcludeRanges sorts and merges overlapping or adjacent IPv4 exclusion
+// intervals so per-candidate exclusion tests run in O(log M) over merged spans
+// rather than O(E) over expanded host entries (#20873).
+func mergeV4ExcludeRanges(ranges []v4ExcludeRange) []v4ExcludeRange {
+	if len(ranges) <= 1 {
+		return ranges
+	}
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].lo != ranges[j].lo {
+			return ranges[i].lo < ranges[j].lo
+		}
+		return ranges[i].hi < ranges[j].hi
+	})
+	merged := ranges[:1]
+	for _, r := range ranges[1:] {
+		last := &merged[len(merged)-1]
+		if r.lo <= last.hi || (last.hi < ^uint32(0) && r.lo == last.hi+1) {
+			if r.hi > last.hi {
+				last.hi = r.hi
+			}
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	return merged
+}
+
+// v4ExcludeComparisonsForTest is an optional test-only counter incremented per
+// interval comparison in isV4Excluded (#20873). Nil in production.
+var v4ExcludeComparisonsForTest *uint64
+
 func isV4Excluded(v uint32, ranges []v4ExcludeRange) bool {
-	for _, r := range ranges {
-		if v >= r.lo && v <= r.hi {
+	lo, hi := 0, len(ranges)-1
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		if v4ExcludeComparisonsForTest != nil {
+			*v4ExcludeComparisonsForTest++
+		}
+		r := ranges[mid]
+		if v < r.lo {
+			hi = mid - 1
+		} else if v > r.hi {
+			lo = mid + 1
+		} else {
 			return true
 		}
 	}

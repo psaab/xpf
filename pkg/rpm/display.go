@@ -89,10 +89,18 @@ func WriteProbeResults(w io.Writer, results []*ProbeResult) {
 			fmt.Fprintf(w, "    Destination interface: %s\n", r.ResolvedInterface)
 		}
 		fmt.Fprintf(w, "    Status: %s", r.LastStatus)
-		if r.LastRTT > 0 {
+		if r.LastRTT > 0 && r.LastStatus != "fail" && r.SuccFail == 0 {
 			fmt.Fprintf(w, ", RTT: %s", r.LastRTT)
 		}
 		fmt.Fprintln(w)
+		if r.LastRTT > 0 && (r.LastStatus == "fail" || r.SuccFail > 0) {
+			if !r.LastSuccessAt.IsZero() {
+				fmt.Fprintf(w, "    Last successful RTT: %s (%s)\n",
+					r.LastRTT, r.LastSuccessAt.Format("2006-01-02 15:04:05"))
+			} else {
+				fmt.Fprintf(w, "    Last successful RTT: %s\n", r.LastRTT)
+			}
+		}
 		if r.MinRTT > 0 {
 			fmt.Fprintf(w, "    RTT: min %s, max %s, avg %s, jitter %s\n",
 				r.MinRTT, r.MaxRTT, r.AvgRTT, r.Jitter)
