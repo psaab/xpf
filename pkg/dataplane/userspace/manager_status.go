@@ -27,8 +27,15 @@ func (m *Manager) recordHelperStatusLocked(status *ProcessStatus, observedAt ...
 	// map, not the helper status payload. Refresh them on every publication so
 	// status and the existing Prometheus collector see actual degraded drops.
 	status.DegradedPathCounters = m.readDegradedPathStatsLocked()
-	// #16241: per-arm dispatch hit counters, same pinned-map projection.
-	status.XDPBranchCounters = m.readXDPBranchStatsLocked()
+	// #16241 / #20887: per-arm dispatch hit counters, same pinned-map
+	// projection. Only collect while XDP tracing is enabled so disabled tracing
+	// skips all 28 per-CPU map lookups per status publication and clears any
+	// stale trace counters.
+	if m.xdpTraceEnabledLocked() {
+		status.XDPBranchCounters = m.readXDPBranchStatsLocked()
+	} else {
+		status.XDPBranchCounters = nil
+	}
 	m.stampManagerStatusFieldsLocked(status)
 	status.RSTSuppressionDegraded = (len(m.lastRSTv4)+len(m.lastRSTv6) > 0) && !m.lastRSTInstallOK
 	status.RSTSuppressionFailures = m.mapsSyncTelemetry.rstSuppressionFailures.Load()

@@ -1100,7 +1100,7 @@ var degradedPathReasonNames = [23]string{
 // mixed-version compatibility exception. Operator-facing Go status, JSON, and
 // docs must use degraded-path terminology instead.
 func (m *Manager) readDegradedPathStatsLocked() map[string]uint64 {
-	statsMap := m.bpfShim.Map(mapNameUserspaceShimDegradedStats)
+	statsMap := m.perCPUStatsMapLocked(mapNameUserspaceShimDegradedStats)
 	if statsMap == nil {
 		return nil
 	}
@@ -1172,11 +1172,14 @@ var xdpBranchArmNames = [28]string{
 
 // readXDPBranchStatsLocked reads the #16241 per-arm hit counters and
 // returns arm name -> cumulative count (summed across CPUs, zero arms
-// omitted). Counting in the shim is gated on the TRACE ctrl flag, so an
-// empty result means either no traffic or tracing was off — the arms
-// are diagnostic, not an accounting surface.
+// omitted). Counting in the shim is gated on the TRACE ctrl flag, so when
+// tracing is disabled (#20887) we short-circuit before touching the BPF map
+// and return nil — zero per-CPU lookups and no stale trace counters.
 func (m *Manager) readXDPBranchStatsLocked() map[string]uint64 {
-	statsMap := m.bpfShim.Map(mapNameUserspaceShimBranchStats)
+	if !m.xdpTraceEnabledLocked() {
+		return nil
+	}
+	statsMap := m.perCPUStatsMapLocked(mapNameUserspaceShimBranchStats)
 	if statsMap == nil {
 		return nil
 	}

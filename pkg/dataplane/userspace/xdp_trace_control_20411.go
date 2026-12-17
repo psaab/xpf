@@ -3,6 +3,8 @@ package userspace
 import (
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // xdpTraceEnvVar is the bounded opt-in process-lifetime env flag that enables
@@ -23,7 +25,46 @@ func xdpTraceEnvEnabled() bool {
 }
 
 // xdpTraceEnabledLocked reports whether production userspace_ctrl flag
-// builders should OR userspaceCtrlFlagTrace into ctrl.Flags.
+// builders should OR userspaceCtrlFlagTrace into ctrl.Flags and whether status
+// publication should read the per-CPU userspace_branch_stats map (#20411,
+// #20887).
 func (m *Manager) xdpTraceEnabledLocked() bool {
 	return xdpTraceEnvEnabled()
+}
+
+// perCPUStatsMapLookup is the minimal *ebpf.Map lookup surface used by
+// readDegradedPathStatsLocked and readXDPBranchStatsLocked so unprivileged
+// tests can verify per-CPU summation and trace-disabled lookup gating without
+// requiring CAP_BPF (#20887).
+type perCPUStatsMapLookup interface {
+	Lookup(key, valueOut any) error
+}
+
+type statsMapOverrideKey struct {
+	mgr  *Manager
+	name string
+}
+
+var (
+	statsMapOverrideCount atomic.Int32
+	statsMapOverrides     sync.Map // map[statsMapOverrideKey]perCPUStatsMapLookup
+)
+
+// perCPUStatsMapLocked resolves a per-CPU stats map by its registry name. In
+// production statsMapOverrideCount is 0 so the fast path is a single atomic
+// load followed by m.bpfShim.Map(name).
+func (m *Manager) perCPUStatsMapLocked(name string) perCPUStatsMapLookup {
+	if statsMapOverrideCount.Load() > 0 {
+		if v, ok := statsMapOverrides.Load(statsMapOverrideKey{mgr: m, name: name}); ok {
+			return v.(perCPUStatsMapLookup)
+		}
+	}
+	if m.bpfShim == nil {
+		return nil
+	}
+	statsMap := m.bpfShim.Map(name)
+	if statsMap == nil {
+		return nil
+	}
+	return statsMap
 }
