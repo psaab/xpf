@@ -18,8 +18,8 @@
 use super::occupancy::pat_mix;
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Number of cache-line-aligned attribution log ring shards (power of 2).
 pub(crate) const NATLOG_SHARDS: usize = 16;
@@ -56,14 +56,14 @@ impl CacheAlignedAtomicU64 {
     }
 
     #[inline]
-    pub(crate) fn compare_exchange(
+    pub(crate) fn compare_exchange_weak(
         &self,
         current: u64,
         new: u64,
         success: Ordering,
         failure: Ordering,
     ) -> Result<u64, u64> {
-        self.0.compare_exchange(current, new, success, failure)
+        self.0.compare_exchange_weak(current, new, success, failure)
     }
 }
 
@@ -226,9 +226,15 @@ impl NatLogRingShard {
 
 /// Non-blocking sharded attribution event ring with cache-line-isolated hot
 /// counters and fair round-robin shard draining.
+///
+/// Active attribution producers eagerly preallocate all 16 shards at setup
+/// (`NatLogRing::new`) so worker fast paths never allocate. Producer-less
+/// disabled/placeholder allocators use `NatLogRing::empty` (#20782) so they
+/// reserve zero event-ring storage until/unless control-plane handoff carries
+/// pending attribution records across a pool edit.
 #[derive(Debug)]
 pub(crate) struct NatLogRing {
-    shards: Box<[NatLogRingShard; NATLOG_SHARDS]>,
+    shards: OnceLock<Box<[NatLogRingShard; NATLOG_SHARDS]>>,
     emitted: CacheAlignedAtomicU64,
     dropped: CacheAlignedAtomicU64,
     dropped_records: CacheAlignedAtomicU64,
@@ -244,16 +250,23 @@ impl Default for NatLogRing {
 }
 
 impl NatLogRing {
-    pub(crate) fn new() -> Self {
+    fn alloc_shards() -> Box<[NatLogRingShard; NATLOG_SHARDS]> {
         let shards: Vec<NatLogRingShard> = (0..NATLOG_SHARDS)
             .map(|_| NatLogRingShard::new())
             .collect();
-        let boxed: Box<[NatLogRingShard; NATLOG_SHARDS]> = shards
+        shards
             .into_boxed_slice()
             .try_into()
-            .expect("NATLOG_SHARDS length mismatch");
+            .expect("NATLOG_SHARDS length mismatch")
+    }
+
+    /// Eagerly preallocate all 16×512 event slots at setup for active PBA
+    /// attribution producers (zero allocation on worker emission).
+    pub(crate) fn new() -> Self {
+        let lock = OnceLock::new();
+        let _ = lock.set(Self::alloc_shards());
         Self {
-            shards: boxed,
+            shards: lock,
             emitted: CacheAlignedAtomicU64::new(0),
             dropped: CacheAlignedAtomicU64::new(0),
             dropped_records: CacheAlignedAtomicU64::new(0),
@@ -263,21 +276,59 @@ impl NatLogRing {
         }
     }
 
+    /// Producer-less empty ring for disabled/placeholder NAT allocators
+    /// (#20782): reserves zero event-record capacity.
+    pub(crate) fn empty() -> Self {
+        Self {
+            shards: OnceLock::new(),
+            emitted: CacheAlignedAtomicU64::new(0),
+            dropped: CacheAlignedAtomicU64::new(0),
+            dropped_records: CacheAlignedAtomicU64::new(0),
+            dropped_refusals: CacheAlignedAtomicU64::new(0),
+            last_pool_exhausted_sec: CacheAlignedAtomicU64::new(u64::MAX),
+            drain_cursor: AtomicUsize::new(0),
+        }
+    }
+
+    /// Control-plane setup helper: ensure shard buffers are allocated before
+    /// carrying pending logs or emitting reload-time abandonment records into
+    /// a newly disabled successor ring (#20782). Never called on worker fast
+    /// paths.
+    pub(crate) fn ensure_allocated(&self) -> &[NatLogRingShard; NATLOG_SHARDS] {
+        self.shards.get_or_init(Self::alloc_shards)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_event_slots(&self) -> usize {
+        let Some(shards) = self.shards.get() else {
+            return 0;
+        };
+        shards
+            .iter()
+            .map(|s| s.inner.lock().unwrap_or_else(|e| e.into_inner()).capacity())
+            .sum()
+    }
+
     /// Rate-limited emit for `PoolExhausted` (at most 1 record per second per
     /// pool) so pool exhaustion storms never flood the ring or drop lifecycle
-    /// records.
+    /// records. Advances monotonically so delayed out-of-order events can
+    /// never roll the per-pool clock backwards (#20837).
     pub(crate) fn emit_pool_exhausted_rate_limited(&self, ev: NatLogEvent) {
         let now_sec = ev.timestamp_ns / 1_000_000_000;
-        let prev = self.last_pool_exhausted_sec.load(Ordering::Relaxed);
-        if prev == now_sec {
-            return;
-        }
-        if self
-            .last_pool_exhausted_sec
-            .compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
+        let mut prev = self.last_pool_exhausted_sec.load(Ordering::Relaxed);
+        loop {
+            if prev != u64::MAX && now_sec <= prev {
+                return;
+            }
+            match self.last_pool_exhausted_sec.compare_exchange_weak(
+                prev,
+                now_sec,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
         }
         self.emit(ev);
     }
@@ -315,8 +366,17 @@ impl NatLogRing {
     /// occupy at most half the shard so they never evict block lifecycle records.
     /// Hashes all 16 bytes of subscriber IPv6 address + routing scope.
     pub(crate) fn emit(&self, ev: NatLogEvent) {
-        let shard = &self.shards[Self::shard_index_for(&ev)];
         let is_refusal = ev.kind_enum().is_some_and(NatLogKind::is_refusal);
+        let Some(shards) = self.shards.get() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            if is_refusal {
+                self.dropped_refusals.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.dropped_records.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        };
+        let shard = &shards[Self::shard_index_for(&ev)];
         let cap = if is_refusal {
             NATLOG_SHARD_CAP / 2
         } else {
@@ -349,7 +409,8 @@ impl NatLogRing {
     /// double-counting `emitted` (control-plane write-failure recovery). If the
     /// shard is full, counts the terminal drop and returns `false`.
     pub(crate) fn requeue_front(&self, ev: NatLogEvent) -> bool {
-        let shard = &self.shards[Self::shard_index_for(&ev)];
+        let shards = self.ensure_allocated();
+        let shard = &shards[Self::shard_index_for(&ev)];
         let is_refusal = ev.kind_enum().is_some_and(NatLogKind::is_refusal);
         let mut q = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= NATLOG_SHARD_CAP {
@@ -380,9 +441,12 @@ impl NatLogRing {
             prev.dropped_refusals.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        let Some(prev_shards) = prev.shards.get() else {
+            return;
+        };
         for idx in 0..NATLOG_SHARDS {
             let drained: Vec<NatLogEvent> = {
-                let mut prev_q = prev.shards[idx]
+                let mut prev_q = prev_shards[idx]
                     .inner
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -391,7 +455,8 @@ impl NatLogRing {
             if drained.is_empty() {
                 continue;
             }
-            let mut next_q = self.shards[idx]
+            let next_shards = self.ensure_allocated();
+            let mut next_q = next_shards[idx]
                 .inner
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -414,6 +479,9 @@ impl NatLogRing {
     /// only), rotating the starting shard round-robin so high-index shards
     /// never starve when `max` is bounded.
     pub(crate) fn drain(&self, max: usize) -> Vec<NatLogEvent> {
+        let Some(shards) = self.shards.get() else {
+            return Vec::new();
+        };
         let limit = if max == 0 {
             NATLOG_SHARDS * NATLOG_SHARD_CAP
         } else {
@@ -425,7 +493,7 @@ impl NatLogRing {
             if out.len() >= limit {
                 break;
             }
-            let shard = &self.shards[(start + off) & (NATLOG_SHARDS - 1)];
+            let shard = &shards[(start + off) & (NATLOG_SHARDS - 1)];
             let mut q = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
             while out.len() < limit {
                 match q.pop_front() {

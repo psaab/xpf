@@ -53,6 +53,67 @@ pub(super) struct PbaAddrGridInner {
     pub(super) owned_count: usize,
     pub(super) quarantined_count: usize,
     min_hold_down_until_ns: u64,
+    /// Multiplicity of `HoldDown`/`Quarantined` slots tied at
+    /// `min_hold_down_until_ns` (#20905) so refreshing or advancing tied
+    /// hold-down deadlines never rescans the entire grid per slot.
+    min_hold_down_count: usize,
+}
+
+impl PbaAddrGridInner {
+    #[inline]
+    fn record_quarantine_add(&mut self, until_ns: u64) {
+        self.quarantined_count += 1;
+        if until_ns < self.min_hold_down_until_ns {
+            self.min_hold_down_until_ns = until_ns;
+            self.min_hold_down_count = 1;
+        } else if until_ns == self.min_hold_down_until_ns {
+            self.min_hold_down_count += 1;
+        }
+    }
+
+    /// Returns `true` iff removing `until_ns` exhausted the last tied minimum
+    /// while other quarantined slots remain, requiring a full recompute scan.
+    #[inline]
+    fn record_quarantine_remove(&mut self, until_ns: u64) -> bool {
+        self.quarantined_count = self.quarantined_count.saturating_sub(1);
+        if self.quarantined_count == 0 {
+            self.min_hold_down_until_ns = u64::MAX;
+            self.min_hold_down_count = 0;
+            false
+        } else if until_ns == self.min_hold_down_until_ns {
+            self.min_hold_down_count = self.min_hold_down_count.saturating_sub(1);
+            self.min_hold_down_count == 0
+        } else {
+            until_ns < self.min_hold_down_until_ns
+        }
+    }
+
+    /// Update minimum tracking in place when a quarantined slot's deadline
+    /// changes from `old_until` to `new_until` (#20905). Returns `true` iff a
+    /// full recompute scan is required.
+    #[inline]
+    fn replace_quarantine_deadline(&mut self, old_until: u64, new_until: u64) -> bool {
+        if new_until == old_until {
+            return false;
+        }
+        if new_until < self.min_hold_down_until_ns {
+            self.min_hold_down_until_ns = new_until;
+            self.min_hold_down_count = 1;
+            return false;
+        }
+        if new_until == self.min_hold_down_until_ns {
+            // Since new_until != old_until and old_until >= min, old_until > min.
+            self.min_hold_down_count += 1;
+            return false;
+        }
+        // new_until > min_hold_down_until_ns: only removing the last minimum requires a scan.
+        if old_until == self.min_hold_down_until_ns {
+            self.min_hold_down_count = self.min_hold_down_count.saturating_sub(1);
+            self.min_hold_down_count == 0
+        } else {
+            old_until < self.min_hold_down_until_ns
+        }
+    }
 }
 
 /// Per-pool-address block grid (locked only when allocating/releasing/sweeping a block,
@@ -68,6 +129,10 @@ pub(in crate::nat::allocator) struct PbaAddrGrid {
     full_until_ns: AtomicU64,
     #[cfg(test)]
     claim_slot_visits: AtomicU64,
+    #[cfg(test)]
+    min_hold_down_recomputes: AtomicU64,
+    #[cfg(test)]
+    min_hold_down_scan_visits: AtomicU64,
     pub(super) inner: Mutex<PbaAddrGridInner>,
 }
 
@@ -93,12 +158,17 @@ impl PbaAddrGrid {
             full_until_ns: AtomicU64::new(if num_blocks == 0 { u64::MAX } else { 0 }),
             #[cfg(test)]
             claim_slot_visits: AtomicU64::new(0),
+            #[cfg(test)]
+            min_hold_down_recomputes: AtomicU64::new(0),
+            #[cfg(test)]
+            min_hold_down_scan_visits: AtomicU64::new(0),
             inner: Mutex::new(PbaAddrGridInner {
                 slots,
                 cursor: 0,
                 owned_count: 0,
                 quarantined_count: 0,
                 min_hold_down_until_ns: u64::MAX,
+                min_hold_down_count: 0,
             }),
         }
     }
@@ -108,22 +178,51 @@ impl PbaAddrGrid {
         self.claim_slot_visits.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(super) fn min_hold_down_recomputes(&self) -> u64 {
+        self.min_hold_down_recomputes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn min_hold_down_scan_visits(&self) -> u64 {
+        self.min_hold_down_scan_visits.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn full_until_ns_raw(&self) -> u64 {
+        self.full_until_ns.load(Ordering::Acquire)
+    }
+
     #[inline]
-    fn recompute_min_hold_down(g: &mut PbaAddrGridInner) {
+    fn recompute_min_hold_down(&self, g: &mut PbaAddrGridInner) {
         if g.quarantined_count == 0 {
             g.min_hold_down_until_ns = u64::MAX;
+            g.min_hold_down_count = 0;
             return;
         }
+        #[cfg(test)]
+        self.min_hold_down_recomputes.fetch_add(1, Ordering::Relaxed);
         let mut min_until = u64::MAX;
+        let mut min_count = 0usize;
         for slot in &g.slots {
+            #[cfg(test)]
+            self.min_hold_down_scan_visits
+                .fetch_add(1, Ordering::Relaxed);
             match slot.state {
-                GridSlotState::HoldDown { until_ns, .. } | GridSlotState::Quarantined { until_ns } => {
-                    min_until = min_until.min(until_ns);
+                GridSlotState::HoldDown { until_ns, .. }
+                | GridSlotState::Quarantined { until_ns } => {
+                    if until_ns < min_until {
+                        min_until = until_ns;
+                        min_count = 1;
+                    } else if until_ns == min_until {
+                        min_count += 1;
+                    }
                 }
                 GridSlotState::Free | GridSlotState::Owned(_) => {}
             }
         }
         g.min_hold_down_until_ns = min_until;
+        g.min_hold_down_count = min_count;
     }
 
     #[inline]
@@ -262,18 +361,17 @@ impl PbaAddrGrid {
                 continue;
             }
             let blk_gen = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-            let mut need_recompute = false;
-            if let Some(until_ns) = prev_until {
-                g.quarantined_count = g.quarantined_count.saturating_sub(1);
-                need_recompute = until_ns <= g.min_hold_down_until_ns || g.quarantined_count == 0;
-            }
+            let need_recompute = match prev_until {
+                Some(until_ns) => g.record_quarantine_remove(until_ns),
+                None => false,
+            };
             g.slots[idx] = PbaGridSlot {
                 state: GridSlotState::Owned(owner),
                 generation: blk_gen,
             };
             g.owned_count += 1;
             if need_recompute {
-                Self::recompute_min_hold_down(&mut g);
+                self.recompute_min_hold_down(&mut g);
             }
             self.refresh_full_hint(&g);
             g.cursor = (idx + 1) % n;
@@ -320,8 +418,7 @@ impl PbaAddrGrid {
                 imported,
             };
             g.slots[block_idx].generation = blk_gen;
-            g.quarantined_count += 1;
-            g.min_hold_down_until_ns = g.min_hold_down_until_ns.min(until_ns);
+            g.record_quarantine_add(until_ns);
             self.refresh_full_hint(&g);
             Some((blk_gen, false))
         }
@@ -346,10 +443,9 @@ impl PbaAddrGrid {
                 imported: true,
             } if prev_owner == owner => {
                 g.slots[block_idx].state = GridSlotState::Owned(owner);
-                g.quarantined_count = g.quarantined_count.saturating_sub(1);
                 g.owned_count += 1;
-                if until_ns <= g.min_hold_down_until_ns || g.quarantined_count == 0 {
-                    Self::recompute_min_hold_down(&mut g);
+                if g.record_quarantine_remove(until_ns) {
+                    self.recompute_min_hold_down(&mut g);
                 }
                 self.refresh_full_hint(&g);
                 true
@@ -379,10 +475,9 @@ impl PbaAddrGrid {
                 let blk_gen = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
                 g.slots[block_idx].state = GridSlotState::Owned(owner);
                 g.slots[block_idx].generation = blk_gen;
-                g.quarantined_count = g.quarantined_count.saturating_sub(1);
                 g.owned_count += 1;
-                if until_ns <= g.min_hold_down_until_ns || g.quarantined_count == 0 {
-                    Self::recompute_min_hold_down(&mut g);
+                if g.record_quarantine_remove(until_ns) {
+                    self.recompute_min_hold_down(&mut g);
                 }
                 self.refresh_full_hint(&g);
                 Some(blk_gen)
@@ -435,7 +530,7 @@ impl PbaAddrGrid {
             }
         }
         if any_changed {
-            Self::recompute_min_hold_down(&mut g);
+            self.recompute_min_hold_down(&mut g);
             self.refresh_full_hint(&g);
         }
         freed
@@ -473,48 +568,51 @@ impl PbaAddrGrid {
         if generation == cur.generation && cur_owner.is_some_and(|o| o != owner) {
             return Err(());
         }
-        let mut need_recompute = false;
-        let displaced = match cur.state {
+        let (displaced, old_quarantined_until) = match cur.state {
             GridSlotState::Owned(o) => {
                 g.owned_count = g.owned_count.saturating_sub(1);
-                if o != owner { Some(o) } else { None }
+                (if o != owner { Some(o) } else { None }, None)
             }
             GridSlotState::HoldDown {
                 prev_owner,
                 until_ns,
                 ..
-            } => {
-                g.quarantined_count = g.quarantined_count.saturating_sub(1);
-                need_recompute = until_ns <= g.min_hold_down_until_ns;
+            } => (
                 if prev_owner != owner {
                     Some(prev_owner)
                 } else {
                     None
-                }
-            }
-            GridSlotState::Quarantined { until_ns } => {
-                g.quarantined_count = g.quarantined_count.saturating_sub(1);
-                need_recompute = until_ns <= g.min_hold_down_until_ns;
-                None
-            }
-            GridSlotState::Free => None,
+                },
+                Some(until_ns),
+            ),
+            GridSlotState::Quarantined { until_ns } => (None, Some(until_ns)),
+            GridSlotState::Free => (None, None),
         };
         g.slots[block_idx].generation = generation;
-        if state == PBA_STATE_HOLD_DOWN {
+        let need_recompute = if state == PBA_STATE_HOLD_DOWN {
             let clamped_until = hold_down_until_ns.min(MAX_HOLD_DOWN_UNTIL_NS);
             g.slots[block_idx].state = GridSlotState::HoldDown {
                 prev_owner: owner,
                 until_ns: clamped_until,
                 imported,
             };
-            g.quarantined_count += 1;
-            g.min_hold_down_until_ns = g.min_hold_down_until_ns.min(clamped_until);
+            match old_quarantined_until {
+                Some(old_until) => g.replace_quarantine_deadline(old_until, clamped_until),
+                None => {
+                    g.record_quarantine_add(clamped_until);
+                    false
+                }
+            }
         } else {
             g.slots[block_idx].state = GridSlotState::Owned(owner);
             g.owned_count += 1;
-        }
-        if need_recompute || g.quarantined_count == 0 {
-            Self::recompute_min_hold_down(&mut g);
+            match old_quarantined_until {
+                Some(old_until) => g.record_quarantine_remove(old_until),
+                None => false,
+            }
+        };
+        if need_recompute {
+            self.recompute_min_hold_down(&mut g);
         }
         self.refresh_full_hint(&g);
         Ok(displaced)
@@ -542,10 +640,9 @@ impl PbaAddrGrid {
                 until_ns,
                 ..
             } if prev_owner == expected_owner => {
-                g.quarantined_count = g.quarantined_count.saturating_sub(1);
                 g.slots[block_idx].state = GridSlotState::Free;
-                if until_ns <= g.min_hold_down_until_ns || g.quarantined_count == 0 {
-                    Self::recompute_min_hold_down(&mut g);
+                if g.record_quarantine_remove(until_ns) {
+                    self.recompute_min_hold_down(&mut g);
                 }
                 true
             }
@@ -591,8 +688,11 @@ impl PbaAddrGrid {
                     g.slots[idx].state = GridSlotState::Quarantined {
                         until_ns: clamped_until,
                     };
-                    g.quarantined_count += 1;
-                    g.min_hold_down_until_ns = g.min_hold_down_until_ns.min(clamped_until);
+                    if need_recompute {
+                        g.quarantined_count += 1;
+                    } else {
+                        g.record_quarantine_add(clamped_until);
+                    }
                     changed = true;
                 }
                 GridSlotState::Quarantined { until_ns: cur_until } => {
@@ -600,8 +700,9 @@ impl PbaAddrGrid {
                         g.slots[idx].state = GridSlotState::Quarantined {
                             until_ns: clamped_until,
                         };
-                        if cur_until <= g.min_hold_down_until_ns {
-                            need_recompute = true;
+                        if !need_recompute {
+                            need_recompute =
+                                g.replace_quarantine_deadline(cur_until, clamped_until);
                         }
                         changed = true;
                     }
@@ -610,7 +711,7 @@ impl PbaAddrGrid {
             }
         }
         if need_recompute {
-            Self::recompute_min_hold_down(&mut g);
+            self.recompute_min_hold_down(&mut g);
         }
         if changed {
             self.refresh_full_hint(&g);

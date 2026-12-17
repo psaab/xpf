@@ -2201,6 +2201,8 @@ struct PortAllocatorShared {
     /// single critical section collapses this to 1.
     #[cfg(test)]
     gc_lock_acquisitions: AtomicUsize,
+    #[cfg(test)]
+    snapshot_calls: AtomicU64,
 }
 
 /// Bounded pool-mode SNAT allocator.
@@ -2292,6 +2294,8 @@ impl Default for PortAllocator {
                 max_tracked_flows: 0,
                 #[cfg(test)]
                 gc_lock_acquisitions: AtomicUsize::new(0),
+                #[cfg(test)]
+                snapshot_calls: AtomicU64::new(0),
             }),
             port_low: 1024,
             port_high: 65535,
@@ -2451,6 +2455,8 @@ impl PortAllocator {
                 max_tracked_flows,
                 #[cfg(test)]
                 gc_lock_acquisitions: AtomicUsize::new(0),
+                #[cfg(test)]
+                snapshot_calls: AtomicU64::new(0),
             }),
             port_low,
             port_high,
@@ -3629,6 +3635,16 @@ impl PortAllocator {
     /// treat every one of them as "one occupancy domain, nothing to check".
     pub(crate) fn same_allocator(&self, other: &PortAllocator) -> bool {
         Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    #[inline]
+    pub(crate) fn allocator_id(&self) -> u64 {
+        self.shared.allocator_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_snapshot_calls(&self) -> u64 {
+        self.shared.snapshot_calls.load(Ordering::Relaxed)
     }
 
     /// #6979 F6: is `port` currently OWNED on pool address `addr_index` in this
@@ -10782,6 +10798,8 @@ impl PortAllocator {
     }
 
     pub(crate) fn snapshot(&self) -> PortAllocatorSnapshot {
+        #[cfg(test)]
+        self.shared.snapshot_calls.fetch_add(1, Ordering::Relaxed);
         let live = self.shared.live.read().unwrap_or_else(|e| e.into_inner());
         let live_flows = self.shared.flows.len() as u64;
         let persistent_leases = live.persistent_by_source.len() as u64;

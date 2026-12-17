@@ -214,6 +214,26 @@ impl PortAllocator {
         self.shared.pba.debug_claim_slot_visits()
     }
 
+    #[cfg(test)]
+    pub(crate) fn debug_pba_min_hold_down_scan_visits(&self) -> u64 {
+        self.shared.pba.debug_min_hold_down_scan_visits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_pba_min_hold_down_recomputes(&self) -> u64 {
+        self.shared.pba.debug_min_hold_down_recomputes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_pba_full_until_ns(&self) -> Vec<u64> {
+        self.shared.pba.debug_full_until_ns()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_pba_reserved_log_slots(&self) -> usize {
+        self.shared.pba.debug_reserved_log_slots()
+    }
+
     pub(crate) fn snapshot_interim_nat_logs(&self, now_ns: u64) -> Vec<NatLogEvent> {
         self.shared.pba.snapshot_interim_events(now_ns)
     }

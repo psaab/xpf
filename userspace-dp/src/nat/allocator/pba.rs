@@ -162,6 +162,11 @@ pub(crate) struct PbaBlock {
     pub(crate) generation: u64,
     pub(crate) active_ports: u32,
     pub(crate) last_active_ns: u64,
+    /// Explicit local idle-expiry deadline for HA-imported blocks (#20699) so
+    /// a freshly booted standby never saturates away exported elapsed age.
+    /// Cleared to `None` on genuine local activity; preserved across promotion
+    /// and reseed until local activity occurs.
+    pub(crate) idle_deadline_ns: Option<u64>,
     pub(crate) hold_down_until_ns: u64,
     pub(crate) state: u8,
     /// True if installed via HA sync import rather than locally minted.
@@ -172,6 +177,34 @@ impl PbaBlock {
     #[inline]
     pub(crate) fn contains_port(&self, port: u16) -> bool {
         port >= self.port_low && port <= self.port_high
+    }
+
+    #[inline]
+    pub(crate) fn touch_activity(&mut self, now_ns: u64) {
+        self.last_active_ns = now_ns;
+        self.idle_deadline_ns = None;
+    }
+
+    #[inline]
+    pub(crate) fn is_idle_expired(&self, now_ns: u64, active_timeout_ns: u64) -> bool {
+        if active_timeout_ns == 0 {
+            return false;
+        }
+        match self.idle_deadline_ns {
+            Some(deadline) => now_ns >= deadline,
+            None => now_ns.saturating_sub(self.last_active_ns) >= active_timeout_ns,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remaining_active_ns(&self, now_ns: u64, active_timeout_ns: u64) -> u64 {
+        if active_timeout_ns == 0 {
+            return 0;
+        }
+        match self.idle_deadline_ns {
+            Some(deadline) => deadline.saturating_sub(now_ns).min(active_timeout_ns),
+            None => active_timeout_ns.saturating_sub(now_ns.saturating_sub(self.last_active_ns)),
+        }
     }
 }
 
@@ -341,13 +374,18 @@ impl PbaEngine {
             .into_boxed_slice()
             .try_into()
             .expect("PBA_SHARDS length mismatch");
+        let log_ring = if config.enabled() {
+            NatLogRing::new()
+        } else {
+            NatLogRing::empty()
+        };
         Self {
             config,
             pool_ips,
             ip_to_index,
             grids,
             shards: boxed,
-            log_ring: NatLogRing::new(),
+            log_ring,
             next_generation: CacheAlignedAtomicU64::new(0),
             block_allocs_total: CacheAlignedAtomicU64::new(0),
             block_frees_total: CacheAlignedAtomicU64::new(0),
@@ -459,7 +497,7 @@ impl PbaEngine {
                     }
                     if occupancy[blk.addr_index].reserve(pref) {
                         blk.active_ports = blk.active_ports.saturating_add(1);
-                        blk.last_active_ns = now_ns;
+                        blk.touch_activity(now_ns);
                         blk.imported = false;
                         sub.overloaded_ports
                             .entry((blk.addr_index, pref))
@@ -494,7 +532,7 @@ impl PbaEngine {
                         rejected,
                     ) {
                         blk.active_ports = blk.active_ports.saturating_add(1);
-                        blk.last_active_ns = now_ns;
+                        blk.touch_activity(now_ns);
                         blk.imported = false;
                         sub.overloaded_ports
                             .entry((blk.addr_index, port))
@@ -539,7 +577,7 @@ impl PbaEngine {
                         {
                             remotes.push(remote);
                         }
-                        blk.last_active_ns = now_ns;
+                        blk.touch_activity(now_ns);
                         blk.imported = false;
                         sub.active_flows = sub.active_flows.saturating_add(1);
                         allocated = Some(PbaAllocOutcome::Allocated {
@@ -589,7 +627,7 @@ impl PbaEngine {
                         blk.generation = blk_gen;
                         blk.state = PBA_STATE_ACTIVE;
                         blk.hold_down_until_ns = 0;
-                        blk.last_active_ns = now_ns;
+                        blk.touch_activity(now_ns);
                         blk.imported = false;
                         blk.active_ports = blk.active_ports.saturating_add(1);
                         sub.overloaded_ports
@@ -720,7 +758,7 @@ impl PbaEngine {
                                 {
                                     existing.generation = blk_gen;
                                     existing.active_ports = 1;
-                                    existing.last_active_ns = now_ns;
+                                    existing.touch_activity(now_ns);
                                     existing.hold_down_until_ns = 0;
                                     existing.state = PBA_STATE_ACTIVE;
                                     existing.imported = false;
@@ -737,6 +775,7 @@ impl PbaEngine {
                                     generation: blk_gen,
                                     active_ports: 1,
                                     last_active_ns: now_ns,
+                                    idle_deadline_ns: None,
                                     hold_down_until_ns: 0,
                                     state: PBA_STATE_ACTIVE,
                                     imported: false,
@@ -888,7 +927,7 @@ impl PbaEngine {
                     if blk.addr_index == addr_index && blk.contains_port(port) {
                         blk.active_ports = blk.active_ports.saturating_sub(1);
                         if !skip_hold_down && now_ns > 0 {
-                            blk.last_active_ns = now_ns;
+                            blk.touch_activity(now_ns);
                         }
                         // Only transition immediately to HoldDown when
                         // `active_block_timeout_ns == 0` and this is NOT a
@@ -982,7 +1021,7 @@ impl PbaEngine {
                 if blk.addr_index == addr_index && blk.contains_port(port) {
                     blk.active_ports = blk.active_ports.saturating_add(1);
                     if now_ns > 0 {
-                        blk.last_active_ns = now_ns;
+                        blk.touch_activity(now_ns);
                     }
                     if blk.state == PBA_STATE_HOLD_DOWN {
                         if let Some(grid) = self.grids.get(addr_index) {
@@ -1180,7 +1219,7 @@ impl PbaEngine {
                     if blk.addr_index == addr_index && blk.contains_port(port) {
                         blk.active_ports = blk.active_ports.saturating_sub(1);
                         if now_ns > 0 {
-                            blk.last_active_ns = now_ns;
+                            blk.touch_activity(now_ns);
                         }
                         if self.config.active_block_timeout_ns == 0
                             && blk.active_ports == 0

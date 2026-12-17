@@ -3328,9 +3328,13 @@ xpf-userspace-dp	nat::allocator::pba_tests::pba_pool_edit_preserves_undrained_lo
 xpf-userspace-dp	nat::allocator::pba_tests::pba_port_overloading_factor_and_pcp_coexistence
 xpf-userspace-dp	nat::allocator::pba_tests::pba_reclaim_hold_down_bumps_generation_and_beats_standby_expiry_20017
 xpf-userspace-dp	nat::allocator::pba_tests_fold::pba_concurrent_synced_overload_respects_factor_and_avoids_port_bit_uaf_19964
+xpf-userspace-dp	nat::allocator::pba_tests_fold::pba_disabled_and_interface_allocators_reserve_zero_log_slots_20782
 xpf-userspace-dp	nat::allocator::pba_tests_fold::pba_geometry_widening_blocks_both_prior_subscribers_until_max_hold_down_20018
+xpf-userspace-dp	nat::allocator::pba_tests_fold::pba_imported_idle_timeout_low_uptime_standby_20699
+xpf-userspace-dp	nat::allocator::pba_tests_fold::pba_pool_exhausted_rate_limit_is_monotonic_20837
 xpf-userspace-dp	nat::allocator::pba_tests_fold::pba_standby_synced_reserve_preserves_imported_gen_for_primary_renewal_20017
 xpf-userspace-dp	nat::allocator::pba_tests_fold::pba_steal_expired_imported_hold_down_prunes_prev_shard_and_audits_clean_20017
+xpf-userspace-dp	nat::allocator::pba_tests_fold::pba_tied_hold_down_refresh_avoids_quadratic_grid_scans_20905
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_filter_ha_no_echo_8121_isolation_and_reseed_carry
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_first_flow_rollback_preserves_pin_and_clear_syncs_count
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_outbound_reuse_on_dynamic_pool_and_expiry_blocks_new_inbound
@@ -3353,6 +3357,7 @@ xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::occupancy_seam_rese
 xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::repeat_free_refreshes_quarantine_stamp_16035
 xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::small_pool_quarantine_mask_o_range_and_exclusion_19406
 xpf-userspace-dp	nat::source::synced::tests::failed_owner_transfer_keeps_incumbent_hold_17683
+xpf-userspace-dp	nat::status::tests_20909::shared_pool_rules_snapshot_allocator_once_per_projection_20909
 xpf-userspace-dp	nat::tests_15948::deterministic_v6_active_bib_not_in_expiry_index_15948
 xpf-userspace-dp	nat::tests_15948::idle_lease_merge_refuses_idle_pat_contended_15948
 xpf-userspace-dp	nat::tests_15948::idle_lease_merge_refuses_live_contended_remote_15948

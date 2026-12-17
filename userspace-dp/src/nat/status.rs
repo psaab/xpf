@@ -4,17 +4,27 @@
 // `security nat source` rules and `security nat nat64` rule-sets, #19465) and
 // packs it into the wire `SourceNatPoolStatus` consumed by the control plane.
 
+use super::allocator::PortAllocatorSnapshot;
 use super::source::SourceNatRule;
 use crate::nat64::{Nat64Prefix, Nat64State};
 use crate::SourceNatPoolStatus;
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn source_nat_pool_statuses(rules: &[SourceNatRule]) -> Vec<SourceNatPoolStatus> {
+    let mut cache: FxHashMap<u64, PortAllocatorSnapshot> = FxHashMap::default();
     rules
         .iter()
         .filter(|rule| rule.pool_mode)
         .map(|rule| {
-            let snap = rule.pool_allocator.snapshot();
+            // #20909: cache one snapshot per allocator identity within a single
+            // projection so rules sharing a pool never repeat occupancy bitmap
+            // popcounts or PBA grid/subscriber-shard locks, and always report
+            // consistent gauges within one reply.
+            let alloc_id = rule.pool_allocator.allocator_id();
+            let snap = *cache
+                .entry(alloc_id)
+                .or_insert_with(|| rule.pool_allocator.snapshot());
             SourceNatPoolStatus {
                 rule_name: rule.name.clone(),
                 pool_name: rule.pool_name.clone(),
@@ -92,6 +102,7 @@ pub(crate) fn source_nat_pool_statuses_with_nat64(
     if nat64.prefixes.is_empty() {
         return out;
     }
+    let mut cache: FxHashMap<u64, PortAllocatorSnapshot> = FxHashMap::default();
 
     // Pools already represented by a constructed source-NAT rule stay owned by
     // that row (strict #5144 makes the sets disjoint; on lenient overlap
@@ -115,9 +126,15 @@ pub(crate) fn source_nat_pool_statuses_with_nat64(
     }
 
     for (pool_name, prefixes) in by_pool {
-        let snaps: Vec<(&Nat64Prefix, _)> = prefixes
+        let snaps: Vec<(&Nat64Prefix, PortAllocatorSnapshot)> = prefixes
             .into_iter()
-            .map(|p| (p, p.port_allocator.snapshot()))
+            .map(|p| {
+                let id = p.port_allocator.allocator_id();
+                let snap = *cache
+                    .entry(id)
+                    .or_insert_with(|| p.port_allocator.snapshot());
+                (p, snap)
+            })
             .collect();
         // #19465: emit ONLY constructed allocators (`max_tracked_flows > 0`).
         // Unconstructed NAT64 prefixes (quarantined via `pool_unusable` or
@@ -275,4 +292,100 @@ fn combine_allocator_ids(ids: &mut [u64]) -> u64 {
         }
     }
     if hash == 0 { 1 } else { hash }
+}
+
+#[cfg(test)]
+mod tests_20909 {
+    use super::*;
+    use crate::nat::source::{parse_source_nat_rules, PersistentNatPermit};
+    use crate::protocol::SourceNATRuleSnapshot;
+
+    #[test]
+    fn shared_pool_rules_snapshot_allocator_once_per_projection_20909() {
+        let shared_a = SourceNATRuleSnapshot {
+            name: "r-shared-a".to_string(),
+            from_zone: "trust".to_string(),
+            to_zone: "untrust".to_string(),
+            pool_name: "p-shared".to_string(),
+            pool_addresses: vec!["203.0.113.10".to_string()],
+            port_low: 10000,
+            port_high: 10063,
+            persistent_nat: true,
+            persistent_nat_permit: "target-host".to_string(),
+            persistent_nat_inactivity_timeout: 300,
+            ..SourceNATRuleSnapshot::default()
+        };
+        let shared_b = SourceNATRuleSnapshot {
+            name: "r-shared-b".to_string(),
+            from_zone: "dmz".to_string(),
+            to_zone: "untrust".to_string(),
+            pool_name: "p-shared".to_string(),
+            pool_addresses: vec!["203.0.113.10".to_string()],
+            port_low: 10000,
+            port_high: 10063,
+            persistent_nat: true,
+            persistent_nat_permit: "target-host-port".to_string(),
+            persistent_nat_inactivity_timeout: 600,
+            ..SourceNATRuleSnapshot::default()
+        };
+        let indep = SourceNATRuleSnapshot {
+            name: "r-indep".to_string(),
+            from_zone: "trust".to_string(),
+            to_zone: "untrust".to_string(),
+            pool_name: "p-indep".to_string(),
+            pool_addresses: vec!["203.0.113.11".to_string()],
+            port_low: 20000,
+            port_high: 20063,
+            ..SourceNATRuleSnapshot::default()
+        };
+
+        let rules = parse_source_nat_rules(&[shared_a, shared_b, indep]);
+        assert_eq!(rules.len(), 3);
+        assert!(
+            rules[0].pool_allocator.same_allocator(&rules[1].pool_allocator),
+            "r-shared-a and r-shared-b must share one PortAllocator"
+        );
+        assert!(
+            !rules[0].pool_allocator.same_allocator(&rules[2].pool_allocator),
+            "r-indep must own a distinct PortAllocator"
+        );
+
+        let before_shared = rules[0].pool_allocator.debug_snapshot_calls();
+        let before_indep = rules[2].pool_allocator.debug_snapshot_calls();
+
+        let rows = source_nat_pool_statuses(&rules);
+        assert_eq!(rows.len(), 3);
+
+        // Exactly 1 snapshot for the shared allocator and 1 for the independent allocator (2 total).
+        assert_eq!(
+            rules[0].pool_allocator.debug_snapshot_calls() - before_shared,
+            1,
+            "shared allocator must be snapshotted exactly once across sharing rules"
+        );
+        assert_eq!(
+            rules[2].pool_allocator.debug_snapshot_calls() - before_indep,
+            1,
+            "independent allocator must be snapshotted once"
+        );
+
+        // Rule-specific metadata remains distinct while shared allocator gauges agree.
+        assert_eq!(rows[0].rule_name, "r-shared-a");
+        assert_eq!(rows[1].rule_name, "r-shared-b");
+        assert_eq!(rows[2].rule_name, "r-indep");
+        assert_eq!(
+            rows[0].persistent_nat_permit,
+            PersistentNatPermit::TargetHost.as_wire()
+        );
+        assert_eq!(
+            rows[1].persistent_nat_permit,
+            PersistentNatPermit::TargetHostPort.as_wire()
+        );
+        assert_eq!(rows[0].persistent_nat_inactivity_timeout, 300);
+        assert_eq!(rows[1].persistent_nat_inactivity_timeout, 600);
+        assert_eq!(rows[0].allocator_id, rows[1].allocator_id);
+        assert_ne!(rows[0].allocator_id, rows[2].allocator_id);
+        assert_eq!(rows[0].used_ports, rows[1].used_ports);
+        assert_eq!(rows[0].live_flows, rows[1].live_flows);
+        assert_eq!(rows[0].max_tracked_flows, rows[1].max_tracked_flows);
+    }
 }

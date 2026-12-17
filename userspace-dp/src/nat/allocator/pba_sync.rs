@@ -61,7 +61,7 @@ impl PbaEngine {
                     if active_timeout > 0
                         && blk.state == PBA_STATE_ACTIVE
                         && blk.active_ports == 0
-                        && now_ns.saturating_sub(blk.last_active_ns) >= active_timeout
+                        && blk.is_idle_expired(now_ns, active_timeout)
                     {
                         if let Some((blk_gen, immediate_free)) =
                             self.grids.get(blk.addr_index).and_then(|g| {
@@ -180,7 +180,7 @@ impl PbaEngine {
                     let sub = subs.entry(sub_key).or_default();
                     let mut c = blk;
                     c.generation = gen_val;
-                    if c.last_active_ns == 0 {
+                    if c.idle_deadline_ns.is_none() && c.last_active_ns == 0 {
                         c.last_active_ns = now_ns;
                     }
                     sub.blocks.push(c);
@@ -192,6 +192,7 @@ impl PbaEngine {
             // owned blocks (never for HA-imported standby copies).
             if !blk.imported {
                 self.block_frees_total.fetch_add(1, Ordering::Relaxed);
+                self.log_ring.ensure_allocated();
                 self.log_ring.emit(NatLogEvent::new(
                     NatLogKind::BlockFree,
                     sub_key.ip,
@@ -246,6 +247,7 @@ impl PbaEngine {
                 for blk in &sub.blocks {
                     if !blk.imported {
                         self.block_frees_total.fetch_add(1, Ordering::Relaxed);
+                        self.log_ring.ensure_allocated();
                         self.log_ring.emit(NatLogEvent::new(
                             NatLogKind::BlockFree,
                             sub_key.ip,
@@ -297,6 +299,32 @@ impl PbaEngine {
     #[cfg(test)]
     pub(crate) fn debug_claim_slot_visits(&self) -> u64 {
         self.grids.iter().map(|g| g.claim_slot_visits()).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_min_hold_down_scan_visits(&self) -> u64 {
+        self.grids
+            .iter()
+            .map(|g| g.min_hold_down_scan_visits())
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_min_hold_down_recomputes(&self) -> u64 {
+        self.grids
+            .iter()
+            .map(|g| g.min_hold_down_recomputes())
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_full_until_ns(&self) -> Vec<u64> {
+        self.grids.iter().map(|g| g.full_until_ns_raw()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_reserved_log_slots(&self) -> usize {
+        self.log_ring.reserved_event_slots()
     }
 
     /// Stream RFC 8158 `block-active` interim events directly from active blocks
@@ -358,6 +386,7 @@ impl PbaEngine {
     #[cfg(test)]
     pub(crate) fn emit_test_event(&self, now_ns: u64) -> NatLogEvent {
         let ev = self.build_test_event(now_ns);
+        self.log_ring.ensure_allocated();
         self.log_ring.emit(ev);
         ev
     }
@@ -365,6 +394,7 @@ impl PbaEngine {
     /// Emit an arbitrary attribution event directly into the ring (test helper).
     #[cfg(test)]
     pub(crate) fn emit_log_event_for_test(&self, ev: NatLogEvent) {
+        self.log_ring.ensure_allocated();
         self.log_ring.emit(ev);
     }
 
@@ -389,9 +419,7 @@ impl PbaEngine {
                     let rem_active = if blk.state == PBA_STATE_ACTIVE
                         && self.config.active_block_timeout_ns > 0
                     {
-                        self.config
-                            .active_block_timeout_ns
-                            .saturating_sub(now_ns.saturating_sub(blk.last_active_ns))
+                        blk.remaining_active_ns(now_ns, self.config.active_block_timeout_ns)
                     } else {
                         0
                     };
@@ -466,18 +494,22 @@ impl PbaEngine {
             if let Some(prev_owner) = displaced {
                 self.prune_subscriber_block(prev_owner, ai, block_idx, None);
             }
-            // Preserve remaining active timeout on standby so timers don't reset.
-            let last_active_ns = if rec.state == PBA_STATE_ACTIVE
+            // Preserve remaining active timeout on standby via an explicit
+            // forward local deadline (#20699) so low receiver monotonic uptime
+            // can never saturate away exported elapsed age.
+            let (last_active_ns, idle_deadline_ns) = if rec.state == PBA_STATE_ACTIVE
                 && self.config.active_block_timeout_ns > 0
-                && rec.remaining_active_ns <= self.config.active_block_timeout_ns
             {
-                now_ns.saturating_sub(
-                    self.config
-                        .active_block_timeout_ns
-                        .saturating_sub(rec.remaining_active_ns),
+                let rem = rec
+                    .remaining_active_ns
+                    .min(self.config.active_block_timeout_ns);
+                let elapsed = self.config.active_block_timeout_ns.saturating_sub(rem);
+                (
+                    now_ns.saturating_sub(elapsed),
+                    Some(now_ns.saturating_add(rem)),
                 )
             } else {
-                now_ns
+                (now_ns, None)
             };
             let shard = &self.shards[sub_key.shard_index()];
             let mut subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
@@ -491,6 +523,7 @@ impl PbaEngine {
                 existing.state = rec.state;
                 existing.hold_down_until_ns = hd_until;
                 existing.last_active_ns = last_active_ns;
+                existing.idle_deadline_ns = idle_deadline_ns;
                 existing.imported = true;
             } else {
                 // R2-3: initialize `active_ports` from any synced flows that
@@ -514,6 +547,7 @@ impl PbaEngine {
                     generation: rec.generation,
                     active_ports: pre_active_ports,
                     last_active_ns,
+                    idle_deadline_ns,
                     hold_down_until_ns: hd_until,
                     state: rec.state,
                     imported: true,
