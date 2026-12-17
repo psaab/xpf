@@ -778,6 +778,16 @@ pub(crate) struct ControlRequest {
         deserialize_with = "crate::protocol::null_tolerant_vec"
     )]
     pub mpls_routes: Vec<super::mpls::MplsLabelRouteSnapshot>,
+    /// #20724: peer-synced RFC 2890 GRE TX sequence watermarks pushed by
+    /// `import_gre_tx_seqs`. Additive omitempty so all other requests stay
+    /// byte-identical and pre-#20724 helpers ignore it.
+    #[serde(
+        rename = "gre_tx_seqs",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protocol::null_tolerant_vec"
+    )]
+    pub gre_tx_seqs: Vec<GreTxSeqWire>,
 }
 
 /// A wait-start loss baseline bound to one helper instance and status epoch.
@@ -1559,6 +1569,38 @@ pub(crate) struct ControlResponse {
         skip_serializing_if = "crate::protocol::bool_is_false"
     )]
     pub evpn_local_macs_truncated: bool,
+    /// #20724: initialized RFC 2890 GRE TX sequence watermarks exported by
+    /// `export_gre_tx_seqs` for HA peer replication.
+    #[serde(rename = "gre_tx_seqs", default, skip_serializing_if = "Vec::is_empty")]
+    pub gre_tx_seqs: Vec<GreTxSeqWire>,
+    /// #20724: number of valid peer GRE TX sequence watermarks applied by
+    /// `import_gre_tx_seqs`.
+    #[serde(
+        rename = "gre_tx_seqs_imported",
+        default,
+        skip_serializing_if = "crate::protocol::u64_is_zero"
+    )]
+    pub gre_tx_seqs_imported: u64,
+}
+
+/// #20724: one per-tunnel RFC 2890 GRE TX sequence high-water mark replicated
+/// between HA peers and across helper restarts. Every emitted row represents
+/// an initialized counter (`tx_seq == 0` denotes a live wrapped counter, never
+/// an uninitialized standby).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct GreTxSeqWire {
+    #[serde(default)]
+    pub outer_family: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub destination: String,
+    #[serde(default)]
+    pub key: u32,
+    #[serde(default)]
+    pub transport_table: String,
+    #[serde(default)]
+    pub tx_seq: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

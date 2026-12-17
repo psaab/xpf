@@ -1332,6 +1332,9 @@ type SessionSync struct {
 	// incarnation retirement (full disconnect, supersession/epoch-raise, or
 	// boot-ID switch) once SessionSync locks are released (#20747).
 	onLBAgentReset atomic.Pointer[func()]
+	// OnGreTxSeqsReceived is called when initialized RFC 2890 GRE TX sequence
+	// watermarks arrive from the peer (#20724). Serialized by greTxSeqApplyMu.
+	OnGreTxSeqsReceived func(entries []userspace.GreTxSeqWire) error
 	// OnRemoteFailover is called when the peer requests a transfer-out for one RG.
 	// reqID is the request-scoped identifier carried on the wire; the demoted
 	// owner binds its auto-restore lease to it so a stale commit cannot clear a
@@ -2195,6 +2198,8 @@ type SessionSync struct {
 	pdPIOSeqCounter atomic.Uint64
 	// #20010: HA PCP lease/epoch replication sequence counter.
 	pcpLeaseSeqCounter atomic.Uint64
+	// #20724: peer RFC 2890 GRE TX sequence watermark sequence counter.
+	greTxSeqCounter atomic.Uint64
 
 	recvSeqMu                 sync.Mutex
 	ipsecRecvSeq              fullSetSeqGuard
@@ -2205,7 +2210,9 @@ type SessionSync struct {
 	lbAgentRecvSeq            fullSetSeqGuard
 	pdPIORecvSeq              fullSetSeqGuard
 	pcpLeaseRecvSeq           fullSetSeqGuard
+	greTxSeqRecvSeq           fullSetSeqGuard
 	pcpLeaseApplyMu           sync.Mutex
+	greTxSeqApplyMu           sync.Mutex
 	pdPIOMu                   sync.Mutex
 	peerPDPIOs                map[string]peerPDPIORecord
 	// #10018: lease full-set commit and callback order must match the

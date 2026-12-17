@@ -935,6 +935,8 @@ type ControlRequest struct {
 	EvpnLocalFDBLimit uint32 `json:"evpn_local_fdb_limit,omitempty"`
 	// #19810: dynamic kernel AF_MPLS label routes pushed by `sync_mpls_routes`.
 	MPLSRoutes []MplsLabelRouteSnapshot `json:"mpls_routes,omitempty"`
+	// #20724: peer-synced RFC 2890 GRE TX sequence watermarks pushed by `import_gre_tx_seqs`.
+	GreTxSeqs []GreTxSeqWire `json:"gre_tx_seqs,omitempty"`
 	// haActiveUntil carries, for an update_ha_state inventory, the deadline of
 	// every Active that only a transfer pre-activation authorized (#19103 fold
 	// 2). Unexported, so it never reaches the wire. The control primitive
@@ -1058,6 +1060,10 @@ type ControlResponse struct {
 	// #19809: locally learned AF_XDP bridge MACs exported by `export_local_fdb`.
 	EvpnLocalMACs          []EvpnLocalMacExportStatus `json:"evpn_local_macs,omitempty"`
 	EvpnLocalMACsTruncated bool                       `json:"evpn_local_macs_truncated,omitempty"`
+	// #20724: initialized RFC 2890 GRE TX sequence watermarks exported by
+	// `export_gre_tx_seqs` and applied count returned by `import_gre_tx_seqs`.
+	GreTxSeqs         []GreTxSeqWire `json:"gre_tx_seqs,omitempty"`
+	GreTxSeqsImported uint64         `json:"gre_tx_seqs_imported,omitempty"`
 }
 
 // QueueEpochSnapshot is one queue-number/epoch pair. It is a list rather than

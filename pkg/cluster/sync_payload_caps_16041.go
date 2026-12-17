@@ -254,6 +254,8 @@ var syncMsgDescriptors = []syncMsgDescriptor{
 	fixedCap(syncMsgPDPIOSync, "PDPIOSync", maxPDPIOSyncPayload),
 	// #20010: HA PCP lease and epoch replication (type 58).
 	{id: syncMsgPCPLeaseSync, name: "PCPLeaseSync", encoderMax: maxSyncPayload, maxLen: maxSyncPayload},
+	// #20724: peer RFC 2890 GRE TX sequence watermarks (type 59; strict exact-length codec).
+	fixedCap(syncMsgGreTxSeq, "GreTxSeq", maxGreTxSeqSyncPayload),
 }
 
 var syncPayloadCapsByType = func() map[uint8]int {

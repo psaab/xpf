@@ -1391,6 +1391,16 @@
       ],
       "generation": 1
     },
+    "gre_tx_seqs": [
+      {
+        "destination": "192.0.2.2",
+        "key": 305419896,
+        "outer_family": "inet",
+        "source": "192.0.2.1",
+        "transport_table": "blue",
+        "tx_seq": 5000000
+      }
+    ],
     "ha_state": null,
     "idle_leases": [
       {
@@ -1939,6 +1949,17 @@
         }
       ]
     },
+    "gre_tx_seqs": [
+      {
+        "destination": "192.0.2.2",
+        "key": 305419896,
+        "outer_family": "inet",
+        "source": "192.0.2.1",
+        "transport_table": "blue",
+        "tx_seq": 5000000
+      }
+    ],
+    "gre_tx_seqs_imported": 1,
     "idle_leases": [
       {
         "address_only": true,
@@ -3773,6 +3794,14 @@
       }
     ],
     "generation": 1
+  },
+  "gre_tx_seq_wire": {
+    "destination": "192.0.2.2",
+    "key": 305419896,
+    "outer_family": "inet",
+    "source": "192.0.2.1",
+    "transport_table": "blue",
+    "tx_seq": 5000000
   },
   "ha_group_status": {
     "active": false,

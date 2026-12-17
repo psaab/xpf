@@ -10,6 +10,20 @@ type HAStateUpdateRequest struct {
 	Groups []HAGroupStatus `json:"groups,omitempty"`
 }
 
+// GreTxSeqWire carries one initialized per-tunnel RFC 2890 GRE TX sequence
+// high-water mark between HA peers and the userspace helper (#20724).
+// TxSeq has no omitempty so a live counter that wrapped back to 0 is
+// faithfully preserved on the wire (distinct from uninitialized tunnels,
+// which are omitted from export).
+type GreTxSeqWire struct {
+	OuterFamily    string `json:"outer_family"`
+	Source         string `json:"source"`
+	Destination    string `json:"destination"`
+	Key            uint32 `json:"key"`
+	TransportTable string `json:"transport_table"`
+	TxSeq          uint32 `json:"tx_seq"`
+}
+
 type HAGroupStatus struct {
 	RGID              int    `json:"rg_id"`
 	Active            bool   `json:"active"`

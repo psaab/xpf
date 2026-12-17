@@ -491,30 +491,151 @@ impl crate::afxdp::Coordinator {
     }
 
     /// Record a peer-synced (or restart-persisted) RFC 2890 GRE TX sequence
-    /// high-water mark onto this coordinator's cache and live forwarding state (#20100).
-    #[cfg(test)]
+    /// high-water mark onto this coordinator's cache and live forwarding state (#20100/#20724).
+    /// Returns `false` if an unknown identity was dropped at `GRE_SEQ_ACTIVE_PEER_CAP`.
     pub(in crate::afxdp) fn sync_gre_tx_seq(
         &self,
         ident: crate::afxdp::types::GreSeqIdentity,
         peer_tx_seq: u32,
-    ) {
+    ) -> bool {
         let live_runtime = self.ha.runtime_reader().load();
         self.gre_seq_cache.sync_peer_tx_seq(
             ident,
             peer_tx_seq,
             &self.forwarding,
             Some(live_runtime.forwarding()),
-        );
+        )
     }
 
-    /// Snapshot live RFC 2890 GRE TX sequence counters keyed by stable tunnel
-    /// identity for HA sync or helper restart persistence (#20100).
-    #[cfg(test)]
+    /// Snapshot live initialized RFC 2890 GRE TX sequence counters keyed by
+    /// stable tunnel identity for HA sync or helper restart persistence (#20100/#20724).
     pub(in crate::afxdp) fn snapshot_gre_tx_seqs(
         &self,
     ) -> Vec<(crate::afxdp::types::GreSeqIdentity, u32)> {
         let live_runtime = self.ha.runtime_reader().load();
         self.gre_seq_cache
             .snapshot_tx_seqs(&self.forwarding, Some(live_runtime.forwarding()))
+    }
+
+    /// Export initialized RFC 2890 GRE TX sequence watermarks for HA peer
+    /// replication (#20724). When HA redundancy-group state is populated,
+    /// exports only tunnels backed by a locally active RG (either direct
+    /// `ep.redundancy_group` or RETH outer underlay `tunnel_outer_egress_rgs`)
+    /// so a standby never echoes peer-imported watermarks back to the primary.
+    pub fn export_gre_tx_seqs(&self) -> Vec<crate::protocol::GreTxSeqWire> {
+        let ha_state = self.ha.rg_runtime.load();
+        let now_secs = monotonic_nanos() / 1_000_000_000;
+        let live_runtime = self.ha.runtime_reader().load();
+        let active_idents: Option<FastSet<crate::afxdp::types::GreSeqIdentity>> =
+            if ha_state.is_empty() {
+                None
+            } else {
+                let mut set = FastSet::default();
+                let mut collect = |fwd: &ForwardingState| {
+                    for (&id, ep) in &fwd.tunnel_endpoints {
+                        if ep.kind != TunnelKind::Gre {
+                            continue;
+                        }
+                        let ep_rg = ep.redundancy_group;
+                        let outer_rg = fwd.tunnel_outer_egress_rgs.get(&id).copied().unwrap_or(0);
+                        let is_rg_active = |rg: i32| {
+                            rg > 0
+                                && ha_state
+                                    .get(&rg)
+                                    .is_some_and(|rt| rt.active || rt.is_forwarding_active(now_secs))
+                        };
+                        let active_in_ha = (ep_rg > 0 || outer_rg > 0)
+                            && (ep_rg <= 0 || is_rg_active(ep_rg))
+                            && (outer_rg <= 0 || is_rg_active(outer_rg));
+                        if active_in_ha {
+                            set.insert(crate::afxdp::types::GreSeqIdentity::from_endpoint(ep));
+                        }
+                    }
+                };
+                collect(&self.forwarding);
+                collect(live_runtime.forwarding());
+                Some(set)
+            };
+
+        let mut rows: Vec<crate::protocol::GreTxSeqWire> = self
+            .snapshot_gre_tx_seqs()
+            .into_iter()
+            .filter(|(ident, _)| {
+                active_idents
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(ident))
+            })
+            .filter_map(|(ident, tx_seq)| {
+                let outer_family = match ident.outer_family {
+                    libc::AF_INET => "inet",
+                    libc::AF_INET6 => "inet6",
+                    _ => return None,
+                };
+                Some(crate::protocol::GreTxSeqWire {
+                    outer_family: outer_family.to_string(),
+                    source: ident.source.to_string(),
+                    destination: ident.destination.to_string(),
+                    key: ident.key,
+                    transport_table: ident.transport_instance.to_string(),
+                    tx_seq,
+                })
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            (
+                &a.outer_family,
+                &a.source,
+                &a.destination,
+                a.key,
+                &a.transport_table,
+            )
+                .cmp(&(
+                    &b.outer_family,
+                    &b.source,
+                    &b.destination,
+                    b.key,
+                    &b.transport_table,
+                ))
+        });
+        rows
+    }
+
+    /// Import peer-synced RFC 2890 GRE TX sequence watermarks onto this
+    /// coordinator's `GreSeqCache` and live forwarding state (#20724).
+    /// Returns the number of valid entries applied.
+    pub fn import_gre_tx_seqs(&self, entries: &[crate::protocol::GreTxSeqWire]) -> usize {
+        let mut applied = 0usize;
+        for entry in entries.iter().take(crate::afxdp::types::GRE_SEQ_ACTIVE_PEER_CAP) {
+            let outer_family = match entry.outer_family.as_str() {
+                "inet" => libc::AF_INET,
+                "inet6" => libc::AF_INET6,
+                _ => continue,
+            };
+            let Ok(source) = entry.source.parse::<IpAddr>() else {
+                continue;
+            };
+            let Ok(destination) = entry.destination.parse::<IpAddr>() else {
+                continue;
+            };
+            let family_ok = match outer_family {
+                libc::AF_INET => source.is_ipv4() && destination.is_ipv4(),
+                libc::AF_INET6 => source.is_ipv6() && destination.is_ipv6(),
+                _ => false,
+            };
+            if !family_ok || entry.transport_table.len() > 128 {
+                continue;
+            }
+            let ident = crate::afxdp::types::GreSeqIdentity::new(
+                outer_family,
+                source,
+                destination,
+                entry.key,
+                &entry.transport_table,
+            );
+            if self.sync_gre_tx_seq(ident, entry.tx_seq) {
+                applied += 1;
+            }
+        }
+        applied
     }
 }

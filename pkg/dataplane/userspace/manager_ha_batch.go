@@ -139,6 +139,9 @@ func (m *Manager) UpdateRGsActive(updates []dataplane.RGActiveUpdate) error {
 		defer m.rgTransitionInFlight.Store(false)
 	}
 
+	// #20724: ensure any cached peer GRE TX sequence watermarks reach the
+	// current helper generation BEFORE batched update_ha_state activates RGs.
+	m.replayPendingGreTxSeqsLocked()
 	// #18559: other RGs may be pre-active for a transfer in flight.
 	groups := m.effectiveHAGroupsLocked()
 	var status ProcessStatus

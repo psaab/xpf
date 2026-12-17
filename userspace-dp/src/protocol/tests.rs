@@ -4392,7 +4392,26 @@ fn wire_invariant_default_specimens() {
             evpn_domains: vec![populated_evpn_domain_sync.clone()],
             evpn_local_fdb_limit: 512,
             mpls_routes: vec![populated_mpls_label_route.clone()],
+            gre_tx_seqs: vec![GreTxSeqWire {
+                outer_family: "inet".into(),
+                source: "192.0.2.1".into(),
+                destination: "192.0.2.2".into(),
+                key: 0x1234_5678,
+                transport_table: "blue".into(),
+                tx_seq: 5_000_000,
+            }],
             ..Default::default()
+        }),
+    );
+    s.insert(
+        "gre_tx_seq_wire".into(),
+        dump(&GreTxSeqWire {
+            outer_family: "inet".into(),
+            source: "192.0.2.1".into(),
+            destination: "192.0.2.2".into(),
+            key: 0x1234_5678,
+            transport_table: "blue".into(),
+            tx_seq: 5_000_000,
         }),
     );
     s.insert(
@@ -4878,6 +4897,15 @@ fn wire_invariant_default_specimens() {
             evpn_entries: vec![populated_evpn_entry.clone()],
             evpn_local_macs: vec![populated_evpn_local_mac.clone()],
             evpn_local_macs_truncated: true,
+            gre_tx_seqs: vec![GreTxSeqWire {
+                outer_family: "inet".into(),
+                source: "192.0.2.1".into(),
+                destination: "192.0.2.2".into(),
+                key: 0x1234_5678,
+                transport_table: "blue".into(),
+                tx_seq: 5_000_000,
+            }],
+            gre_tx_seqs_imported: 1,
             ..Default::default()
         }),
     );

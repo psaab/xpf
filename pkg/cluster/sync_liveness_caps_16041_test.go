@@ -649,7 +649,7 @@ func TestPerTypePayloadCapRefusedAtHeader16041(t *testing.T) {
 			syncMsgFailoverBatch, syncMsgFailoverBatchAck, syncMsgFailoverBatchCommit, syncMsgFailoverBatchCommitAck,
 			syncMsgFailoverAbort, syncMsgFailoverBatchAbort, syncMsgFence, syncMsgFenceAck,
 			syncMsgPeerCapabilities, syncMsgClockSync, syncMsgBarrier, syncMsgBarrierAck,
-			syncMsgRethNeighbors, syncMsgPBABlockLease, syncMsgLBAgentState, syncMsgPDPIOSync, syncMsgPCPLeaseSync,
+			syncMsgRethNeighbors, syncMsgPBABlockLease, syncMsgLBAgentState, syncMsgPDPIOSync, syncMsgPCPLeaseSync, syncMsgGreTxSeq,
 		}
 		for _, mt := range dispatched {
 			cap, known := syncPayloadCap(mt)

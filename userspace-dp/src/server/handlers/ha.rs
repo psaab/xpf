@@ -2,7 +2,7 @@
 
 use super::super::ServerState;
 use super::super::helpers::project_status;
-use crate::{ControlResponse, HAStateUpdateRequest};
+use crate::{ControlResponse, GreTxSeqWire, HAStateUpdateRequest};
 
 pub(super) fn update(
     guard: &mut ServerState,
@@ -48,4 +48,20 @@ pub(super) fn update(
             project_status(guard);
         }
     }
+}
+
+/// #20724: export initialized RFC 2890 GRE TX sequence watermarks for HA peer
+/// replication. Does not mutate persisted snapshot state.
+pub(super) fn export_gre_tx_seqs(guard: &mut ServerState, response: &mut ControlResponse) {
+    response.gre_tx_seqs = guard.afxdp.export_gre_tx_seqs();
+}
+
+/// #20724: import peer-synced RFC 2890 GRE TX sequence watermarks onto the
+/// coordinator before RG activation. Does not mutate persisted snapshot state.
+pub(super) fn import_gre_tx_seqs(
+    guard: &mut ServerState,
+    entries: &[GreTxSeqWire],
+    response: &mut ControlResponse,
+) {
+    response.gre_tx_seqs_imported = guard.afxdp.import_gre_tx_seqs(entries) as u64;
 }

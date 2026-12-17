@@ -562,3 +562,403 @@ fn gre_seq_cache_bounds_retired_identities_while_preserving_flap_continuity_2091
     );
     assert!(evicted_gone > evicted_after);
 }
+
+/// #20724: Two coordinators driven strictly through the shipping HA export/import
+/// wire contract (`export_gre_tx_seqs` -> JSON `ControlResponse`/`ControlRequest`
+/// -> `import_gre_tx_seqs` -> `update_ha_state`) with zero test-only sync calls.
+/// Verifies uninitialized suppression, 5,000,000 + in-flight burst first-packet
+/// acceptance on a strict `iseq` receiver, and standby non-echo.
+#[test]
+fn gre_seq_shipping_ha_wire_5m_takeover_and_standby_non_echo_20724() {
+    let remote_peer_rx = GreSequenceState::new();
+    let snap = gre_seq_snapshot(1, 1, Some(true));
+
+    // Active primary Node A.
+    let mut node_a = Coordinator::new();
+    let mut fwd_a = build_forwarding_state(&snap);
+    node_a.gre_seq_cache.adopt_forwarding(&mut fwd_a);
+    node_a.forwarding = fwd_a;
+    node_a
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: true,
+            watchdog_timestamp: 100,
+            ..Default::default()
+        }])
+        .expect("activate RG1 on node A");
+
+    // Fresh cold standby Node B (no traffic ever sent).
+    let mut node_b = Coordinator::new();
+    let mut fwd_b = build_forwarding_state(&snap);
+    node_b.gre_seq_cache.adopt_forwarding(&mut fwd_b);
+    node_b.forwarding = fwd_b;
+    node_b
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: false,
+            watchdog_timestamp: 100,
+            ..Default::default()
+        }])
+        .expect("standby RG1 on node B");
+
+    // Cold uninitialized standby must export nothing (must not fabricate tx_seq=0).
+    assert!(
+        node_b.export_gre_tx_seqs().is_empty(),
+        "#20724: uninitialized cold standby must not export a fabricated zero watermark"
+    );
+
+    // Advance Node A to 5,000,000 and transmit packets into strict iseq receiver.
+    let seq_a_state = node_a.forwarding.parity.gre_seq_state(1).unwrap();
+    seq_a_state.advance_tx_seq_at_least(5_000_000);
+    assert!(remote_peer_rx.accept_rx_seq(encap_one_wire_seq(&node_a.forwarding, 1)));
+    assert_eq!(remote_peer_rx.rx_out_of_order_drops(), 0);
+
+    // Export from active Node A through the shipping JSON ControlResponse/ControlRequest wire.
+    let exported = node_a.export_gre_tx_seqs();
+    assert_eq!(exported.len(), 1, "active primary must export its initialized GRE tunnel");
+    assert_eq!(exported[0].tx_seq, 5_000_001);
+    let resp_json = serde_json::to_string(&crate::protocol::ControlResponse {
+        ok: true,
+        gre_tx_seqs: exported,
+        ..Default::default()
+    })
+    .expect("serialize export_gre_tx_seqs response");
+    let decoded_resp: crate::protocol::ControlResponse =
+        serde_json::from_str(&resp_json).expect("deserialize export_gre_tx_seqs response");
+    let req_json = serde_json::to_string(&crate::protocol::ControlRequest {
+        request_type: "import_gre_tx_seqs".into(),
+        suppress_status: true,
+        gre_tx_seqs: decoded_resp.gre_tx_seqs,
+        ..Default::default()
+    })
+    .expect("serialize import_gre_tx_seqs request");
+    let decoded_req: crate::protocol::ControlRequest =
+        serde_json::from_str(&req_json).expect("deserialize import_gre_tx_seqs request");
+
+    let imported = node_b.import_gre_tx_seqs(&decoded_req.gre_tx_seqs);
+    assert_eq!(imported, 1, "standby must import peer GRE TX sequence watermark");
+
+    // Standby must NOT echo imported watermarks back to active peer.
+    assert!(
+        node_b.export_gre_tx_seqs().is_empty(),
+        "#20724: standby RG must never echo back peer-imported GRE TX watermarks"
+    );
+
+    // Node A transmits 10,000 additional unsynced in-flight packets before failing.
+    for _ in 0..10_000u32 {
+        let seq = encap_one_wire_seq(&node_a.forwarding, 1);
+        assert!(remote_peer_rx.accept_rx_seq(seq));
+    }
+
+    // Failover: Node B promotes RG1 active.
+    node_b
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: true,
+            watchdog_timestamp: 101,
+            ..Default::default()
+        }])
+        .expect("promote RG1 on node B");
+
+    let first_b_seq = encap_one_wire_seq(&node_b.forwarding, 1);
+    assert!(
+        first_b_seq >= 5_000_001 + GRE_HA_TAKEOVER_SEQ_HEADROOM,
+        "#20724: promoted standby must advance past synced 5M watermark + headroom (got {first_b_seq})"
+    );
+    assert!(
+        remote_peer_rx.accept_rx_seq(first_b_seq),
+        "#20724: strict Linux iseq receiver must accept first post-takeover packet at 5M frontier"
+    );
+    assert_eq!(remote_peer_rx.rx_out_of_order_drops(), 0);
+}
+
+/// #20724: Verify wrapped-zero distinction vs uninitialized state, upper-half
+/// u32 import after config reconciles on cold standby, and wraparound across
+/// `0xFFFF_FFFF -> 0` through the shipping export/import path.
+#[test]
+fn gre_seq_shipping_ha_wire_wraparound_zero_and_reconcile_20724() {
+    let remote_peer_rx = GreSequenceState::new();
+    let snap = gre_seq_snapshot(1, 1, Some(true));
+
+    // Active Node A starts uninitialized -> exports nothing.
+    let mut node_a = Coordinator::new();
+    let mut fwd_a = build_forwarding_state(&snap);
+    node_a.gre_seq_cache.adopt_forwarding(&mut fwd_a);
+    node_a.forwarding = fwd_a;
+    assert!(
+        node_a.export_gre_tx_seqs().is_empty(),
+        "#20724: uninitialized tunnel must not be exported"
+    );
+
+    // Cold standby Node B undergoes TWO config reconciles before receiving any
+    // peer sync; adopt_forwarding must keep it uninitialized so an upper-half
+    // u32 watermark (`0xFFFF_FF00`) is accepted unconditionally.
+    let mut node_b = Coordinator::new();
+    let mut fwd_b1 = build_forwarding_state(&snap);
+    node_b.gre_seq_cache.adopt_forwarding(&mut fwd_b1);
+    let mut fwd_b2 = build_forwarding_state(&snap);
+    node_b.gre_seq_cache.adopt_forwarding(&mut fwd_b2);
+    node_b.forwarding = fwd_b2;
+    node_b
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: false,
+            watchdog_timestamp: 200,
+            ..Default::default()
+        }])
+        .expect("standby RG1 on node B");
+
+    // Advance Node A near wraparound (0xFFFF_FF00) and emit 1 packet.
+    let seq_a = node_a.forwarding.parity.gre_seq_state(1).unwrap();
+    seq_a.advance_tx_seq_at_least(0xFFFF_FF00);
+    assert!(remote_peer_rx.accept_rx_seq(encap_one_wire_seq(&node_a.forwarding, 1)));
+
+    // Sync watermark 0xFFFF_FF01 via shipping path onto post-reconcile cold Node B.
+    let exported = node_a.export_gre_tx_seqs();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].tx_seq, 0xFFFF_FF01);
+    assert_eq!(node_b.import_gre_tx_seqs(&exported), 1);
+
+    // Node A emits 255 packets so its counter wraps cleanly to 0 (`tx_initialized == true`).
+    for _ in 0..255u32 {
+        let seq = encap_one_wire_seq(&node_a.forwarding, 1);
+        assert!(remote_peer_rx.accept_rx_seq(seq));
+    }
+    let wrapped_export = node_a.export_gre_tx_seqs();
+    assert_eq!(
+        wrapped_export.len(),
+        1,
+        "#20724: live counter wrapped to 0 must still be exported (distinct from uninitialized)"
+    );
+    assert_eq!(wrapped_export[0].tx_seq, 0);
+
+    // Import wrapped-zero watermark onto Node B (which was at 0xFFFF_FF01):
+    // modular delta (0 - 0xFFFF_FF01) as i32 == +255 > 0, so Node B advances to 0!
+    assert_eq!(node_b.import_gre_tx_seqs(&wrapped_export), 1);
+    assert_eq!(
+        node_b
+            .forwarding
+            .parity
+            .gre_seq_state(1)
+            .unwrap()
+            .current_tx_seq(),
+        0
+    );
+
+    // Node A emits 44 more packets post-wrap (0..44) before failing.
+    for _ in 0..44u32 {
+        let seq = encap_one_wire_seq(&node_a.forwarding, 1);
+        assert!(remote_peer_rx.accept_rx_seq(seq));
+    }
+
+    // Node B promotes RG1 and emits its first post-takeover packet.
+    node_b
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: true,
+            watchdog_timestamp: 201,
+            ..Default::default()
+        }])
+        .expect("promote RG1 on node B");
+    let first_b_seq = encap_one_wire_seq(&node_b.forwarding, 1);
+    assert_eq!(first_b_seq, GRE_HA_TAKEOVER_SEQ_HEADROOM);
+    assert!(
+        remote_peer_rx.accept_rx_seq(first_b_seq),
+        "#20724: strict iseq receiver must accept first post-wrap takeover packet"
+    );
+    assert_eq!(remote_peer_rx.rx_out_of_order_drops(), 0);
+}
+
+/// #20724 (review P1): Exceeding `2^31` active packets (`+0x8005_0000`) on a
+/// promoted active node must NOT cause half-space lockout on peer sync or
+/// rewind `tx_seq` on failback. Also verifies split-RG export suppression and
+/// `import_gre_tx_seqs` cap accounting.
+#[test]
+fn gre_seq_half_space_failback_split_rg_and_cap_accuracy_20724() {
+    let remote_peer_rx = GreSequenceState::new();
+    let snap = gre_seq_snapshot(1, 1, Some(true));
+
+    let mut node_a = Coordinator::new();
+    let mut fwd_a = build_forwarding_state(&snap);
+    node_a.gre_seq_cache.adopt_forwarding(&mut fwd_a);
+    node_a.forwarding = fwd_a;
+    node_a
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: true,
+            watchdog_timestamp: 100,
+            ..Default::default()
+        }])
+        .expect("activate RG1 on node A");
+
+    let mut node_b = Coordinator::new();
+    let mut fwd_b = build_forwarding_state(&snap);
+    node_b.gre_seq_cache.adopt_forwarding(&mut fwd_b);
+    node_b.forwarding = fwd_b;
+    node_b
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: false,
+            watchdog_timestamp: 100,
+            ..Default::default()
+        }])
+        .expect("standby RG1 on node B");
+
+    // Seed Node A at 5_000_000 (initial synced watermark) and sync to Node B.
+    let seq_a = node_a.forwarding.parity.gre_seq_state(1).unwrap();
+    seq_a.advance_tx_seq_at_least(5_000_000);
+    assert!(remote_peer_rx.accept_rx_seq(encap_one_wire_seq(&node_a.forwarding, 1)));
+    assert_eq!(node_b.import_gre_tx_seqs(&node_a.export_gre_tx_seqs()), 1);
+
+    // Node A transmits > 2^31 packets (`+0x8005_0000` in two valid <2^31 steps)
+    // as active without receiving any peer sync while active.
+    let mid = 5_000_001u32.wrapping_add(0x4002_8000);
+    seq_a.advance_tx_seq_at_least(mid);
+    assert!(remote_peer_rx.accept_rx_seq(encap_one_wire_seq(&node_a.forwarding, 1)));
+    assert_eq!(node_b.import_gre_tx_seqs(&node_a.export_gre_tx_seqs()), 1);
+
+    let high = 5_000_001u32.wrapping_add(0x8005_0000);
+    seq_a.advance_tx_seq_at_least(high);
+    assert!(remote_peer_rx.accept_rx_seq(encap_one_wire_seq(&node_a.forwarding, 1)));
+    let exported_high = node_a.export_gre_tx_seqs();
+    assert_eq!(exported_high[0].tx_seq, high.wrapping_add(1));
+    assert_eq!(node_b.import_gre_tx_seqs(&exported_high), 1);
+
+    // Failover to Node B -> Node B advances past `high + 1 + headroom`.
+    node_a
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: false,
+            watchdog_timestamp: 101,
+            ..Default::default()
+        }])
+        .expect("demote node A");
+    node_b
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: true,
+            watchdog_timestamp: 101,
+            ..Default::default()
+        }])
+        .expect("promote node B");
+    let first_b = encap_one_wire_seq(&node_b.forwarding, 1);
+    assert!(remote_peer_rx.accept_rx_seq(first_b));
+    assert_eq!(remote_peer_rx.rx_out_of_order_drops(), 0);
+
+    // Node B syncs its new post-failover frontier back to Node A, then Node A fails back.
+    // Previously stale `synced_peer_tx_seq` (5_000_000) would reject the peer watermark
+    // and rewind Node A back to 5_000_000 + headroom.
+    let exported_from_b = node_b.export_gre_tx_seqs();
+    assert_eq!(node_a.import_gre_tx_seqs(&exported_from_b), 1);
+    node_b
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: false,
+            watchdog_timestamp: 102,
+            ..Default::default()
+        }])
+        .expect("demote node B");
+    node_a
+        .update_ha_state(&[HAGroupStatus {
+            rg_id: 1,
+            active: true,
+            watchdog_timestamp: 102,
+            ..Default::default()
+        }])
+        .expect("failback promote node A");
+    let first_a_failback = encap_one_wire_seq(&node_a.forwarding, 1);
+    assert!(
+        (first_a_failback.wrapping_sub(first_b) as i32) >= GRE_HA_TAKEOVER_SEQ_HEADROOM as i32,
+        "#20724: failback after >2^31 packets must advance past peer frontier without rewind (got {first_a_failback:#x} vs {first_b:#x})"
+    );
+    assert!(
+        remote_peer_rx.accept_rx_seq(first_a_failback),
+        "#20724: strict iseq receiver must accept first failback packet after >2^31 active packets"
+    );
+    assert_eq!(remote_peer_rx.rx_out_of_order_drops(), 0);
+
+    // Split-RG export suppression: endpoint in active RG1 transiting inactive outer RG2
+    // must NOT export watermarks.
+    let mut split_snap = gre_seq_snapshot(1, 1, Some(true));
+    split_snap.interfaces[0].redundancy_group = 2; // outer underlay RG2
+    split_snap.interfaces[1].redundancy_group = 1; // GRE endpoint RG1
+    split_snap.tunnel_endpoints[0].redundancy_group = 1;
+    let mut split_coord = Coordinator::new();
+    let mut split_fwd = build_forwarding_state(&split_snap);
+    split_coord.gre_seq_cache.adopt_forwarding(&mut split_fwd);
+    split_coord.forwarding = split_fwd;
+    let _ = encap_one_wire_seq(&split_coord.forwarding, 1);
+    split_coord
+        .update_ha_state(&[
+            HAGroupStatus {
+                rg_id: 1,
+                active: true,
+                watchdog_timestamp: 200,
+                ..Default::default()
+            },
+            HAGroupStatus {
+                rg_id: 2,
+                active: false,
+                watchdog_timestamp: 200,
+                ..Default::default()
+            },
+        ])
+        .expect("split RG1 active / RG2 inactive");
+    assert!(
+        split_coord.export_gre_tx_seqs().is_empty(),
+        "#20724: split-RG tunnel with inactive outer RG2 must not export"
+    );
+    split_coord
+        .update_ha_state(&[
+            HAGroupStatus {
+                rg_id: 1,
+                active: true,
+                watchdog_timestamp: 201,
+                ..Default::default()
+            },
+            HAGroupStatus {
+                rg_id: 2,
+                active: true,
+                watchdog_timestamp: 201,
+                ..Default::default()
+            },
+        ])
+        .expect("both RG1 and RG2 active");
+    assert_eq!(
+        split_coord.export_gre_tx_seqs().len(),
+        1,
+        "#20724: tunnel must export once both ep RG1 and outer RG2 are active"
+    );
+
+    // Cap accuracy: importing unknown identities beyond GRE_SEQ_ACTIVE_PEER_CAP
+    // must report exact stored count, not count dropped overflows.
+    let cap_coord = Coordinator::new();
+    let mut batch1 = Vec::with_capacity(crate::afxdp::types::GRE_SEQ_ACTIVE_PEER_CAP);
+    for i in 0..crate::afxdp::types::GRE_SEQ_ACTIVE_PEER_CAP {
+        batch1.push(crate::protocol::GreTxSeqWire {
+            outer_family: "inet".into(),
+            source: "192.0.2.1".into(),
+            destination: "192.0.2.2".into(),
+            key: i as u32,
+            transport_table: String::new(),
+            tx_seq: 42,
+        });
+    }
+    assert_eq!(
+        cap_coord.import_gre_tx_seqs(&batch1),
+        crate::afxdp::types::GRE_SEQ_ACTIVE_PEER_CAP
+    );
+    let overflow = vec![crate::protocol::GreTxSeqWire {
+        outer_family: "inet".into(),
+        source: "192.0.2.1".into(),
+        destination: "192.0.2.2".into(),
+        key: 0xDEAD_BEEF,
+        transport_table: String::new(),
+        tx_seq: 99,
+    }];
+    assert_eq!(
+        cap_coord.import_gre_tx_seqs(&overflow),
+        0,
+        "#20724: dropped overflow identity beyond GRE_SEQ_ACTIVE_PEER_CAP must not increment imported count"
+    );
+}

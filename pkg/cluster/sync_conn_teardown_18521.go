@@ -873,6 +873,8 @@ func syncMsgName(t uint8) string {
 		return "pd_pio_sync"
 	case syncMsgPCPLeaseSync:
 		return "pcp_lease_sync"
+	case syncMsgGreTxSeq:
+		return "gre_tx_seq"
 	case syncMsgFailover:
 		return "failover"
 	case syncMsgFailoverAck:

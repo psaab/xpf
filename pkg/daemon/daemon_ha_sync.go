@@ -101,6 +101,8 @@ func (d *Daemon) onSessionSyncPeerConnected() {
 	d.observeFabricPeerIncarnation()
 	// #18621: push locally-primary RETH neighbors to the reconnected peer.
 	d.nudgeRethNeighborSyncImmediate()
+	// #20724: push initialized GRE TX sequence watermarks to the reconnected peer.
+	d.nudgeGreTxSeqSyncImmediate()
 
 	if coldStart {
 		if d.cluster != nil {
@@ -149,6 +151,8 @@ func (d *Daemon) onSessionSyncBulkAckReceived() {
 		"retry_gen", d.syncPrimeRetryGen.Load())
 	// #18621: peer finished cold-prime bulk sync — push RETH neighbors now.
 	d.nudgeRethNeighborSyncImmediate()
+	// #20724: peer finished cold-prime bulk sync — push GRE TX sequence watermarks.
+	d.nudgeGreTxSeqSyncImmediate()
 }
 
 func (d *Daemon) onSessionSyncPeerDisconnected() {
@@ -163,6 +167,9 @@ func (d *Daemon) onSessionSyncPeerDisconnected() {
 	// #18621: drop cached peer standby RETH neighbors on disconnect so a later
 	// helper apply_snapshot or restart cannot resurrect stale MACs.
 	d.clearStandbyNeighborsCache()
+	// #20724: clear last-sent GRE TX seq fingerprint so a reconnected peer
+	// receives the full current watermark frontier even if counters are idle.
+	d.resetGreTxSeqSyncSent()
 	gen := d.syncPrimeRetryGen.Add(1)
 
 	// On disconnect after a completed bulk exchange, preserve primed state
@@ -2170,6 +2177,7 @@ func (d *Daemon) startClusterComms(ctx context.Context) {
 			d.cluster.SetSyncStats(ss)
 
 			d.wireSessionSyncConfigCallbacks(ss)
+			d.wireGreTxSeqSyncCallbacks(ss)
 
 			d.wireSessionSyncPeerCallbacks(ss)
 
@@ -2323,6 +2331,8 @@ func (d *Daemon) startClusterComms(ctx context.Context) {
 			}
 
 			d.startClusterSyncAuxLoops(commsCtx, cc)
+			go d.runGreTxSeqSyncLoop(commsCtx)
+			go d.runGreTxSeqApplyLoop(commsCtx)
 
 			// Initialize per-fabric refresh channels for event-driven
 			// updates (#124). Each fabric owns its own channel so a
@@ -2673,6 +2683,7 @@ func (d *Daemon) stopClusterCommsWithFinalizer(finalize func()) bool {
 	// generation under this lock makes the clear the final slot-state write
 	// only when no successor epoch has replaced it.
 	d.clearFabricSlots()
+	d.cleanupGreTxSeqState()
 	// #7072: activeClusterTransport is DELIBERATELY NOT cleared here, and the
 	// issue that asked for it is refuted by measurement rather than argument.
 	//

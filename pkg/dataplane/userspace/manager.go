@@ -1621,6 +1621,7 @@ func (m *Manager) Close() error {
 	defer m.mu.Unlock()
 	m.stopLocked()
 	m.clearBindingIfindexViewLocked()
+	m.clearGreTxSeqCacheLocked()
 	m.ingressFastInitialized = false
 	m.localBloomSynced = false
 	if m.bpfShim == nil {
@@ -1633,6 +1634,7 @@ func (m *Manager) Teardown() error {
 	m.mu.Lock()
 	m.stopLocked()
 	m.clearBindingIfindexViewLocked()
+	m.clearGreTxSeqCacheLocked()
 	m.ingressFastInitialized = false
 	m.localBloomSynced = false
 	shim := m.bpfShim

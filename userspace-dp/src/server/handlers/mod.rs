@@ -738,6 +738,10 @@ pub(crate) fn handle_stream(
                 &mut response,
                 &mut persist_state,
             ),
+            "export_gre_tx_seqs" => ha::export_gre_tx_seqs(&mut guard, &mut response),
+            "import_gre_tx_seqs" => {
+                ha::import_gre_tx_seqs(&mut guard, &request.gre_tx_seqs, &mut response)
+            }
             "update_geoip" => {
                 if let Some(table) = precompiled_geoip.take() {
                     guard.afxdp.swap_geoip_table(table);

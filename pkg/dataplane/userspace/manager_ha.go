@@ -51,6 +51,9 @@ func (m *Manager) syncHAStateLocked() error {
 			slog.Debug("userspace: syncHAState sending", "rg", g.RGID, "active", g.Active, "watchdog", g.WatchdogTimestamp)
 		}
 	}
+	// #20724: ensure any cached peer GRE TX sequence watermarks reach the
+	// current helper generation BEFORE update_ha_state activates any RG.
+	m.replayPendingGreTxSeqsLocked()
 	var status ProcessStatus
 	req := ControlRequest{
 		Type: "update_ha_state",
@@ -104,6 +107,8 @@ func (m *Manager) clearHelperHAStateLocked() error {
 	if m.proc == nil || m.proc.Process == nil {
 		return nil
 	}
+	// #20724: standalone transition drops cached peer GRE TX sequence watermarks.
+	m.clearGreTxSeqCacheLocked()
 	var status ProcessStatus
 	req := ControlRequest{
 		Type: "update_ha_state",

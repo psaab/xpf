@@ -137,6 +137,7 @@ func wireSpecimenTypes() map[string]any {
 		"forwarding_groups_stats_response":              &ForwardingGroupsStatsResponse{},
 		"forwarding_policy_term_wire":                   &ForwardingPolicyTermWire{},
 		"forwarding_policy_wire":                        &ForwardingPolicyWire{},
+		"gre_tx_seq_wire":                               &GreTxSeqWire{},
 		"ha_group_status":                               &HAGroupStatus{},
 		"ha_group_status_populated":                     &HAGroupStatus{},
 		"ha_state_update_request":                       &HAStateUpdateRequest{},

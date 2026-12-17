@@ -301,6 +301,7 @@ func liveSyncMessageTypesExcept(under int) []syncMessageType {
 		{syncMsgLBAgentState, "LBAgentState"},
 		{syncMsgPDPIOSync, "PDPIOSync"},
 		{syncMsgPCPLeaseSync, "PCPLeaseSync"},
+		{syncMsgGreTxSeq, "GreTxSeq"},
 	}
 	out := make([]syncMessageType, 0, len(all))
 	for _, m := range all {
