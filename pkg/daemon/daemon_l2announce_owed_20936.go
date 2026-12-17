@@ -45,9 +45,9 @@ func (s *owedL2AnnounceState20936) close() {
 // Daemon struct fields to keep #20936 self-contained and zero-collision.
 var daemonOwedL2Announce20936 sync.Map // *Daemon -> *owedL2AnnounceState20936
 
-// SetOwedL2AnnounceTrackerForTesting20936 binds a custom OwedTracker (with
+// setOwedL2AnnounceTrackerForTesting20936 binds a custom OwedTracker (with
 // deterministic clock and no-socket seams) to d for unit tests (#20936).
-func (d *Daemon) SetOwedL2AnnounceTrackerForTesting20936(tr *l2announce.OwedTracker) func() {
+func (d *Daemon) setOwedL2AnnounceTrackerForTesting20936(tr *l2announce.OwedTracker) func() {
 	st := &owedL2AnnounceState20936{
 		tracker:    tr,
 		lastLinkUp: make(map[string]bool),

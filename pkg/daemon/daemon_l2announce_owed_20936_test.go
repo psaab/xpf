@@ -160,7 +160,7 @@ func TestDaemonOwedL2AnnounceBootRestartAndNetlinkLinkUp20936(t *testing.T) {
 		},
 	})
 	d := &Daemon{}
-	cleanup := d.SetOwedL2AnnounceTrackerForTesting20936(tr)
+	cleanup := d.setOwedL2AnnounceTrackerForTesting20936(tr)
 	defer cleanup()
 
 	cfg := &config.Config{
@@ -279,7 +279,7 @@ func TestComputeConfigAnnounceDiffSkipsIRBOverReth20936(t *testing.T) {
 		SendNAWithMACFn:         func(string, net.IP, net.HardwareAddr, int, l2announce.BurstStillValid) error { emitted++; return nil },
 	})
 	d := &Daemon{}
-	cleanup := d.SetOwedL2AnnounceTrackerForTesting20936(tr)
+	cleanup := d.setOwedL2AnnounceTrackerForTesting20936(tr)
 	defer cleanup()
 
 	d.reconcileOwedL2Announce20936(cfg)

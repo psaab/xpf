@@ -266,7 +266,9 @@ const (
 	// v91 -> v92 (#20011): ConfigSnapshot.PCPListenPort serialized as
 	// `json:"pcp_listen_port,omitempty"` so Rust AF_XDP host-inbound honors
 	// custom `security nat pcp listen-port` in lockstep with nftables.
-	snapshotShapeGolden8892 = "0868679b0a13d8fe299a5a5c22e5162c1b329348f56d2a1b14c30fb53403094f"
+	// v92 -> v93 (#20932, #20933, #20934): InterfaceSnapshot adds `lag_parent`,
+	// `vrrp_virtual_macs`, `vrrp_no_accept_ips`; BridgeDomainSnapshot adds `vrrp_groups`.
+	snapshotShapeGolden8892 = "79312f97778585a3285ca6dcb39f66906625dd7d85054c81125b04cd25e95a2e"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -793,7 +795,9 @@ const (
 	// (89 -> 90).
 	// v90 -> v91 (#19734): SourceNATRuleSnapshot.RuleSet serialized as `rule_set,omitempty`.
 	// v91 -> v92 (#20011): ConfigSnapshot.PCPListenPort serialized as `pcp_listen_port,omitempty`.
-	snapshotShapeVersion8892 = 92
+	// v92 -> v93 (#20932, #20933, #20934): InterfaceSnapshot adds `lag_parent`,
+	// `vrrp_virtual_macs`, `vrrp_no_accept_ips`; BridgeDomainSnapshot adds `vrrp_groups`.
+	snapshotShapeVersion8892 = 93
 )
 
 func TestSnapshotShapeIsPinnedToProtocolVersion8892(t *testing.T) {

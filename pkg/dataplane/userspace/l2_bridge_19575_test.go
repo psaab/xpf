@@ -1,9 +1,12 @@
 package userspace
 
 import (
+	"net"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/vishvananda/netlink"
 
 	"github.com/psaab/xpf/pkg/config"
 )
@@ -149,6 +152,19 @@ func TestBridgeDomainSnapshotAndIRB19575(t *testing.T) {
 }
 
 func TestVirtualIRBSurvivalDedupAndFallbackParity19575(t *testing.T) {
+	prevLookup := linkByNameFn
+	t.Cleanup(func() { linkByNameFn = prevLookup })
+	linkByNameFn = func(name string) (netlink.Link, error) {
+		if name == "ge-0-0-1" {
+			return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{
+				Name:      name,
+				Flags:     net.FlagUp,
+				OperState: netlink.OperUp,
+			}}, nil
+		}
+		return nil, netlink.LinkNotFoundError{}
+	}
+
 	cfg := &config.Config{
 		Interfaces: config.InterfacesConfig{
 			Interfaces: map[string]*config.InterfaceConfig{

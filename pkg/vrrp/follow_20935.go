@@ -149,9 +149,9 @@ func (m *Manager) SetConnectedRouteHandler(h ConnectedRouteHandler) {
 	m.followMu.Unlock()
 }
 
-// ConfigureFollowerSeamsForTesting overrides follower VIP and GARP actuation
+// configureFollowerSeamsForTesting overrides follower VIP and GARP actuation
 // hooks for unit tests without real netlink or raw sockets (#20935).
-func (m *Manager) ConfigureFollowerSeamsForTesting(
+func (m *Manager) configureFollowerSeamsForTesting(
 	addVIPs func(iface string, vips []string) error,
 	removeVIPs func(iface string, vips []string) error,
 	sendGARP func(inst Instance) error,

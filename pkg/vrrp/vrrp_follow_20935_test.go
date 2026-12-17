@@ -61,7 +61,7 @@ func TestVRRPFollowSilentLifecycleAndActiveGatedRoutes20935(t *testing.T) {
 		garpCh      = make(chan Instance, 4)
 		socketsOpen = 0
 	)
-	m.ConfigureFollowerSeamsForTesting(
+	m.configureFollowerSeamsForTesting(
 		func(iface string, vips []string) error {
 			mu.Lock()
 			addedVIPs[iface] = append([]string(nil), vips...)
@@ -241,7 +241,7 @@ func TestVRRPFollowConcurrentUpdateAndLeaderTransitionsRaceFree20935(t *testing.
 
 	routes := &stubConnectedRouteHandler20935{}
 	m.SetConnectedRouteHandler(routes)
-	m.ConfigureFollowerSeamsForTesting(
+	m.configureFollowerSeamsForTesting(
 		func(string, []string) error { return nil },
 		func(string, []string) error { return nil },
 		func(Instance) error { return nil },

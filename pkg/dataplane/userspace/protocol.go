@@ -597,7 +597,9 @@ const (
 	// for shared-pool PCP grant selector attribution.
 	// v91 -> v92 (#20011): ConfigSnapshot carries `pcp_listen_port` so Rust
 	// AF_XDP host-inbound honors custom `security nat pcp listen-port`.
-	ProtocolVersion = 92
+	// v92 -> v93 (#20932, #20933, #20934): InterfaceSnapshot adds `lag_parent`,
+	// `vrrp_virtual_macs`, `vrrp_no_accept_ips`; BridgeDomainSnapshot adds `vrrp_groups`.
+	ProtocolVersion = 93
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural
