@@ -70,7 +70,9 @@ func (d *Daemon) transitGateWatch(refreshWake chan string) nlWatch[netlink.LinkU
 		OnEvent: func(update netlink.LinkUpdate) {
 			if update.Header.Type == unix.RTM_NEWLINK || update.Header.Type == unix.RTM_DELLINK {
 				d.markRouteListenerImmediately()
-				d.rssKeyReapplier().OnLinkUpdate(update)
+				if update.IfInfomsg.Family != unix.AF_BRIDGE {
+					d.rssKeyReapplier().OnLinkUpdate(update)
+				}
 				d.updateForwardingLinkHealth(update)
 				linuxName := ""
 				if update.Link != nil {
@@ -84,7 +86,7 @@ func (d *Daemon) transitGateWatch(refreshWake chan string) nlWatch[netlink.LinkU
 					d.queueInterfaceLinkSnapshotRefresh(refreshWake, linuxName)
 				}
 			}
-			if update.Header.Type == unix.RTM_DELLINK {
+			if isPhysicalLinkDelete(update) {
 				d.signalTransitGateWake()
 			}
 		},

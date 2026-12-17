@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -904,6 +905,47 @@ func (d *Daemon) resyncForwardingLinkHealth() {
 	}
 }
 
+// isPhysicalLinkDelete reports whether update is a real netdev deletion
+// (RTM_DELLINK for a non-AF_BRIDGE family). Linux bridge-port detach emits
+// AF_BRIDGE RTM_DELLINK for a still-existing physical port (#20705).
+func isPhysicalLinkDelete(update netlink.LinkUpdate) bool {
+	return update.Header.Type == unix.RTM_DELLINK && update.IfInfomsg.Family != unix.AF_BRIDGE
+}
+
+// lookupForwardingLinkUp queries live kernel operational carrier state for a
+// single Linux netdev name. Returns (up, true) when link presence/absence is
+// conclusively known and (false, false) on transient lookup errors so a live
+// forwarding member is never flapped down on a transient netlink error (#20705).
+func (d *Daemon) lookupForwardingLinkUp(linuxName string) (up bool, ok bool) {
+	if d != nil && d.linkStateList != nil {
+		links, err := d.linkStateList()
+		if err != nil {
+			return false, false
+		}
+		for _, l := range links {
+			if l == nil {
+				continue
+			}
+			if attrs := l.Attrs(); attrs != nil && attrs.Name == linuxName {
+				return linkOperUp(attrs), true
+			}
+		}
+		return false, true
+	}
+	l, err := netlink.LinkByName(linuxName)
+	if err != nil {
+		var notFound netlink.LinkNotFoundError
+		if errors.As(err, &notFound) || errors.Is(err, unix.ENODEV) || errors.Is(err, unix.ENOENT) {
+			return false, true
+		}
+		return false, false
+	}
+	if l == nil || l.Attrs() == nil {
+		return false, false
+	}
+	return linkOperUp(l.Attrs()), true
+}
+
 // updateForwardingLinkHealth forwards live netlink link state changes into
 // forwarding.Manager so link failures immediately drain/exclude affected group
 // members and sync to userspace-dp (#19579).
@@ -920,12 +962,37 @@ func (d *Daemon) updateForwardingLinkHealth(update netlink.LinkUpdate) {
 		return
 	}
 	cfg := d.forwardingActiveConfig()
-	up := update.Header.Type != unix.RTM_DELLINK && linkOperUp(attrs)
+	var matched []string
 	for _, mIface := range mgr.MemberInterfaces() {
 		if memberIfaceMatchesLinux(cfg, mIface, attrs.Name) {
-			mgr.SetLinkHealth(mIface, up)
+			matched = append(matched, mIface)
 		}
 	}
+	if len(matched) == 0 {
+		return
+	}
+	var up bool
+	if update.IfInfomsg.Family == unix.AF_BRIDGE {
+		// #20705: AF_BRIDGE link updates (e.g. bridge-port detach) are not
+		// physical netdev deletions. Re-query physical carrier state only for
+		// matched forwarding members instead of marking live links down.
+		var ok bool
+		up, ok = d.lookupForwardingLinkUp(attrs.Name)
+		if !ok {
+			return
+		}
+	} else {
+		up = !isPhysicalLinkDelete(update) && linkOperUp(attrs)
+	}
+	if len(matched) == 1 {
+		mgr.SetLinkHealth(matched[0], up)
+		return
+	}
+	batch := make(map[string]bool, len(matched))
+	for _, mIface := range matched {
+		batch[mIface] = up
+	}
+	mgr.SetLinkHealthBatch(batch)
 }
 
 // resolveForwardingMemberKernelName returns the canonical kernel netdev name

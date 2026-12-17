@@ -485,6 +485,13 @@ func (r *RSSKeyReapplier) OnLinkUpdate(update netlink.LinkUpdate) {
 	if update.Header.Type != unix.RTM_NEWLINK && update.Header.Type != unix.RTM_DELLINK {
 		return
 	}
+	// #20705: AF_BRIDGE link notifications (such as bridge-port detach
+	// RTM_DELLINK) are bridge-membership events for a still-existing netdev,
+	// not physical device deletions or rebinds; never mark entry.deleted or
+	// wipe pending retry/needsApply state on bridge-family events.
+	if update.IfInfomsg.Family == unix.AF_BRIDGE {
+		return
+	}
 
 	var name string
 	var index int
