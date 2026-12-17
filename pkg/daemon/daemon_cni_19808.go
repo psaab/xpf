@@ -44,6 +44,7 @@ type daemonCNIPortManager struct {
 	rib               *routing.EphemeralRIB
 	nowFn             func() time.Time
 	hostLinkExists    func(api.CNIPortInfo) bool
+	hostLinkProbe     func(api.CNIPortInfo) (bool, error)
 	statePath         string
 	maxPort           int
 	heartbeatInterval time.Duration
@@ -54,8 +55,9 @@ type daemonCNIPortManager struct {
 
 	shuttingDown atomic.Bool
 
-	mu    sync.Mutex
-	ports map[string]api.CNIPortInfo
+	mu             sync.Mutex
+	ports          map[string]api.CNIPortInfo
+	pendingRestore map[string]api.CNIPortInfo
 
 	hbMu     sync.Mutex
 	hbCancel context.CancelFunc
@@ -67,19 +69,41 @@ type persistedCNIPortsFile struct {
 	Ports   []api.CNIPortInfo `json:"ports"`
 }
 
-func defaultCNIHostLinkExists(info api.CNIPortInfo) bool {
+func defaultCNIHostLinkProbe(info api.CNIPortInfo) (bool, error) {
 	if strings.EqualFold(info.Mode, "memif") {
 		if info.MemifSock == "" {
-			return false
+			return false, nil
 		}
 		_, err := os.Stat(info.MemifSock)
-		return err == nil
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
 	}
 	if info.HostIf == "" {
-		return false
+		return false, nil
 	}
 	_, err := netlink.LinkByName(info.HostIf)
-	return err == nil
+	if err == nil {
+		return true, nil
+	}
+	if isConfirmedAbsentLinkErr(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+func (m *daemonCNIPortManager) probeHostLink(info api.CNIPortInfo) (bool, error) {
+	if m.hostLinkProbe != nil {
+		return m.hostLinkProbe(info)
+	}
+	if m.hostLinkExists != nil {
+		return m.hostLinkExists(info), nil
+	}
+	return defaultCNIHostLinkProbe(info)
 }
 
 func newDaemonCNIPortManager(d *Daemon, plumber cniDataplanePlumber) *daemonCNIPortManager {
@@ -91,11 +115,11 @@ func newDaemonCNIPortManager(d *Daemon, plumber cniDataplanePlumber) *daemonCNIP
 		d:                 d,
 		plumber:           plumber,
 		nowFn:             time.Now,
-		hostLinkExists:    defaultCNIHostLinkExists,
 		statePath:         statePath,
 		maxPort:           maxCNIEphemeralPorts,
 		heartbeatInterval: routing.MaxEphemeralTTL / 3,
 		ports:             make(map[string]api.CNIPortInfo),
+		pendingRestore:    make(map[string]api.CNIPortInfo),
 	}
 }
 
@@ -124,9 +148,15 @@ func (m *daemonCNIPortManager) attachPort(ctx context.Context, req api.CNIAttach
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	return m.attachPortLocked(ctx, req, persist)
+}
 
+func (m *daemonCNIPortManager) attachPortLocked(ctx context.Context, req api.CNIAttachRequest, persist bool) (api.CNIPortInfo, error) {
 	if m.shuttingDown.Load() {
 		return api.CNIPortInfo{}, api.ErrCNIShuttingDown
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Mode), "memif") {
+		return api.CNIPortInfo{}, errors.New("cni: memif mode is not supported (external SOCK_SEQPACKET handshake and pod netdev plumbing not implemented, #20037)")
 	}
 
 	m.mu.Lock()
@@ -167,6 +197,7 @@ func (m *daemonCNIPortManager) attachPort(ctx context.Context, req api.CNIAttach
 
 	m.mu.Lock()
 	m.ports[req.HostIf] = info
+	delete(m.pendingRestore, req.HostIf)
 	m.mu.Unlock()
 
 	if persist {
@@ -191,24 +222,28 @@ func (m *daemonCNIPortManager) DetachPort(ctx context.Context, hostIf string) (b
 
 	m.mu.Lock()
 	info, existed := m.ports[hostIf]
+	_, wasPending := m.pendingRestore[hostIf]
 	m.mu.Unlock()
 
 	if err := m.plumbDetach(ctx, hostIf); err != nil {
-		return existed, err
+		return existed || wasPending, err
 	}
-	if existed {
-		if err := m.withdrawPodRoute(info); err != nil {
-			slog.Warn("cni: failed to withdraw ephemeral pod route", "host_if", hostIf, "pod_ip", info.PodIP, "err", err)
+	if existed || wasPending {
+		if existed {
+			if err := m.withdrawPodRoute(info); err != nil {
+				slog.Warn("cni: failed to withdraw ephemeral pod route", "host_if", hostIf, "pod_ip", info.PodIP, "err", err)
+			}
 		}
 		m.mu.Lock()
 		delete(m.ports, hostIf)
+		delete(m.pendingRestore, hostIf)
 		m.mu.Unlock()
 		if err := m.persistPortsLocked(); err != nil {
 			slog.Warn("cni: failed to persist detached port state", "host_if", hostIf, "err", err)
 		}
 		slog.Info("cni: detached ephemeral pod port", "host_if", hostIf, "pod_ip", info.PodIP)
 	}
-	return existed, nil
+	return existed || wasPending, nil
 }
 
 func (m *daemonCNIPortManager) ListPorts() []api.CNIPortInfo {
@@ -259,6 +294,9 @@ func (m *daemonCNIPortManager) Close(ctx context.Context, preservePorts bool) er
 		delete(m.ports, p.HostIf)
 		m.mu.Unlock()
 	}
+	m.mu.Lock()
+	clear(m.pendingRestore)
+	m.mu.Unlock()
 	if err := m.persistPortsLocked(); err != nil {
 		errs = append(errs, err)
 	}
@@ -266,7 +304,20 @@ func (m *daemonCNIPortManager) Close(ctx context.Context, preservePorts bool) er
 }
 
 func (m *daemonCNIPortManager) persistPortsLocked() error {
-	return m.persistPortSliceLocked(m.ListPorts())
+	m.mu.Lock()
+	byHost := make(map[string]api.CNIPortInfo, len(m.pendingRestore)+len(m.ports))
+	for hostIf, p := range m.pendingRestore {
+		byHost[hostIf] = p
+	}
+	for hostIf, p := range m.ports {
+		byHost[hostIf] = p
+	}
+	m.mu.Unlock()
+	snapshot := make([]api.CNIPortInfo, 0, len(byHost))
+	for _, p := range byHost {
+		snapshot = append(snapshot, p)
+	}
+	return m.persistPortSliceLocked(snapshot)
 }
 
 func (m *daemonCNIPortManager) persistPortSliceLocked(snapshot []api.CNIPortInfo) error {
@@ -326,23 +377,88 @@ func (m *daemonCNIPortManager) RestorePersistedPorts(ctx context.Context) error 
 	if err := json.Unmarshal(raw, &file); err != nil {
 		return fmt.Errorf("decode persisted CNI ports %q: %w", m.statePath, err)
 	}
-	existsFn := m.hostLinkExists
-	if existsFn == nil {
-		existsFn = defaultCNIHostLinkExists
+	// #20767/#20768: seed m.pendingRestore with every non-live persisted port
+	// BEFORE entering the restore loop so:
+	//  - a concurrent AttachPort rewriting cni-ports.json merges not-yet-restored
+	//    ports instead of truncating them from disk;
+	//  - a concurrent DetachPort removes the entry from m.pendingRestore so
+	//    restore skips it instead of resurrecting it;
+	//  - a concurrent Close(ctx, false) sets shuttingDown and clears
+	//    m.pendingRestore, causing restore to abort without rewriting disk.
+	m.opMu.Lock()
+	if m.shuttingDown.Load() {
+		m.opMu.Unlock()
+		return nil
 	}
+	m.mu.Lock()
+	if m.pendingRestore == nil {
+		m.pendingRestore = make(map[string]api.CNIPortInfo, len(file.Ports))
+	}
+	for _, p := range file.Ports {
+		if _, live := m.ports[p.HostIf]; !live {
+			m.pendingRestore[p.HostIf] = p
+		}
+	}
+	m.mu.Unlock()
+	m.opMu.Unlock()
+
 	var (
-		errs            []error
-		restored        int
-		pruned          int
-		failedSurviving = make(map[string]api.CNIPortInfo)
+		errs     []error
+		restored int
+		pruned   int
 	)
 	for _, p := range file.Ports {
-		if !existsFn(p) {
+		m.opMu.Lock()
+		if m.shuttingDown.Load() {
+			m.opMu.Unlock()
+			return errors.Join(errs...)
+		}
+		m.mu.Lock()
+		_, stillPending := m.pendingRestore[p.HostIf]
+		_, alreadyLive := m.ports[p.HostIf]
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		if !stillPending || alreadyLive {
+			continue
+		}
+
+		exists, probeErr := m.probeHostLink(p)
+
+		m.opMu.Lock()
+		if m.shuttingDown.Load() {
+			m.opMu.Unlock()
+			return errors.Join(errs...)
+		}
+		m.mu.Lock()
+		_, stillPending = m.pendingRestore[p.HostIf]
+		_, alreadyLive = m.ports[p.HostIf]
+		if !stillPending || alreadyLive {
+			m.mu.Unlock()
+			m.opMu.Unlock()
+			continue
+		}
+		if probeErr != nil {
+			// #20768: an inconclusive host-link probe must NOT prune a surviving
+			// pod from cni-ports.json; keep it in pendingRestore and report a
+			// partial restore failure so a later restart or CHECK can recover it.
+			m.mu.Unlock()
+			m.opMu.Unlock()
+			errs = append(errs, fmt.Errorf("probe CNI host link %s (%s): %w", p.HostIf, p.PodIP, probeErr))
+			slog.Warn("cni: inconclusive host link probe on startup; retaining persisted port for retry",
+				"host_if", p.HostIf, "pod_ip", p.PodIP, "err", probeErr)
+			continue
+		}
+		if !exists {
+			delete(m.pendingRestore, p.HostIf)
+			m.mu.Unlock()
+			m.opMu.Unlock()
 			pruned++
 			slog.Info("cni: pruning vanished persisted pod port on startup",
 				"host_if", p.HostIf, "pod_ip", p.PodIP)
 			continue
 		}
+		m.mu.Unlock()
+
 		req := api.CNIAttachRequest{
 			HostIf:    p.HostIf,
 			Mode:      p.Mode,
@@ -354,26 +470,21 @@ func (m *daemonCNIPortManager) RestorePersistedPorts(ctx context.Context) error 
 		}
 		// Do not rewrite cni-ports.json inside the loop so a mid-restore crash
 		// or transient attach failure never erases surviving pods from disk (#20040).
-		if _, err := m.attachPort(ctx, req, false); err != nil {
-			errs = append(errs, fmt.Errorf("restore CNI port %s (%s): %w", p.HostIf, p.PodIP, err))
-			failedSurviving[p.HostIf] = p
+		// On success attachPortLocked promotes p into m.ports and removes it from
+		// m.pendingRestore; on failure p stays in m.pendingRestore.
+		_, attachErr := m.attachPortLocked(ctx, req, false)
+		m.opMu.Unlock()
+		if attachErr != nil {
+			errs = append(errs, fmt.Errorf("restore CNI port %s (%s): %w", p.HostIf, p.PodIP, attachErr))
 			continue
 		}
 		restored++
 	}
 	m.opMu.Lock()
-	byHost := make(map[string]api.CNIPortInfo, len(failedSurviving)+len(m.ports))
-	for hostIf, p := range failedSurviving {
-		byHost[hostIf] = p
+	var persistErr error
+	if !m.shuttingDown.Load() {
+		persistErr = m.persistPortsLocked()
 	}
-	for _, p := range m.ListPorts() {
-		byHost[p.HostIf] = p
-	}
-	retained := make([]api.CNIPortInfo, 0, len(byHost))
-	for _, p := range byHost {
-		retained = append(retained, p)
-	}
-	persistErr := m.persistPortSliceLocked(retained)
 	m.opMu.Unlock()
 	if persistErr != nil {
 		errs = append(errs, persistErr)
