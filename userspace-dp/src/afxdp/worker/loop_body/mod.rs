@@ -659,15 +659,19 @@ pub(crate) fn worker_loop(
     // `IdleBlock` sleeps/polls and skipped `reuse_clock` passes.
     let mut cached_next_loop_now_ns: Option<u64> = None;
     let mut force_fresh_clock = true;
+    let mut active_phase_sample_ctr: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
         let reuse_clock = !force_fresh_clock
             && !prev_iter_real_work
             && idle_iters > 0
             && (idle_iters & 7) != 0;
+        let mut sample_phase_split = false;
         if !reuse_clock {
             loop_now_ns = cached_next_loop_now_ns
                 .take()
                 .unwrap_or_else(monotonic_nanos);
+            sample_phase_split = (active_phase_sample_ctr & 15) == 0;
+            active_phase_sample_ctr = active_phase_sample_ctr.wrapping_add(1);
         } else {
             cached_next_loop_now_ns = None;
         }
@@ -1359,8 +1363,10 @@ pub(crate) fn worker_loop(
             ) {
                 if !reuse_clock {
                     let tick_end = monotonic_nanos();
-                    wr_counters.record_tick_phases(tick_end.saturating_sub(loop_now_ns), 0, 0);
                     cached_next_loop_now_ns = Some(tick_end);
+                    let pre = tick_end.saturating_sub(loop_now_ns);
+                    if sample_phase_split { wr_counters.record_tick_phases(pre, 0, 0); }
+                    else { wr_counters.record_unsampled_tick(pre); }
                 }
                 force_fresh_clock = true;
                 continue;
@@ -1451,10 +1457,10 @@ pub(crate) fn worker_loop(
         } else {
             poll_start
         };
-        // #18714: per-phase poll-tick timing (active / fresh-clock ticks only;
-        // skipped on idle-spin `reuse_clock` passes). Plain worker-local u64
-        // accumulation; published at the existing ~1 Hz cadence.
-        let tick_t_before_poll = if !reuse_clock { monotonic_nanos() } else { 0 };
+        // #18714: sample intermediate pre/post poll splits 1 in 16 active ticks
+        // to cut vDSO clock_gettime overhead by ~62.5% while preserving
+        // unbiased phase ratios and counting every >=1 ms slow tick.
+        let t_pre = if sample_phase_split { monotonic_nanos() } else { loop_now_ns };
         for _ in 0..num_bindings {
             // #18560: a binding with parked packets runs a held pass first,
             // which takes no injected packet; leave it for the next binding.
@@ -1535,7 +1541,7 @@ pub(crate) fn worker_loop(
         if crate::afxdp::loopback_pair::has_worker_loopback_reinject() {
             did_work = true;
         }
-        let tick_t_after_poll = if !reuse_clock { monotonic_nanos() } else { 0 };
+        let t_poll = if sample_phase_split { monotonic_nanos() } else { 0 };
         prev_iter_real_work = did_real_work;
         // #19032: publish RX-poll progress after the binding sweep runs (even
         // when 0 packets arrived). Any tick that `continue`d before the sweep
@@ -1643,13 +1649,13 @@ pub(crate) fn worker_loop(
                 &mut |s, b, w, d| flush_deltas(forwarding.as_ref(), s, b, w, d),
             ) {
                 if !reuse_clock {
-                    let tick_t_after_post_poll = monotonic_nanos();
-                    wr_counters.record_tick_phases(
-                        tick_t_before_poll.saturating_sub(loop_now_ns),
-                        tick_t_after_poll.saturating_sub(tick_t_before_poll),
-                        tick_t_after_post_poll.saturating_sub(tick_t_after_poll),
-                    );
-                    cached_next_loop_now_ns = Some(tick_t_after_post_poll);
+                    let t_end = monotonic_nanos();
+                    cached_next_loop_now_ns = Some(t_end);
+                    if sample_phase_split {
+                        wr_counters.record_tick_phases(
+                            t_pre.saturating_sub(loop_now_ns), t_poll.saturating_sub(t_pre), t_end.saturating_sub(t_poll),
+                        );
+                    } else { wr_counters.record_unsampled_tick(t_end.saturating_sub(loop_now_ns)); }
                 }
                 force_fresh_clock = true;
                 continue;
@@ -1683,13 +1689,13 @@ pub(crate) fn worker_loop(
             }
             if skip_export_tick {
                 if !reuse_clock {
-                    let tick_t_after_post_poll = monotonic_nanos();
-                    wr_counters.record_tick_phases(
-                        tick_t_before_poll.saturating_sub(loop_now_ns),
-                        tick_t_after_poll.saturating_sub(tick_t_before_poll),
-                        tick_t_after_post_poll.saturating_sub(tick_t_after_poll),
-                    );
-                    cached_next_loop_now_ns = Some(tick_t_after_post_poll);
+                    let t_end = monotonic_nanos();
+                    cached_next_loop_now_ns = Some(t_end);
+                    if sample_phase_split {
+                        wr_counters.record_tick_phases(
+                            t_pre.saturating_sub(loop_now_ns), t_poll.saturating_sub(t_pre), t_end.saturating_sub(t_poll),
+                        );
+                    } else { wr_counters.record_unsampled_tick(t_end.saturating_sub(loop_now_ns)); }
                 }
                 force_fresh_clock = true;
                 continue;
@@ -1868,13 +1874,13 @@ pub(crate) fn worker_loop(
             export_did_work_tick,
         );
         if !reuse_clock {
-            let tick_t_after_post_poll = monotonic_nanos();
-            wr_counters.record_tick_phases(
-                tick_t_before_poll.saturating_sub(loop_now_ns),
-                tick_t_after_poll.saturating_sub(tick_t_before_poll),
-                tick_t_after_post_poll.saturating_sub(tick_t_after_poll),
-            );
-            cached_next_loop_now_ns = Some(tick_t_after_post_poll);
+            let t_end = monotonic_nanos();
+            cached_next_loop_now_ns = Some(t_end);
+            if sample_phase_split {
+                wr_counters.record_tick_phases(
+                    t_pre.saturating_sub(loop_now_ns), t_poll.saturating_sub(t_pre), t_end.saturating_sub(t_poll),
+                );
+            } else { wr_counters.record_unsampled_tick(t_end.saturating_sub(loop_now_ns)); }
         }
         if did_work && !passive_tx_only {
             idle_iters = 0;

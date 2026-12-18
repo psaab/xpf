@@ -444,6 +444,47 @@ impl CounterShard {
     }
 }
 
+/// Cache-line-isolated per-shard directional activity generations bumped ONLY on
+/// cold sibling lifecycle transitions (first packet in a direction on a sibling
+/// handle, or slot retirement with non-zero counts). Cold-path resync probes
+/// check this atomically before acquiring a shard mutex.
+#[repr(C, align(64))]
+struct ShardDirGen {
+    fwd: AtomicU64,
+    rev: AtomicU64,
+}
+
+const _: () = assert!(
+    std::mem::size_of::<ShardDirGen>() == 64 && std::mem::align_of::<ShardDirGen>() == 64
+);
+
+impl ShardDirGen {
+    fn new() -> Self {
+        Self {
+            fwd: AtomicU64::new(0),
+            rev: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn load(&self, is_reverse: bool) -> u64 {
+        if is_reverse {
+            self.rev.load(Ordering::Acquire)
+        } else {
+            self.fwd.load(Ordering::Acquire)
+        }
+    }
+
+    #[inline]
+    fn bump(&self, is_reverse: bool) {
+        if is_reverse {
+            self.rev.fetch_add(1, Ordering::Release);
+        } else {
+            self.fwd.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 /// Node-wide sharded registry connecting sibling workers' single-writer atomic
 /// counter slots to the authoring worker's session close harvest.
 ///
@@ -455,6 +496,9 @@ impl CounterShard {
 pub(crate) struct SessionCounterRegistry {
     active_count: AtomicUsize,
     shards: Box<[Mutex<CounterShard>; COUNTER_SHARD_COUNT]>,
+    shard_dir_gen: Box<[ShardDirGen; COUNTER_SHARD_COUNT]>,
+    #[cfg(test)]
+    sibling_packet_probes: AtomicU64,
 }
 
 impl Default for SessionCounterRegistry {
@@ -462,6 +506,9 @@ impl Default for SessionCounterRegistry {
         Self {
             active_count: AtomicUsize::new(0),
             shards: Box::new(std::array::from_fn(|_| Mutex::new(CounterShard::default()))),
+            shard_dir_gen: Box::new(std::array::from_fn(|_| ShardDirGen::new())),
+            #[cfg(test)]
+            sibling_packet_probes: AtomicU64::new(0),
         }
     }
 }
@@ -477,6 +524,35 @@ impl SessionCounterRegistry {
     #[inline]
     pub(crate) fn has_any(&self) -> bool {
         self.active_count.load(Ordering::Acquire) != 0
+    }
+
+    /// Lock-free `Acquire` read of the per-shard directional generation for
+    /// `session_id`'s shard. Pairs with `note_dir_first_packet`'s `Release`
+    /// increment so a worker that observed zero sibling packets in `is_reverse`
+    /// skips shard mutex acquisition until another worker actually serves its
+    /// first packet (or retires non-zero counts) in that direction.
+    #[inline]
+    pub(crate) fn dir_generation(&self, session_id: u64, is_reverse: bool) -> u64 {
+        if session_id == 0 {
+            return 0;
+        }
+        self.shard_dir_gen[shard_index(session_id)].load(is_reverse)
+    }
+
+    /// Cold-path `Release` bump invoked ONCE per sibling handle per direction
+    /// (on packet #1 of that direction after `store_slot` / `register_slot`
+    /// commits, or on `retire_slot` with non-zero directional counts).
+    #[inline]
+    pub(crate) fn note_dir_first_packet(&self, session_id: u64, is_reverse: bool) {
+        if session_id == 0 {
+            return;
+        }
+        self.shard_dir_gen[shard_index(session_id)].bump(is_reverse);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sibling_packet_probes(&self) -> u64 {
+        self.sibling_packet_probes.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -639,6 +715,13 @@ impl SessionCounterRegistry {
             }
             _ => {}
         }
+        drop(shard);
+        if final_snapshot.counters.fwd_packets > 0 {
+            self.note_dir_first_packet(session_id, false);
+        }
+        if final_snapshot.counters.rev_packets > 0 {
+            self.note_dir_first_packet(session_id, true);
+        }
     }
 
     /// Detach a worker's live slot WITHOUT folding it into `retired`.
@@ -790,6 +873,8 @@ impl SessionCounterRegistry {
             forward_key: forward_key.clone(),
             session_id,
         };
+        #[cfg(test)]
+        self.sibling_packet_probes.fetch_add(1, Ordering::Relaxed);
         let shard = self.shards[shard_index(session_id)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -872,6 +957,8 @@ impl SessionCounterRegistry {
             forward_key: forward_key.clone(),
             session_id,
         };
+        #[cfg(test)]
+        self.sibling_packet_probes.fetch_add(1, Ordering::Relaxed);
         let shard = self.shards[shard_index(session_id)]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -922,5 +1009,13 @@ pub(crate) fn worker_counter_slot_layout_for_test() -> (usize, usize) {
     (
         std::mem::size_of::<WorkerCounterSlot>(),
         std::mem::align_of::<WorkerCounterSlot>(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn shard_dir_gen_layout_for_test() -> (usize, usize) {
+    (
+        std::mem::size_of::<ShardDirGen>(),
+        std::mem::align_of::<ShardDirGen>(),
     )
 }

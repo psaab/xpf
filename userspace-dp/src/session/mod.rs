@@ -3342,6 +3342,19 @@ pub(crate) struct SessionTable {
     /// direction authorizes at most one resync in that same direction and
     /// immediately re-arms fail-closed jump protection.
     last_resync_sibling_packets: HashMap<(SessionKey, bool), (u64, u64), HotPathSeededState>,
+    /// Per-`(forward_key, is_reverse)` negative-probe cache
+    /// `(session_id, shard_dir_gen, failed_at_ns, zero_sibling_pkts)` guarding
+    /// `try_resync_stale_tcp_seq_for_handle` against repeated shard-mutex probes
+    /// under blind out-of-window sequence floods.
+    last_resync_negative_probe:
+        HashMap<(SessionKey, bool), (u64, u64, u64, bool), HotPathSeededState>,
+    /// Handle-indexed negative-probe sidecar `(session_id, observed_dir_gen)`
+    /// populated when a resync probe observes zero sibling packets in this
+    /// entry's direction. Checked BEFORE cloning `SessionKey`, computing
+    /// `reverse_session_key`, or touching `last_resync_negative_probe` or any
+    /// shard mutex; cleared on insert, remove, refresh reindex, demotion,
+    /// registry swap, and resync. Keeps `SessionEntry` at 648 B (#18722).
+    resync_neg_gen_by_handle: Vec<(u64, u64)>,
     /// #9856: terminal-removal harvests awaiting export (`remove_entry`
     /// with `RemovalKind::Terminal`). Drained every tick by the worker
     /// loop (`take_tombstones_into`) — pushed when a window is open,
@@ -3615,7 +3628,9 @@ impl SessionTable {
             promote_fence_shared_reads: 0,
             #[cfg(test)]
             tcp_seq_stale_resyncs: 0,
-            last_resync_sibling_packets: HashMap::with_hasher(state),
+            last_resync_sibling_packets: HashMap::with_hasher(state.clone()),
+            last_resync_negative_probe: HashMap::with_hasher(state),
+            resync_neg_gen_by_handle: Vec::new(),
             // #4915: monotonic session-id counter starts at 1 (0 = "unknown"
             // sentinel on the wire); the node/worker namespace defaults to 0
             // until `set_session_id_namespace` is called at worker setup.
@@ -3843,6 +3858,8 @@ impl SessionTable {
         registry: std::sync::Arc<SessionCounterRegistry>,
     ) {
         self.detach_all_sibling_counter_slots();
+        self.resync_neg_gen_by_handle.clear();
+        self.last_resync_negative_probe.clear();
         self.shared_counters = Some(registry);
     }
 
@@ -3918,8 +3935,22 @@ impl SessionTable {
         is_reverse: bool,
         session_id: u64,
     ) {
+        let fwd_key = if is_reverse {
+            self.entry_by_key_quiet(key)
+                .map(|e| reverse_session_key(key, e.decision.nat))
+        } else {
+            Some(key.clone())
+        };
         if let Some(handle) = self.handle_for_key(key) {
             self.clear_sibling_counter_slot_for_handle(handle as usize, false);
+            self.clear_resync_neg_gen(handle as usize);
+        }
+        if let Some(fwd) = fwd_key {
+            self.last_resync_negative_probe.remove(&(fwd.clone(), false));
+            self.last_resync_negative_probe.remove(&(fwd.clone(), true));
+            self.last_resync_sibling_packets
+                .remove(&(fwd.clone(), false));
+            self.last_resync_sibling_packets.remove(&(fwd, true));
         }
         if !is_reverse
             && session_id != 0
@@ -3941,6 +3972,11 @@ impl SessionTable {
             return;
         }
         if let Some(Some(slot)) = self.sibling_counter_slots.get_mut(handle) {
+            let first_in_dir = if is_reverse {
+                slot.local_counters.rev_packets == 0
+            } else {
+                slot.local_counters.fwd_packets == 0
+            };
             slot.local_counters.account(is_reverse, len);
             slot.local_tcp_flags |= tcp_flags;
             self.worker_counter_pages.store_slot(
@@ -3950,6 +3986,12 @@ impl SessionTable {
                 &slot.local_counters,
                 slot.local_tcp_flags,
             );
+            if first_in_dir {
+                let sid = slot.session_id;
+                if let Some(registry) = self.shared_counters.as_ref() {
+                    registry.note_dir_first_packet(sid, is_reverse);
+                }
+            }
             return;
         }
         self.attach_and_note_sibling_packet_cold(handle, is_reverse, len, tcp_flags);
@@ -4006,6 +4048,7 @@ impl SessionTable {
             page,
             slot_offset,
         );
+        registry.note_dir_first_packet(session_id, is_reverse);
         if handle >= self.sibling_counter_slots.len() {
             self.sibling_counter_slots.resize_with(handle + 1, || None);
         }
@@ -5461,6 +5504,7 @@ impl SessionTable {
             *slot = None;
         }
         self.clear_progress_refused_epoch(raw);
+        self.clear_resync_neg_gen(raw);
         self.bump_handshake_evidence_epoch();
         raw
     }
@@ -5487,6 +5531,21 @@ impl SessionTable {
     fn clear_progress_refused_epoch(&mut self, handle: usize) {
         if let Some(slot) = self.progress_refused_epochs.get_mut(handle) {
             *slot = 0;
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_resync_neg_gen(&mut self, handle: usize, session_id: u64, dir_gen: u64) {
+        if handle >= self.resync_neg_gen_by_handle.len() {
+            self.resync_neg_gen_by_handle.resize(handle + 1, (0, 0));
+        }
+        self.resync_neg_gen_by_handle[handle] = (session_id, dir_gen);
+    }
+
+    #[inline]
+    pub(super) fn clear_resync_neg_gen(&mut self, handle: usize) {
+        if let Some(slot) = self.resync_neg_gen_by_handle.get_mut(handle) {
+            *slot = (0, 0);
         }
     }
 
@@ -7140,7 +7199,7 @@ impl SessionTable {
         // this same direction. Zero cost on in-window cache hits.
         if tcp_seq_resync_candidate
             && let Some(hit_seq) = tcp_seq
-            && self.try_resync_stale_tcp_seq_for_handle(probed_handle)
+            && self.try_resync_stale_tcp_seq_for_handle(probed_handle, now_ns)
             && let Some(record) = self.entries.get_mut(probed_handle)
         {
             tcp_seq_applied = record.entry.note_tcp_seq_cache_hit(
@@ -9016,6 +9075,18 @@ impl SessionTable {
                 && (old_is_reverse || old_origin.is_peer_synced());
             self.clear_sibling_counter_slot_for_handle(handle as usize, retire_old);
         }
+        if reply_alias_reindex {
+            let old_fwd = if old_is_reverse {
+                reverse_session_key(key, old_nat)
+            } else {
+                key.clone()
+            };
+            self.last_resync_negative_probe
+                .remove(&(old_fwd.clone(), old_is_reverse));
+            self.last_resync_sibling_packets
+                .remove(&(old_fwd, old_is_reverse));
+            self.clear_resync_neg_gen(handle as usize);
+        }
 
         // Common identity rewrite (#17083): both callers replace the
         // decision and metadata, clear the source-NAT revalidation, keep
@@ -10377,11 +10448,16 @@ impl SessionTable {
                 .remove(&(stamp_key.clone(), false));
             self.last_resync_sibling_packets
                 .remove(&(stamp_key.clone(), true));
+            self.last_resync_negative_probe
+                .remove(&(stamp_key.clone(), false));
+            self.last_resync_negative_probe
+                .remove(&(stamp_key.clone(), true));
         } else if let Some(entry) = self.entry_by_key_quiet(key)
             && entry.metadata.is_reverse
         {
             let fwd = reverse_session_key(key, entry.decision.nat);
-            self.last_resync_sibling_packets.remove(&(fwd, true));
+            self.last_resync_sibling_packets.remove(&(fwd.clone(), true));
+            self.last_resync_negative_probe.remove(&(fwd, true));
         } else if self.entry_by_key_quiet(key).is_none() {
             self.node_served_stamps.remove(key);
             self.ct_slice_emit_marks.remove(key);
@@ -10389,6 +10465,10 @@ impl SessionTable {
             self.last_resync_sibling_packets
                 .remove(&(key.clone(), false));
             self.last_resync_sibling_packets
+                .remove(&(key.clone(), true));
+            self.last_resync_negative_probe
+                .remove(&(key.clone(), false));
+            self.last_resync_negative_probe
                 .remove(&(key.clone(), true));
         }
         // The pressure-shed index contains only forward opening entries.
@@ -10439,6 +10519,7 @@ impl SessionTable {
         // &mut self (cleanup helpers) without conflict.
         let _ = record;
         self.clear_progress_refused_epoch(handle as usize);
+        self.clear_resync_neg_gen(handle as usize);
         // Clean every handle-valued internal index. The bare-tuple bucket
         // removes this exact handle; the remaining removals are value-guarded
         // so a stale handle cannot erase a reused slot's index entry.

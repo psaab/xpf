@@ -512,3 +512,21 @@ fn worker_loop_wires_record_tick_phases_and_cached_clock_across_exits_18714() {
         "#18714: every IdleBlock branch ({idle_block_arms}) must clear cached_next_loop_now_ns (cleared {idle_block_clears})"
     );
 }
+
+#[test]
+fn record_unsampled_tick_counts_slow_ticks_without_biasing_phase_counters() {
+    let mut c = WorkerRuntimeCounters::default();
+    c.record_unsampled_tick(999_999);
+    assert_eq!(c.tick_slow_1ms_total, 0);
+    assert_eq!(c.tick_poll_ns, 0);
+    assert_eq!(c.tick_poll_max_ns, 0);
+
+    c.record_unsampled_tick(5_000_000);
+    assert_eq!(c.tick_slow_1ms_total, 1);
+    assert_eq!(c.tick_pre_poll_ns, 0);
+    assert_eq!(c.tick_poll_ns, 0);
+    assert_eq!(c.tick_post_poll_ns, 0);
+    assert_eq!(c.tick_pre_poll_max_ns, 0);
+    assert_eq!(c.tick_poll_max_ns, 0);
+    assert_eq!(c.tick_post_poll_max_ns, 0);
+}

@@ -359,7 +359,7 @@ impl SessionTable {
         if !seq_applied
             && !is_syn
             && let Some(h) = self.handle_for_key(&canonical_key)
-            && self.try_resync_stale_tcp_seq_for_handle(h as usize)
+            && self.try_resync_stale_tcp_seq_for_handle(h as usize, 0)
         {
             let refreshed_peer_bounds = if companion_key != canonical_key {
                 self.entry_by_key_quiet(&companion_key)

@@ -247,6 +247,16 @@ impl WorkerRuntimeCounters {
             self.tick_slow_1ms_total = self.tick_slow_1ms_total.wrapping_add(1);
         }
     }
+
+    /// Record an unsampled active tick's total wall duration without biasing
+    /// sampled per-phase sums or phase high-water marks (`tick_poll_ns` /
+    /// `tick_poll_max_ns`), while still capturing every `>= 1 ms` slow tick.
+    #[inline]
+    pub(crate) fn record_unsampled_tick(&mut self, total_ns: u64) {
+        if total_ns >= WORKER_SLOW_TICK_THRESHOLD_NS {
+            self.tick_slow_1ms_total = self.tick_slow_1ms_total.wrapping_add(1);
+        }
+    }
 }
 
 /// 60 s rolling window. Sized to comfortably cover typical Prometheus

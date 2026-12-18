@@ -690,7 +690,7 @@ impl SessionTable {
             None
         };
         let prev_dpi_app_id = self
-            .entry_by_key(&key)
+            .entry_by_key_quiet(&key)
             .map(|e| self.dpi_app_id_for_session_id(e.session_id))
             .unwrap_or(0);
         let previous = self.remove_entry_with_handle_and_counter_disposition(

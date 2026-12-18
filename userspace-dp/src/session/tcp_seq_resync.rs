@@ -17,6 +17,13 @@
 
 use super::*;
 
+/// Cooldown (2 ms) between repeated shard-mutex resync probes for a flow that
+/// already resynced once (`current_sibling_pkts > 0`) when the shard's
+/// directional generation has not changed. Zero-packet negative probes skip the
+/// shard mutex unconditionally via `resync_neg_gen_by_handle` until
+/// `shard_dir_gen` advances.
+const TCP_SEQ_RESYNC_NEG_COOLDOWN_NS: u64 = 2_000_000;
+
 impl SessionTable {
     /// Observable test counter of cold-path stale TCP tracker resyncs (#20075).
     #[cfg(test)]
@@ -81,7 +88,17 @@ impl SessionTable {
     /// companion ALSO has independent directional sibling advance — re-anchor
     /// the companion as well so stale `peer_bounds` cannot lock out the
     /// returning flow.
-    pub(super) fn try_resync_stale_tcp_seq_for_handle(&mut self, handle: usize) -> bool {
+    pub(super) fn try_resync_stale_tcp_seq_for_handle(
+        &mut self,
+        handle: usize,
+        now_ns: u64,
+    ) -> bool {
+        let Some(registry) = self.shared_counters.as_ref() else {
+            return false;
+        };
+        if !registry.has_any() {
+            return false;
+        }
         let Some(record) = self.entries.get(handle) else {
             return false;
         };
@@ -95,6 +112,15 @@ impl SessionTable {
         }
         let session_id = entry.session_id;
         let is_reverse = entry.metadata.is_reverse;
+        // Sample the lock-free per-shard directional generation BEFORE probing
+        // the shard mutex (`Acquire` pairs with sibling `Release` bumps on
+        // first packet / retirement). Check the handle-indexed sidecar FIRST:
+        // zero `SessionKey` clone, zero `reverse_session_key`, zero HashMap
+        // lookup, zero shard `Mutex::lock()` on steady-state split-RSS flows.
+        let cur_gen = registry.dir_generation(session_id, is_reverse);
+        if self.resync_neg_gen_by_handle.get(handle) == Some(&(session_id, cur_gen)) {
+            return false;
+        }
         let record_key = record.key.clone();
         let nat = entry.decision.nat;
         let forward_key = if is_reverse {
@@ -102,9 +128,23 @@ impl SessionTable {
         } else {
             record_key.clone()
         };
-        let Some(registry) = self.shared_counters.as_ref() else {
-            return false;
-        };
+        let dir_key = (forward_key.clone(), is_reverse);
+        if let Some(&(stored_sid, stored_gen, failed_at_ns, zero_pkts)) =
+            self.last_resync_negative_probe.get(&dir_key)
+            && stored_sid == session_id
+            && stored_gen == cur_gen
+        {
+            if zero_pkts {
+                self.set_resync_neg_gen(handle, session_id, cur_gen);
+                return false;
+            }
+            if now_ns != 0
+                && failed_at_ns != 0
+                && now_ns.saturating_sub(failed_at_ns) < TCP_SEQ_RESYNC_NEG_COOLDOWN_NS
+            {
+                return false;
+            }
+        }
         let current_sibling_pkts = registry.sibling_packet_total_excluding(
             &forward_key,
             session_id,
@@ -113,6 +153,27 @@ impl SessionTable {
         );
         let prev = self.directional_resync_watermark(&forward_key, is_reverse, session_id);
         if current_sibling_pkts <= prev {
+            if current_sibling_pkts == 0 {
+                self.set_resync_neg_gen(handle, session_id, cur_gen);
+            }
+            let effective_failed_at_ns = if now_ns != 0 {
+                now_ns
+            } else {
+                self.last_resync_negative_probe
+                    .get(&dir_key)
+                    .filter(|(stored_sid, _, _, _)| *stored_sid == session_id)
+                    .map(|(_, _, prev_ts, _)| *prev_ts)
+                    .unwrap_or(0)
+            };
+            self.last_resync_negative_probe.insert(
+                dir_key,
+                (
+                    session_id,
+                    cur_gen,
+                    effective_failed_at_ns,
+                    current_sibling_pkts == 0,
+                ),
+            );
             return false;
         }
         // Check whether the opposite direction ALSO saw independent sibling
@@ -140,14 +201,15 @@ impl SessionTable {
             None
         };
 
-        self.last_resync_sibling_packets.insert(
-            (forward_key.clone(), is_reverse),
-            (session_id, current_sibling_pkts),
-        );
+        self.clear_resync_neg_gen(handle);
+        self.last_resync_negative_probe.remove(&dir_key);
+        self.last_resync_sibling_packets
+            .insert(dir_key, (session_id, current_sibling_pkts));
         if let Some(record) = self.entries.get_mut(handle) {
             record.entry.reset_tcp_seq_for_resync();
         }
         if let Some(comp_wm) = companion_resync_wm {
+            let comp_handle = self.handle_for_key(&companion_key).map(|h| h as usize);
             let mut reset_comp = false;
             if let Some(companion) = self.entry_by_key_mut_quiet(&companion_key)
                 && companion.session_id == session_id
@@ -156,8 +218,13 @@ impl SessionTable {
                 reset_comp = true;
             }
             if reset_comp {
+                if let Some(ch) = comp_handle {
+                    self.clear_resync_neg_gen(ch);
+                }
+                let comp_dir_key = (forward_key, !is_reverse);
+                self.last_resync_negative_probe.remove(&comp_dir_key);
                 self.last_resync_sibling_packets
-                    .insert((forward_key, !is_reverse), (session_id, comp_wm));
+                    .insert(comp_dir_key, (session_id, comp_wm));
             }
         }
         #[cfg(test)]

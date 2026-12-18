@@ -787,3 +787,508 @@ fn split_rss_reverse_traffic_never_authorizes_forward_resync_and_bidirectional_r
         "#20075: reverse FIN after reverse re-anchor must validate as Valid"
     );
 }
+
+#[test]
+fn cache_hit_ack_jump_never_triggers_sibling_resync_probe() {
+    let counters = Arc::new(SessionCounterRegistry::default());
+    let mut worker_a = SessionTable::new();
+    let mut worker_b = SessionTable::new();
+    worker_a.set_session_id_namespace(0, 1);
+    worker_b.set_session_id_namespace(1, 1);
+    worker_a.set_shared_counter_registry(Arc::clone(&counters));
+    worker_b.set_shared_counter_registry(Arc::clone(&counters));
+
+    let t0 = 10 * SEC;
+    let mut fwd = key_v4();
+    fwd.protocol = PROTO_TCP;
+    fwd.src_port = 54_100;
+    fwd.dst_port = 443;
+
+    // Install an unrelated active sibling session on worker_b so
+    // `registry.has_any()` is true (matching multi-worker production nodes).
+    let mut other = key_v4();
+    other.protocol = PROTO_TCP;
+    other.src_port = 54_101;
+    other.dst_port = 443;
+    worker_b.upsert_synced_import(
+        SessionInstall {
+            key: other.clone(),
+            decision: decision(),
+            metadata: metadata(),
+            source_nat_static: None,
+            origin: SessionOrigin::SharedPromote,
+            now_ns: t0,
+            protocol: PROTO_TCP,
+            tcp_flags: TCP_ACK,
+            generation: 1,
+            session_id: 99_999,
+            tcp_close_class: 0,
+            tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+            persistent_lease_hold: None,
+            fwd_packets: 1,
+            rev_packets: 0,
+        },
+        true,
+        0,
+        None,
+    );
+    let _ = worker_b.account_packet_at(&other, 1_400, 0, TCP_ACK, t0 + 1);
+    assert!(counters.has_any());
+
+    assert!(worker_a.install_with_protocol_with_origin(
+        fwd.clone(),
+        decision(),
+        metadata(),
+        SessionOrigin::ForwardFlow,
+        t0,
+        PROTO_TCP,
+        TCP_SYN,
+    ));
+    let sid = worker_a.session_id_for(&fwd);
+    let rev = reverse_session_key(&fwd, NatDecision::default());
+    let mut rev_meta = metadata();
+    rev_meta.is_reverse = true;
+    worker_a.upsert_synced_import(
+        SessionInstall {
+            key: rev.clone(),
+            decision: decision(),
+            metadata: rev_meta.clone(),
+            source_nat_static: None,
+            origin: SessionOrigin::ReverseFlow,
+            now_ns: t0,
+            protocol: PROTO_TCP,
+            tcp_flags: TCP_SYN,
+            generation: 1,
+            session_id: sid,
+            tcp_close_class: 0,
+            tcp_handshake_state: TcpHandshakeState::Opening.to_wire(),
+            persistent_lease_hold: None,
+            fwd_packets: 0,
+            rev_packets: 0,
+        },
+        true,
+        0,
+        None,
+    );
+    worker_a.seed_tcp_isn(&fwd, 999, 0, TCP_SYN);
+    assert!(worker_a
+        .lookup_with_origin_with_ack(&rev, t0 + 1_000, TCP_SYN | TCP_ACK, 0, Some(1_000))
+        .is_some());
+    worker_a.note_tcp_seq_scaled(&rev, 4_999, 1_000, 65_535, None, 0, TCP_SYN | TCP_ACK, 65_535);
+    assert!(worker_a
+        .lookup_with_origin_with_ack(&fwd, t0 + 2_000, TCP_ACK, 0, Some(5_000))
+        .is_some());
+    // Anchor both halves (`!tcp_ws_negotiated`, `max_jump == 131_070`).
+    worker_a.note_tcp_seq_scaled(&fwd, 1_000, 5_000, 65_535, None, 1_000, TCP_ACK, 65_535);
+    worker_a.note_tcp_seq_scaled(&rev, 5_000, 2_000, 65_535, None, 0, TCP_ACK, 65_535);
+    assert!(!worker_a.entry_by_key(&rev).expect("rev").tcp_ws_negotiated);
+    assert_eq!(counters.sibling_packet_probes(), 0);
+
+    // (a) Split-RSS steady-state bare-ACK >128 KiB jump on an un-bounced flow:
+    //     1,000 consecutive flow-cache hits must trigger AT MOST 1 initial cold
+    //     probe and ZERO subsequent shard-mutex probes via `resync_neg_gen_by_handle`,
+    //     while never freezing `rev.tcp_rcv_nxt`.
+    let far_ack_1 = 2_000u32.wrapping_add(300_000);
+    let mut rev_seq = 5_000u32;
+    for i in 0..1_000u64 {
+        let mut ack_prov = || Some(far_ack_1);
+        let mut ack_cache = None;
+        let mut wire_canon = None;
+        let verdict = worker_a.probe_hit_inner(
+            &rev,
+            PROBE_ANY_INCARNATION,
+            t0 + SEC + i * 1_000,
+            64,
+            TCP_ACK,
+            0,
+            0,
+            false,
+            &mut ack_prov,
+            &mut ack_cache,
+            false,
+            Some(TcpHitSeq {
+                seq: rev_seq,
+                ack: far_ack_1,
+                window: 65_535,
+                max_window: 65_535,
+            }),
+            &mut wire_canon,
+            None,
+        );
+        assert!(matches!(verdict, ProbeHitVerdict::Live));
+    }
+    assert_eq!(
+        counters.sibling_packet_probes(),
+        1,
+        "steady-state split-RSS >128 KiB ACK jumps must trigger at most 1 cold probe and 0 mutex probes across 1000 packets"
+    );
+    assert_eq!(worker_a.tcp_seq_stale_resyncs(), 0);
+
+    // (b) Genuine bare-ACK cross-worker bounce (#20075): Worker B now serves
+    //     reverse packets for this same incarnation (bumping `ShardDirGen` for
+    //     `rev`). When the bare ACK returns to Worker A carrying an advanced ACK
+    //     watermark, `probe_hit_inner` MUST resync `rev.tcp_ack_high` immediately
+    //     so a subsequent forward RST validates as `SeqVerdict::Valid`!
+    worker_b.upsert_synced_import(
+        SessionInstall {
+            key: rev.clone(),
+            decision: decision(),
+            metadata: rev_meta,
+            source_nat_static: None,
+            origin: SessionOrigin::SharedPromote,
+            now_ns: t0 + 2 * SEC,
+            protocol: PROTO_TCP,
+            tcp_flags: TCP_ACK,
+            generation: 1,
+            session_id: sid,
+            tcp_close_class: 0,
+            tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+            persistent_lease_hold: None,
+            fwd_packets: 0,
+            rev_packets: 1,
+        },
+        true,
+        0,
+        None,
+    );
+    let _ = worker_b.account_packet_at(&rev, 64, 0, TCP_ACK, t0 + 2 * SEC);
+
+    // Advance `fwd.tcp_rcv_nxt` to `far_ack_2` (modeling the client uploading
+    // 10 MiB through Worker A while server ACKs ran on Worker B). Before the
+    // returning bare-ACK resyncs `rev.tcp_ack_high`, an RST at `far_ack_2` is
+    // rejected as `Invalid`; once `probe_hit_inner` resyncs `rev.tcp_ack_high`,
+    // the exact same RST validates as `SeqVerdict::Valid`!
+    let far_ack_2 = 2_000u32.wrapping_add(10 * 1024 * 1024);
+    worker_a
+        .entry_by_key_mut(&fwd)
+        .expect("fwd")
+        .tcp_rcv_nxt = far_ack_2;
+    assert_eq!(
+        worker_a.tcp_closing_seq_verdict(&fwd, far_ack_2, TCP_RST),
+        SeqVerdict::Invalid,
+        "precondition: stale rev.tcp_ack_high rejects RST at far_ack_2 before bare-ACK resync"
+    );
+
+    let mut ack_prov = || Some(far_ack_2);
+    let mut ack_cache = None;
+    let mut wire_canon = None;
+    let verdict = worker_a.probe_hit_inner(
+        &rev,
+        PROBE_ANY_INCARNATION,
+        t0 + 2 * SEC,
+        64,
+        TCP_ACK,
+        0,
+        0,
+        false,
+        &mut ack_prov,
+        &mut ack_cache,
+        false,
+        Some(TcpHitSeq {
+            seq: rev_seq,
+            ack: far_ack_2,
+            window: 65_535,
+            max_window: 65_535,
+        }),
+        &mut wire_canon,
+        None,
+    );
+    assert!(matches!(verdict, ProbeHitVerdict::Live));
+    assert_eq!(
+        worker_a.tcp_seq_stale_resyncs(),
+        1,
+        "#20075: genuine bare-ACK cross-worker bounce must resync rev.tcp_ack_high"
+    );
+    assert_eq!(
+        worker_a.entry_by_key(&rev).expect("rev").tcp_ack_high,
+        far_ack_2
+    );
+    assert_eq!(
+        worker_a.tcp_closing_seq_verdict(&fwd, far_ack_2, TCP_RST),
+        SeqVerdict::Valid,
+        "#20075: RST at post-bounce rev.tcp_ack_high must validate as Valid"
+    );
+    rev_seq = rev_seq.wrapping_add(1);
+    let _ = rev_seq;
+}
+
+#[test]
+fn blind_seq_flood_skips_mutex_via_shard_dir_gen_and_cooldown() {
+    assert_eq!(
+        sibling_counters::shard_dir_gen_layout_for_test(),
+        (64, 64),
+        "ShardDirGen must occupy exactly one 64-byte cache line"
+    );
+
+    let counters = Arc::new(SessionCounterRegistry::default());
+    let mut worker_a = SessionTable::new();
+    let mut worker_b = SessionTable::new();
+    worker_a.set_session_id_namespace(0, 1);
+    worker_b.set_session_id_namespace(1, 1);
+    worker_a.set_shared_counter_registry(Arc::clone(&counters));
+    worker_b.set_shared_counter_registry(Arc::clone(&counters));
+
+    let t0 = 10 * SEC;
+    let mut fwd = key_v4();
+    fwd.protocol = PROTO_TCP;
+    fwd.src_port = 54_200;
+    fwd.dst_port = 443;
+    let rev = reverse_session_key(&fwd, NatDecision::default());
+
+    assert!(worker_a.install_with_protocol_with_origin(
+        fwd.clone(),
+        decision(),
+        metadata(),
+        SessionOrigin::ForwardFlow,
+        t0,
+        PROTO_TCP,
+        TCP_ACK,
+    ));
+    let sid = worker_a.session_id_for(&fwd);
+    worker_a.note_tcp_seq_scaled(&fwd, 1_000, 5_000, 65_535, None, 1_000, TCP_ACK, 65_535);
+
+    // Worker B holds only reverse (split-RSS), so registry.has_any() is true
+    // and rev_packets > 0 while fwd_packets == 0.
+    let mut rev_meta = metadata();
+    rev_meta.is_reverse = true;
+    worker_b.upsert_synced_import(
+        SessionInstall {
+            key: rev.clone(),
+            decision: decision(),
+            metadata: rev_meta,
+            source_nat_static: None,
+            origin: SessionOrigin::SharedPromote,
+            now_ns: t0 + SEC,
+            protocol: PROTO_TCP,
+            tcp_flags: TCP_ACK,
+            generation: 1,
+            session_id: sid,
+            tcp_close_class: 0,
+            tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+            persistent_lease_hold: None,
+            fwd_packets: 0,
+            rev_packets: 1,
+        },
+        true,
+        0,
+        None,
+    );
+    let _ = worker_b.account_packet_at(&rev, 1_400, 0, TCP_ACK, t0 + 2 * SEC);
+
+    // 1. 50 blind out-of-window forward packets must acquire the shard mutex at most ONCE.
+    let far_seq_1 = 1_000u32.wrapping_add(200 * 1024 * 1024);
+    let t_flood = t0 + 3 * SEC;
+    for i in 0..50u64 {
+        let mut ack_prov = || Some(5_000u32);
+        let mut ack_cache = None;
+        let mut wire_canon = None;
+        let _ = worker_a.probe_hit_inner(
+            &fwd,
+            PROBE_ANY_INCARNATION,
+            t_flood + i * 1_000,
+            1_040,
+            TCP_ACK,
+            1_000,
+            0,
+            false,
+            &mut ack_prov,
+            &mut ack_cache,
+            false,
+            Some(TcpHitSeq {
+                seq: far_seq_1,
+                ack: 5_000,
+                window: 65_535,
+                max_window: 65_535,
+            }),
+            &mut wire_canon,
+            None,
+        );
+    }
+    assert_eq!(
+        counters.sibling_packet_probes(),
+        1,
+        "blind out-of-window flood must skip shard mutex after first zero-packet probe"
+    );
+    assert_eq!(worker_a.tcp_seq_stale_resyncs(), 0);
+
+    // 2. Worker B serves forward packet #1 -> `dir_generation(sid, false)`
+    //    advances on packet #1 and stays strictly unchanged on packets #2..20
+    //    (zero steady-state atomic traffic). Worker A resyncs IMMEDIATELY even
+    //    at the exact same timestamp (zero false-negative cooldown!).
+    let gen_before_fwd = counters.dir_generation(sid, false);
+    worker_b.upsert_synced_import(
+        SessionInstall {
+            key: fwd.clone(),
+            decision: decision(),
+            metadata: metadata(),
+            source_nat_static: None,
+            origin: SessionOrigin::SharedPromote,
+            now_ns: t_flood,
+            protocol: PROTO_TCP,
+            tcp_flags: TCP_ACK,
+            generation: 1,
+            session_id: sid,
+            tcp_close_class: 0,
+            tcp_handshake_state: TcpHandshakeState::Established.to_wire(),
+            persistent_lease_hold: None,
+            fwd_packets: 1,
+            rev_packets: 0,
+        },
+        true,
+        0,
+        None,
+    );
+    let _ = worker_b.account_packet_at(&fwd, 1_400, 0, TCP_ACK, t_flood);
+    let gen_after_p1 = counters.dir_generation(sid, false);
+    assert_eq!(
+        gen_after_p1,
+        gen_before_fwd + 1,
+        "ShardDirGen must advance exactly once on sibling packet #1"
+    );
+    for i in 2..=20u64 {
+        let _ = worker_b.account_packet_at(&fwd, 1_400, 0, TCP_ACK, t_flood + i);
+    }
+    assert_eq!(
+        counters.dir_generation(sid, false),
+        gen_after_p1,
+        "ShardDirGen must stay strictly unchanged on steady-state sibling packets #2..N"
+    );
+
+    let mut ack_prov = || Some(5_000u32);
+    let mut ack_cache = None;
+    let mut wire_canon = None;
+    let verdict = worker_a.probe_hit_inner(
+        &fwd,
+        PROBE_ANY_INCARNATION,
+        t_flood,
+        1_040,
+        TCP_ACK,
+        1_000,
+        0,
+        false,
+        &mut ack_prov,
+        &mut ack_cache,
+        false,
+        Some(TcpHitSeq {
+            seq: far_seq_1,
+            ack: 5_000,
+            window: 65_535,
+            max_window: 65_535,
+        }),
+        &mut wire_canon,
+        None,
+    );
+    assert!(matches!(verdict, ProbeHitVerdict::Live));
+    assert_eq!(
+        worker_a.tcp_seq_stale_resyncs(),
+        1,
+        "sibling first forward packet must immediately invalidate zero-packet negative cache"
+    );
+
+    // 3. After resync (prev > 0), a second blind flood within <2 ms is throttled
+    //    by the 2 ms negative-probe cooldown to a single shard mutex probe; a
+    //    slow-path `now_ns == 0` call preserves the non-zero `failed_at_ns`.
+    let probes_before_second_flood = counters.sibling_packet_probes();
+    let far_seq_2 = far_seq_1.wrapping_add(200 * 1024 * 1024);
+    for i in 0..25u64 {
+        let mut ack_prov = || Some(5_000u32);
+        let mut ack_cache = None;
+        let mut wire_canon = None;
+        let _ = worker_a.probe_hit_inner(
+            &fwd,
+            PROBE_ANY_INCARNATION,
+            t_flood + 100_000 + i * 1_000,
+            1_040,
+            TCP_ACK,
+            1_000,
+            0,
+            false,
+            &mut ack_prov,
+            &mut ack_cache,
+            false,
+            Some(TcpHitSeq {
+                seq: far_seq_2,
+                ack: 5_000,
+                window: 65_535,
+                max_window: 65_535,
+            }),
+            &mut wire_canon,
+            None,
+        );
+    }
+    assert_eq!(
+        counters.sibling_packet_probes(),
+        probes_before_second_flood + 1,
+        "2 ms negative-probe cooldown must suppress repeated mutex probes on already-resynced flow"
+    );
+    // Slow-path call (`now_ns == 0`) probes once but preserves `failed_at_ns`.
+    worker_a.note_tcp_seq_scaled(&fwd, far_seq_2, 5_000, 65_535, None, 1_000, TCP_ACK, 65_535);
+    let probes_after_slow = counters.sibling_packet_probes();
+    assert_eq!(probes_after_slow, probes_before_second_flood + 2);
+    for i in 0..25u64 {
+        let mut ack_prov = || Some(5_000u32);
+        let mut ack_cache = None;
+        let mut wire_canon = None;
+        let _ = worker_a.probe_hit_inner(
+            &fwd,
+            PROBE_ANY_INCARNATION,
+            t_flood + 500_000 + i * 1_000,
+            1_040,
+            TCP_ACK,
+            1_000,
+            0,
+            false,
+            &mut ack_prov,
+            &mut ack_cache,
+            false,
+            Some(TcpHitSeq {
+                seq: far_seq_2,
+                ack: 5_000,
+                window: 65_535,
+                max_window: 65_535,
+            }),
+            &mut wire_canon,
+            None,
+        );
+    }
+    assert_eq!(
+        counters.sibling_packet_probes(),
+        probes_after_slow,
+        "slow-path now_ns==0 probe must preserve failed_at_ns so 2 ms fast-path cooldown stays armed"
+    );
+    assert_eq!(worker_a.tcp_seq_stale_resyncs(), 1);
+
+    // 4. After 3 ms (>= 2 ms cooldown) and another sibling forward packet, resync succeeds again.
+    let t_after_cooldown = t_flood + 3_100_000;
+    let _ = worker_b.account_packet_at(&fwd, 1_400, 0, TCP_ACK, t_after_cooldown);
+    let mut ack_prov = || Some(5_000u32);
+    let mut ack_cache = None;
+    let mut wire_canon = None;
+    let verdict = worker_a.probe_hit_inner(
+        &fwd,
+        PROBE_ANY_INCARNATION,
+        t_after_cooldown,
+        1_040,
+        TCP_ACK,
+        1_000,
+        0,
+        false,
+        &mut ack_prov,
+        &mut ack_cache,
+        false,
+        Some(TcpHitSeq {
+            seq: far_seq_2,
+            ack: 5_000,
+            window: 65_535,
+            max_window: 65_535,
+        }),
+        &mut wire_canon,
+        None,
+    );
+    assert!(matches!(verdict, ProbeHitVerdict::Live));
+    assert_eq!(
+        worker_a.tcp_seq_stale_resyncs(),
+        2,
+        "post-cooldown sibling forward advance must authorize second resync"
+    );
+}
