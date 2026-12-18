@@ -5,7 +5,7 @@
 1. `perf` profiling on `xpf-tcp-fw0` at 58–64 Gbps showed `1.52%` of 10-core VM CPU burned in `SessionCounterRegistry::sibling_packet_total_excluding` (`Mutex::lock()`). On `!tcp_ws_negotiated` split-RSS/retransmit bursts where `ack_ahead > max_jump`, `note_tcp_seq_cache_hit` returns `false`, triggering `try_resync_stale_tcp_seq_for_handle()` on every subsequent ACK packet and repeatedly acquiring the counter shard mutex even when no sibling worker has ever served that direction.
 2. `install.rs` called `self.entry_by_key(&key)` instead of `self.entry_by_key_quiet(&key)` on new session install, executing an unnecessary atomic `LOCK XADD` (`lookup_miss_no_handle`) on every install and tripping `the_two_production_routes_agree_for_one_frame_8262`.
 3. `worker_loop` invoked `monotonic_nanos()` (vDSO `clock_gettime`) three times on every active tick (`tick_t_before_poll`, `tick_t_after_poll`, `tick_t_after_post_poll`), accounting for ~2% VM CPU overhead in `[vdso]`.
-4. Zero-hairpin 100G forwarding across `tcp:mlx1 <-> udp:mlx1` uses switch-trunked LAN VLANs `110` (tcp cluster) and `200` (udp cluster) instead of host-local `3668` / `3669`.
+4. Zero-hairpin 100G forwarding across `tcp:mlx1 <-> udp:mlx1` uses isolated switch-trunked LAN VLANs `3001` (tcp cluster) and `3002` (udp cluster) instead of host-local `3668` / `3669`.
 
 ## What
 
@@ -22,7 +22,7 @@
   - Added `WorkerRuntimeCounters::record_unsampled_tick(total_ns)` which counts every `>= 1 ms` slow tick without biasing sampled `tick_pre_poll_ns` / `tick_poll_ns` / `tick_post_poll_ns` sums or high-water marks.
   - Sampled the two intermediate poll-phase `monotonic_nanos()` calls 1 in 16 active ticks (`active_phase_sample_ctr & 15 == 0`) across all 4 tick-exit sites (`~62.5%` vDSO reduction), recording `record_tick_phases` on sampled ticks and `record_unsampled_tick` on unsampled ticks while unconditionally caching `cached_next_loop_now_ns` (`1989` LOC, strictly `< 2,000` ceiling).
 - `test/incus/tcp-userspace-cluster.env` & `test/incus/udp-userspace-cluster.env`:
-  - Updated `VF_LAN_VLAN` from `3668` → `110` (tcp) and `3669` → `200` (udp) for switch-trunked zero-hairpin 100G.
+  - Updated `VF_LAN_VLAN` from `3668` → `3001` (tcp) and `3669` → `3002` (udp) for isolated switch-trunked zero-hairpin 100G.
 - `userspace-dp/src/session/session_ha_batch3_20057_tests.rs`, `userspace-dp/src/afxdp/worker_runtime_tests.rs`, & `userspace-dp/debug-leg.tests`:
   - Added regression tests covering steady-state split-RSS >128 KiB bare-ACK jumps (zero mutex after 1 cold probe) + genuine bare-ACK cross-worker bounce RST validation, `ShardDirGen` 64 B alignment and steady-state zero-bump invariant, 2 ms cooldown with `now_ns == 0` timestamp preservation, and unbiased `record_unsampled_tick`.
 
